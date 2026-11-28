@@ -341,7 +341,9 @@ variants:
       # Revision 11 combines revision 9's ramoops reservation with the explicit
       # rfkill configuration, without 0052; neither revision 9's nor the retired
       # revision 10's bytes are reissued under this version.
-      package_version: 7.2.0-ceralive11
+      # T2290 bench candidate: revision 11 plus CONFIG_MT7921U=m only. Never published;
+      # the revision number is task-stamped so it cannot collide with a real revision.
+      package_version: 7.2.0-ceralive2290
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script

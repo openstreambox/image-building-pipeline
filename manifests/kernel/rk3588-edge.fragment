@@ -275,6 +275,11 @@ CONFIG_WLAN_VENDOR_MEDIATEK=y
 # ships as mediatek/WIFI_RAM_CODE_MT7961_1.bin (+ patch MCU) — the MT7961 name is
 # the same silicon, so do not read the absent "mt7921" spelling as a missing blob.
 CONFIG_MT7921E=m
+# MT7921U (USB, Wi-Fi 6E): MT7961-based USB adapters (0e8d:7961), the common
+# tri-band USB 3 sticks. Same silicon and the same firmware as MT7921E above
+# (mediatek/WIFI_RAM_CODE_MT7961_1.bin + WIFI_MT7961_patch_mcu_1_2_hdr.bin), so no
+# new blob. Selects the promptless MT76_USB and MT792x_USB helpers (no entry).
+CONFIG_MT7921U=m
 # MT7925E (PCIe, Wi-Fi 7): the Orange Pi 5+ bench card's driver, measured n at this
 # pin — without this line that board has no wireless driver at all. Firmware is
 # present: mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin + WIFI_MT7925_PATCH_MCU.
