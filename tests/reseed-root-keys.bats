@@ -13,6 +13,11 @@ setup() {
   SRC="$PIPELINE_DIR/mkosi/runtime/remote-access"
   SEEDER="$SRC/ceralive-ssh-key-seed.sh"
   T="$BATS_TEST_TMPDIR"
+  # --root cases need an unprivileged caller; under root only the raw-image
+  # cases and the --root refusal run.
+  if [ "$EUID" -eq 0 ] && [[ "$BATS_TEST_DESCRIPTION" != *"(root only)"* ]]; then
+    skip "--root cases run unprivileged"
+  fi
   ssh-keygen -q -t ed25519 -N '' -C support@example.invalid -f "$T/support" >/dev/null
   ssh-keygen -q -t ed25519 -N '' -C bench@example.invalid -f "$T/bench" >/dev/null
 }
@@ -130,51 +135,16 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
     /etc/systemd/system/ceralive-ssh-key-seed.service ]
 }
 
-# A base other users can search (bats' own temporary directories usually sit
-# below a private one, which already shields everything under it).
-open_base() {
-  OPEN_BASE="$(mktemp -d /tmp/reseed-root-keys.XXXXXX)"
-  chmod 0755 "$OPEN_BASE"
-}
-
-teardown() {
-  if [ -n "${OPEN_BASE:-}" ]; then rm -rf -- "$OPEN_BASE"; fi
-}
-
-@test "--root refuses a tree that other users could change meanwhile" {
-  open_base
-  local r="$OPEN_BASE/w/r"
-  release_root "$r"
-  chmod -R go-w "$OPEN_BASE"
-  chmod 0777 "$r/root"
-  local before; before="$(tree_sum "$r")"
-  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
+@test "--root refuses to run as root (root only)" {
+  [ "$EUID" -eq 0 ] || skip "needs root"
+  release_root "$T/r"
+  local before; before="$(tree_sum "$T/r")"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"$r/root is writable by other users"* ]]
-  run bash "$TOOL" --show --root "$r"
+  [[ "$output" == *"--root does not run as root; use --image"* ]]
+  run bash "$TOOL" --show --root "$T/r"
   [ "$status" -ne 0 ]
-  [ "$(tree_sum "$r")" = "$before" ]
-  chmod 0700 "$r/root"
-  chmod 0777 "$OPEN_BASE/w"
-  before="$(tree_sum "$r")"
-  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"$OPEN_BASE/w is writable by other users"* ]]
-  [ "$(tree_sum "$r")" = "$before" ]
-  chmod 0755 "$OPEN_BASE/w"
-  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-}
-
-@test "--root accepts an open tree below a directory only its owner can enter" {
-  open_base
-  local r="$OPEN_BASE/w/r"
-  release_root "$r"
-  chmod 0777 "$r/root"
-  chmod 0700 "$OPEN_BASE/w"
-  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  cmp "$T/bench.pub" "$r/usr/share/ceralive/ssh/root_authorized_keys.seed"
+  [ "$(tree_sum "$T/r")" = "$before" ]
 }
 
 @test "bad keys change nothing" {
