@@ -1,0 +1,24 @@
+[Unit]
+Description=CeraLive HDMI-RX audio: re-probe the receiver's sound card once a signal arrives
+Documentation=file:///usr/libexec/ceralive/ceralive-hdmirx-audio-watch
+# The card is first probed by WirePlumber; the EDID writer raises hot-plug.
+After=wireplumber.service ceralive-hdmirx-edid.service
+Wants=wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/libexec/ceralive/ceralive-hdmirx-audio-watch
+Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
+Restart=on-failure
+RestartSec=10
+# Root is required: udevadm trigger writes the card's uevent file, and the
+# helper keeps its throttle stamp in /run/ceralive.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

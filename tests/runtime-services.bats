@@ -4038,6 +4038,7 @@ pw_run() {
     PIPEWIRE_TMPFILES_DIR="$root/etc/tmpfiles.d" \
     PIPEWIRE_DBUS_DIR="$root/etc/dbus-1/system.d" \
     CERASTREAM_PIPEWIRE_DROPIN_DIR="$root/etc/systemd/system/cerastream.service.d" \
+    CERALIVE_LIBEXEC_DIR="$root/usr/libexec/ceralive" \
     bash -c "source '$POSTINST_ENTRY'; setup_pipewire_system_mode"
 }
 
@@ -4091,12 +4092,36 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   [ -f "$root/etc/tmpfiles.d/ceralive-pipewire.conf" ]
   [ -f "$root/etc/dbus-1/system.d/ceralive-pipewire-bluez.conf" ]
   [ -f "$root/etc/systemd/system/cerastream.service.d/40-pipewire.conf" ]
+  local helper="$root/usr/libexec/ceralive/ceralive-audio-reprobe"
+  [ "$(stat -c %a "$helper")" = 755 ]
+  [ "$(stat -c %u "$helper")" = "$EUID" ]
+  cmp "$PIPELINE_DIR/mkosi/runtime/ceralive-audio-reprobe.sh" "$helper"
+  local watcher="$root/usr/libexec/ceralive/ceralive-hdmirx-audio-watch"
+  [ "$(stat -c %a "$watcher")" = 755 ]
+  cmp "$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py" "$watcher"
+  cmp "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.service" \
+    "$root/etc/systemd/system/ceralive-hdmirx-audio-watch.service"
 
   run cat "$root/calls"
   [ "$status" -eq 0 ]
   [[ "$output" == *"enable pipewire.socket"* ]]
   [[ "$output" == *"enable pipewire.service"* ]]
   [[ "$output" == *"enable wireplumber.service"* ]]
+  [[ "$output" == *"enable ceralive-hdmirx-audio-watch.service"* ]]
+}
+
+@test "pipewire: the HDMI-RX audio watcher runs after WirePlumber and the EDID writer, as root, and calls only the card helper" {
+  local unit; unit="$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.service"
+  grep -qx 'After=wireplumber.service ceralive-hdmirx-edid.service' "$unit"
+  grep -qx 'ExecStart=/usr/bin/python3 -I /usr/libexec/ceralive/ceralive-hdmirx-audio-watch' "$unit"
+  grep -qx 'Restart=on-failure' "$unit"
+  grep -qx 'WantedBy=multi-user.target' "$unit"
+  run grep -E '^(User|DynamicUser)=' "$unit"
+  [ "$status" -ne 0 ]
+  local watcher="$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py"
+  grep -q '"/usr/libexec/ceralive/ceralive-audio-reprobe"' "$watcher"
+  run grep -nE 'udevadm|systemctl|restart' "$watcher"
+  [ "$status" -ne 0 ]
 }
 
 @test "pipewire: the daemon runs as a DEDICATED non-root system user, created fail-closed" {
