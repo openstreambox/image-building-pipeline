@@ -45,7 +45,8 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
   [[ "$output" == *"removed a regular /root/.ssh/authorized_keys"* ]]
   [[ "$output" == *"$(ssh-keygen -l -f "$T/bench.pub" | awk '{print $2}')"* ]]
   [[ "$output" != *"$(ssh-keygen -l -f "$T/support.pub" | awk '{print $2}')"* ]]
-  ! ls -a "$T/r/usr/share/ceralive/ssh" | grep -q '^\.root_authorized_keys'
+  local leftover=("$T"/r/usr/share/ceralive/ssh/.root_authorized_keys*)
+  [ ! -e "${leftover[0]}" ]
 }
 
 @test "first boot puts the reseeded key, and only it, into root's store" {
@@ -83,6 +84,52 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
   [ "$(readlink "$T/r/root/.ssh/authorized_keys")" = /data/ceralive/ssh/root_authorized_keys ]
 }
 
+@test "a symlink inside the image root never sends a write or rm to the host" {
+  release_root "$T/r"
+  # Host-side canaries the links point at.
+  mkdir -p "$T/host/root/.ssh" "$T/host/share"
+  printf 'host key\n' >"$T/host/root/.ssh/authorized_keys"
+  printf 'host seed\n' >"$T/host/share/root_authorized_keys.seed"
+  rm -r "$T/r/root/.ssh"
+  ln -s "$T/host/root/.ssh" "$T/r/root/.ssh"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/root/.ssh is a symlink inside the image root"* ]]
+  grep -qx 'host key' "$T/host/root/.ssh/authorized_keys"
+  run bash "$TOOL" --show --root "$T/r"
+  [ "$status" -ne 0 ]
+  release_root "$T/r2"
+  rm -r "$T/r2/usr/share/ceralive/ssh"
+  ln -s "$T/host/share" "$T/r2/usr/share/ceralive/ssh"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r2"
+  [ "$status" -ne 0 ]
+  grep -qx 'host seed' "$T/host/share/root_authorized_keys.seed"
+  [ "$(ls -A "$T/host/share")" = root_authorized_keys.seed ]
+}
+
+@test "a seeder that cannot run is reported and replaced" {
+  release_root "$T/r"
+  chmod 0644 "$T/r/usr/local/sbin/ceralive-ssh-key-seed"
+  run bash "$TOOL" --show --root "$T/r"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"seeder: missing or not enabled"* ]]
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r"
+  [ "$status" -eq 0 ]
+  [ -x "$T/r/usr/local/sbin/ceralive-ssh-key-seed" ]
+  [[ "$output" == *"installed the seeder"* && "$output" == *"seeder: enabled"* ]]
+}
+
+@test "an enable link to somewhere else is corrected" {
+  release_root "$T/r"
+  ln -sfn /dev/null "$T/r/etc/systemd/system/multi-user.target.wants/ceralive-ssh-key-seed.service"
+  run bash "$TOOL" --show --root "$T/r"
+  [[ "$output" == *"seeder: missing or not enabled"* ]]
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r"
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$T/r/etc/systemd/system/multi-user.target.wants/ceralive-ssh-key-seed.service")" = \
+    /etc/systemd/system/ceralive-ssh-key-seed.service ]
+}
+
 @test "bad keys change nothing" {
   release_root "$T/r"
   local before; before="$(tree_sum "$T/r")"
@@ -109,7 +156,7 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
 
 @test "--show reports a release slot's own seed and changes nothing" {
   release_root "$T/r"
-  install -D -m 0644 /dev/null "$T/r/etc/ssh/sshd_config.d/05-ceralive-key-only.conf"
+  install -D -m 0644 "$SRC/05-ceralive-key-only.conf" "$T/r/etc/ssh/sshd_config.d/05-ceralive-key-only.conf"
   local before; before="$(tree_sum "$T/r")"
   run bash "$TOOL" --show --root "$T/r"
   [ "$status" -eq 0 ]
@@ -133,25 +180,66 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
   [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
 }
 
-@test "--image rewrites both root slots and nothing else (root only)" {
+@test "an empty key-only drop-in is not reported as key only" {
+  release_root "$T/r"
+  install -D -m 0644 /dev/null "$T/r/etc/ssh/sshd_config.d/05-ceralive-key-only.conf"
+  run bash "$TOOL" --show --root "$T/r"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sshd: image default"* ]]
+}
+
+# --- raw images (root only: loop devices and mounts) ---------------------------
+need_root_tools() {
   [ "$EUID" -eq 0 ] || skip "needs root for loop devices"
   command -v sfdisk >/dev/null && command -v mkfs.ext4 >/dev/null && command -v losetup >/dev/null \
     || skip "needs sfdisk, mkfs.ext4 and losetup"
-  release_root "$T/tree"
+}
+
+# make_image LABEL_A TREE_A [LABEL_B TREE_B]: boot, one or two root slots, data.
+make_image() {
+  local la="$1" ta="$2" lb="${3:-}" tb="${4:-}" loop
   truncate -s 64M "$T/disk.raw"
-  printf 'label: gpt\nstart=2048, size=8192, name=boot\nsize=40960, name=rootfs_a\nsize=40960, name=rootfs_b\nname=data\n' |
-    sfdisk -q "$T/disk.raw"
-  local loop; loop="$(losetup --find --show --partscan "$T/disk.raw")"
+  {
+    printf 'label: gpt\nstart=2048, size=8192, name=boot\nsize=40960, name=%s\n' "$la"
+    if [ -n "$lb" ]; then printf 'size=40960, name=%s\n' "$lb"; fi
+    printf 'name=data\n'
+  } | sfdisk -q "$T/disk.raw"
+  loop="$(losetup --find --show --partscan "$T/disk.raw")"
   udevadm settle 2>/dev/null || true
-  mkfs.ext4 -q -d "$T/tree" "${loop}p2"; mkfs.ext4 -q -d "$T/tree" "${loop}p3"
-  mkfs.ext4 -q "${loop}p4"
   printf 'boot bytes' | dd of="${loop}p1" conv=notrunc status=none
+  mkfs.ext4 -q -d "$ta" "${loop}p2"
+  if [ -n "$lb" ]; then mkfs.ext4 -q -d "$tb" "${loop}p3"; mkfs.ext4 -q "${loop}p4"; else mkfs.ext4 -q "${loop}p3"; fi
+  losetup -d "$loop"
+}
+
+# No loop device or mount of this test's image may outlive the tool.
+no_leaks() {
+  ! losetup -j "$T/disk.raw" | grep -q .
+  ! grep -q "$T" /proc/self/mounts
+}
+
+@test "--image rewrites both root slots and nothing else (root only)" {
+  image_case rootfs_a rootfs_b
+}
+
+@test "--image finds the bench overlay's x-prefixed root slots (root only)" {
+  image_case xrootfs_a xrootfs_b
+}
+
+image_case() {
+  local la="$1" lb="$2"
+  need_root_tools
+  release_root "$T/tree"
+  make_image "$la" "$T/tree" "$lb" "$T/tree"
+  local loop; loop="$(losetup --find --show --read-only --partscan "$T/disk.raw")"
+  udevadm settle 2>/dev/null || true
   local boot_before data_before
   boot_before="$(sha256sum <"${loop}p1")"; data_before="$(sha256sum <"${loop}p4")"
   losetup -d "$loop"
   run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [[ "$output" == *"rootfs_a: removed a regular"* && "$output" == *"rootfs_b: removed a regular"* ]]
+  [[ "$output" == *"$la: removed a regular"* && "$output" == *"$lb: removed a regular"* ]]
+  no_leaks
   loop="$(losetup --find --show --read-only --partscan "$T/disk.raw")"
   udevadm settle 2>/dev/null || true
   [ "$(sha256sum <"${loop}p1")" = "$boot_before" ]
@@ -162,6 +250,47 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
     cmp "$T/bench.pub" "$T/m/usr/share/ceralive/ssh/root_authorized_keys.seed"
     [ ! -e "$T/m/root/.ssh/authorized_keys" ]
     umount "$T/m"
+    e2fsck -fn "${loop}p$p" >/dev/null 2>&1
   done
   losetup -d "$loop"
+}
+
+@test "--show --image reports both slots and leaves the file byte for byte (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  local before; before="$(sha256sum <"$T/disk.raw")"
+  run bash "$TOOL" --show --image "$T/disk.raw"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(grep -c "$(ssh-keygen -l -f "$T/support.pub" | awk '{print $2}')" <<<"$output")" -eq 2 ]
+  [[ "$output" == *"rootfs_a: seeder: enabled"* && "$output" == *"rootfs_b: seeder: enabled"* ]]
+  [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
+  no_leaks
+}
+
+@test "a refused second slot leaves the first one unwritten (root only)" {
+  need_root_tools
+  release_root "$T/good"
+  release_root "$T/bad"; rm "$T/bad/usr/local/sbin/ceralive-ssh-firstboot"
+  make_image rootfs_a "$T/good" rootfs_b "$T/bad"
+  local before; before="$(sha256sum <"$T/disk.raw")"
+  run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"rootfs_b: no usr/local/sbin/ceralive-ssh-firstboot"* ]]
+  [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
+  no_leaks
+}
+
+@test "an image without both slots is refused in both modes (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree"
+  local before; before="$(sha256sum <"$T/disk.raw")"
+  run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"expected one A and one B root slot"* ]]
+  run bash "$TOOL" --show --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
+  no_leaks
 }
