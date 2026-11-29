@@ -180,14 +180,16 @@ def card_state(card_number):
 
 
 def reprobe(card_id):
-    """'done', 'throttled' (the helper's lock or 30 s limit) or 'failed'."""
+    """'done', 'throttled' (the helper's lock or 30 s limit), 'failed' (the
+    helper ran and refused or failed, maybe after its remove) or 'unrun' (it
+    could not be started, so nothing was removed)."""
     try:
         res = subprocess.run(
             [REPROBE, card_id], capture_output=True, text=True, timeout=10
         )
     except (OSError, subprocess.SubprocessError) as exc:
         log(f"reprobe of {card_id} could not run: {exc}")
-        return "failed"
+        return "unrun"
     if res.returncode == 0:
         return "done"
     why = (res.stderr or res.stdout).strip()
@@ -206,6 +208,8 @@ class Watcher:
     card is parked again (for example after a WirePlumber restart). After it
     gives up on a source without audio it keeps querying the receiver every
     tick, so a source switch (signal loss, then a new lock) opens a new episode.
+    Audio that starts only after the give-up is not picked up until the signal
+    drops and locks again.
     """
 
     def __init__(self, probes):
@@ -242,7 +246,7 @@ class Watcher:
         if ep is None:
             ep = self.episode = {
                 "next": now + SETTLE_S, "attempts": 0, "calls": 0,
-                "gave_up": False, "missing_since": None,
+                "gave_up": False, "missing_since": None, "removal_tried": False,
             }
             log("receiver locked a signal")
         if ep["gave_up"]:
@@ -258,7 +262,7 @@ class Watcher:
             return "ok"
         if state != "missing":
             ep["missing_since"] = None
-        elif not ep["attempts"]:
+        elif not ep["removal_tried"]:
             if ep["missing_since"] is None:
                 ep["missing_since"] = now
             if now - ep["missing_since"] < MISSING_GRACE_S:
@@ -276,8 +280,11 @@ class Watcher:
         ep["calls"] += 1
         what = "is missing from PipeWire" if state == "missing" else "has no input profile"
         log(f"{card_id} {what} with a signal present; re-probe {ep['attempts'] + 1}")
-        if self.p.reprobe(card_id) != "throttled":
+        result = self.p.reprobe(card_id)
+        if result != "throttled":
             ep["attempts"] += 1
+        if result in ("done", "failed"):
+            ep["removal_tried"] = True
         ep["next"] = now + RETRY_S
         return "reprobe"
 
