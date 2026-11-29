@@ -381,6 +381,10 @@ setup_pipewire_system_mode() {
     [[ -f "${src}/${artifact}" ]] \
       || die "pipewire artifact not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
   done
+  for artifact in ceralive-audio-reprobe.sh ceralive-hdmirx-audio-watch.py; do
+    [[ -f "${CERALIVE_RUNTIME_SRC}/${artifact}" ]] \
+      || die "audio runtime script not found: ${CERALIVE_RUNTIME_SRC}/${artifact}"
+  done
 
   # 1. The dedicated system user. FAIL CLOSED: if it is somehow not created, the
   # units' User= would be unresolvable and systemd would refuse to start them — but
@@ -423,10 +427,6 @@ setup_pipewire_system_mode() {
   # exists. A /dev/null symlink is what `systemctl --global mask` writes; writing it
   # directly avoids depending on systemctl's user-scope behaviour inside a build
   # chroot, and it is VERIFIED rather than assumed, like mask_service.
-  [[ -f "${CERALIVE_RUNTIME_SRC}/ceralive-audio-reprobe.sh" ]] \
-    || die "audio reprobe helper not found in runtime source"
-  [[ -f "${CERALIVE_RUNTIME_SRC}/ceralive-hdmirx-audio-watch.py" ]] \
-    || die "HDMI-RX audio watcher not found in runtime source"
   local libexec_dir="${CERALIVE_LIBEXEC_DIR:-/usr/libexec/ceralive}"
   # The card re-probe helper and the HDMI-RX watcher that calls it once the
   # receiver locks (WirePlumber probes that card before a source can answer).

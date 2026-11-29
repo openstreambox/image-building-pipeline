@@ -5102,8 +5102,9 @@ the card at `off` and `hw:CARD=HDMIIN` leaves `list-devices` until something
 re-enumerates it. `ceralive-hdmirx-audio-watch` (from
 `mkosi/runtime/ceralive-hdmirx-audio-watch.py`, unit in `mkosi/runtime/pipewire/`)
 does that once the receiver locks: it calls `ceralive-audio-reprobe` for the HDMI-RX
-card only while PipeWire lists it without an input profile, at most 3 times per
-signal episode. The helper sends udev `remove` then `change` for that card alone
+card only while PipeWire lists it at profile `off` with no input profile and no node
+(a card with any node is never touched), at most 3 accepted times per signal
+episode. A healthy card stops the receiver queries; PipeWire is re-read every 60 s. The helper sends udev `remove` then `change` for that card alone
 (an `add` lacks `SOUND_INITIALIZED` and leaves the card unregistered in PipeWire),
 under a per-card lock and a 30-second throttle; tests are
 `tests/audio-card-reprobe.test.sh` and `tests/hdmirx-audio-watch.test.sh`. The

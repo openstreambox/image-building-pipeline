@@ -1776,10 +1776,15 @@ probed with no signal at all, ACP can describe no input profile, the card parks 
 is re-enumerated. On RK3588 this is the normal boot order, not a corner case:
 WirePlumber probes the card about 0.3 s after `ceralive-hdmirx-edid` raises
 hot-plug, before any source can answer. `ceralive-hdmirx-audio-watch.service`
-therefore polls the receiver's DV timings every 2 s and, once a signal is locked and
-PipeWire still lists the card without an input profile, asks
+therefore queries the receiver's DV timings every 2 s while the card is not known to
+be healthy. Once a signal is locked and PipeWire lists the card parked at `off`, with
+no input profile and no node, it asks
 `/usr/libexec/ceralive/ceralive-audio-reprobe HDMIIN` to re-enumerate that card
-alone (at most 3 attempts per signal episode, at least 35 s apart). The helper sends
+alone (at most 3 accepted attempts per signal episode, at least 35 s apart). A
+healthy card is left alone: the watcher stops querying the receiver and re-reads
+PipeWire once a minute, re-opening an episode only if the card is parked again (for
+example after a WirePlumber restart). The service runs as root with no capabilities,
+a read-only system and write access only to `/run/ceralive`. The helper sends
 a udev `remove` and then a `change`: `78-sound-card.rules` sets
 `SOUND_INITIALIZED` only on `change`, and PipeWire ignores a card without it, so an
 `add` would leave the card removed. The `pro-audio` floor that

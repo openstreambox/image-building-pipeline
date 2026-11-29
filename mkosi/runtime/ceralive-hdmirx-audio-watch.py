@@ -10,15 +10,17 @@ even after the source starts sending audio. No PipeWire node exists, so a start
 with `hw:CARD=HDMIIN` fails `audio-device-unavailable`.
 
 This watcher closes that gap without changing the profile policy in
-10-ceralive-headless.conf. It polls the receiver's DV timings (one ioctl,
-every POLL_S seconds) and, at most MAX_ATTEMPTS times per signal episode,
-asks ceralive-audio-reprobe to re-enumerate the card when PipeWire still lists
-it without an input profile. A card that already has an input profile, or no
-HDMI-RX card at all, is left alone until the signal drops and returns.
+10-ceralive-headless.conf. While the card is not known to be healthy it
+queries the receiver's DV timings (one ioctl every POLL_S seconds). With a
+signal locked and PipeWire listing the card parked at `off` with no input
+profile and no node, it asks ceralive-audio-reprobe to re-enumerate that card,
+at most MAX_ATTEMPTS accepted times per signal episode. Once the card is
+healthy it stops querying the receiver and only re-reads PipeWire every
+SETTLED_CHECK_S seconds.
 
-It never touches other cards, never runs pw-dump without a locked signal,
-and never re-probes while the card has an input profile (so a node that is in
-use is never removed).
+It touches no other card, runs pw-dump only with a signal locked or while
+settled, and never re-probes a card that has an input profile or any node, so
+a node that may be in use is never removed.
 """
 
 import errno
@@ -44,6 +46,12 @@ SETTLE_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_SETTLE_S", "3"))
 RETRY_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_RETRY_S", "35"))
 UNKNOWN_RETRY_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_UNKNOWN_RETRY_S", "5"))
 MAX_ATTEMPTS = int(os.environ.get("CERALIVE_HDMIRX_AUDIO_MAX_ATTEMPTS", "3"))
+# A card absent from PipeWire is only treated as dropped after this long in a
+# signal episode (or after our own re-probe): WirePlumber is Type=simple, so
+# unit ordering does not prove it has finished enumerating.
+MISSING_GRACE_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_MISSING_GRACE_S", "30"))
+SETTLED_CHECK_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_SETTLED_CHECK_S", "60"))
+GAVE_UP_POLL_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_GAVE_UP_POLL_S", "10"))
 
 SYSFS_SOUND = os.environ.get("CERALIVE_AUDIO_SYSFS_ROOT", "/sys/class/sound")
 SYSFS_V4L = os.environ.get("CERALIVE_V4L_SYSFS_ROOT", "/sys/class/video4linux")
@@ -115,7 +123,16 @@ def signal_locked(node):
 
 
 def card_state(card_number):
-    """'ok', 'stuck' or 'unknown' for the PipeWire device of one ALSA card."""
+    """'ok', 'stuck', 'missing' or 'unknown' for one ALSA card in PipeWire.
+
+    'stuck' needs positive evidence: the device is listed, its profile list is
+    non-empty and holds only off/pro-audio, its active profile is off, and no
+    node for the card exists. A card with any node is 'ok' and never touched,
+    whatever its profile (a hand-set pro-audio node may be in use). An
+    incomplete snapshot is 'unknown'; a device absent while other ALSA devices
+    are listed is 'missing', which the watcher acts on only after a grace
+    period or its own re-probe.
+    """
     env = dict(os.environ, PIPEWIRE_RUNTIME_DIR=PW_RUNTIME_DIR)
     try:
         out = subprocess.run(
@@ -126,23 +143,41 @@ def card_state(card_number):
         return "unknown"
     if not isinstance(objects, list):
         return "unknown"
+    card = str(card_number)
     seen_alsa = False
+    device = None
     for obj in objects:
-        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Device":
+        if not isinstance(obj, dict):
             continue
         info = obj.get("info") or {}
         props = info.get("props") or {}
+        if not isinstance(props, dict):
+            continue
+        kind = obj.get("type")
+        if kind == "PipeWire:Interface:Node" and str(props.get("api.alsa.card")) == card:
+            return "ok"
+        if kind != "PipeWire:Interface:Device":
+            continue
         if props.get("device.api") != "alsa" and "api.alsa.card" not in props:
             continue
         seen_alsa = True
-        if str(props.get("api.alsa.card")) != str(card_number):
-            continue
-        profiles = (info.get("params") or {}).get("EnumProfile") or []
-        names = {p.get("name") for p in profiles if isinstance(p, dict)}
-        return "stuck" if names <= set(NON_INPUT_PROFILES) else "ok"
-    # WirePlumber publishes the ALSA devices together; with none at all it is
-    # still starting. With others present, this card was dropped: re-probe.
-    return "stuck" if seen_alsa else "unknown"
+        if str(props.get("api.alsa.card")) == card:
+            device = info
+    if device is None:
+        return "missing" if seen_alsa else "unknown"
+    params = device.get("params") or {}
+    profiles = params.get("EnumProfile")
+    active = params.get("Profile")
+    if not isinstance(profiles, list) or not isinstance(active, list) or not active:
+        return "unknown"
+    names = {p.get("name") for p in profiles if isinstance(p, dict)}
+    names.discard(None)
+    current = active[0].get("name") if isinstance(active[0], dict) else None
+    if not names or current is None:
+        return "unknown"
+    if not names <= set(NON_INPUT_PROFILES):
+        return "ok"
+    return "stuck" if current == "off" else "unknown"
 
 
 def reprobe(card_id):
@@ -160,49 +195,87 @@ def reprobe(card_id):
 
 
 class Watcher:
-    """One decision per tick; probes are injected so tests can drive it."""
+    """One decision per tick; probes are injected so tests can drive it.
+
+    While a signal episode is open the receiver is queried every tick. Once
+    the card is healthy ('ok') the watcher stops touching the capture node and
+    only re-reads PipeWire every SETTLED_CHECK_S, re-opening an episode if the
+    card is parked again (for example after a WirePlumber restart). After it
+    gives up on a source without audio it queries the receiver only every
+    GAVE_UP_POLL_S, to notice the signal dropping.
+    """
 
     def __init__(self, probes):
         self.p = probes
+        self.episode = None
+        self.settled_check = None   # next PipeWire check while settled
+        self.quiet_until = 0.0      # no receiver query before this time
+
+    def _close(self, why=None):
+        if why and self.episode is not None:
+            log(why)
         self.episode = None
 
     def tick(self, now):
         card = self.p.find_card()
         node = self.p.find_video_node()
         if card is None or node is None:
-            self.episode = None
+            self._close()
+            self.settled_check = None
             return "absent"
+        card_id, card_number = card
+        if self.settled_check is not None:
+            if now < self.settled_check:
+                return "settled"
+            state = self.p.card_state(card_number)
+            if state in ("ok", "unknown"):
+                self.settled_check = now + SETTLED_CHECK_S
+                return "settled"
+            log(f"{card_id} is parked again; watching the receiver")
+            self.settled_check = None
+            self.quiet_until = 0.0
+        if now < self.quiet_until:
+            return "wait"
         if not self.p.signal_locked(node):
-            if self.episode is not None:
-                log("receiver lost its signal")
-            self.episode = None
+            self._close("receiver lost its signal")
             return "no-signal"
         ep = self.episode
         if ep is None:
-            ep = self.episode = {"next": now + SETTLE_S, "attempts": 0, "done": False}
+            ep = self.episode = {
+                "start": now, "next": now + SETTLE_S, "attempts": 0, "calls": 0,
+                "gave_up": False,
+            }
             log("receiver locked a signal")
-        if ep["done"] or now < ep["next"]:
+        if ep["gave_up"]:
+            self.quiet_until = now + GAVE_UP_POLL_S
             return "wait"
-        card_id, card_number = card
+        if now < ep["next"]:
+            return "wait"
         state = self.p.card_state(card_number)
         if state == "ok":
             if ep["attempts"]:
                 log(f"{card_id} has an input profile after {ep['attempts']} re-probe(s)")
-            ep["done"] = True
+            self._close()
+            self.settled_check = now + SETTLED_CHECK_S
             return "ok"
+        if state == "missing" and not ep["attempts"] and now - ep["start"] < MISSING_GRACE_S:
+            state = "unknown"
         if state == "unknown":
             ep["next"] = now + UNKNOWN_RETRY_S
             return "unknown"
-        if ep["attempts"] >= MAX_ATTEMPTS:
+        if ep["attempts"] >= MAX_ATTEMPTS or ep["calls"] >= 2 * MAX_ATTEMPTS:
             log(
-                f"{card_id} still has no input profile after {MAX_ATTEMPTS} "
+                f"{card_id} still has no input profile after {ep['attempts']} "
                 "re-probes; the source may send no audio"
             )
-            ep["done"] = True
+            ep["gave_up"] = True
+            self.quiet_until = now + GAVE_UP_POLL_S
             return "gave-up"
-        ep["attempts"] += 1
-        log(f"{card_id} has no input profile with a signal present; re-probe {ep['attempts']}")
-        self.p.reprobe(card_id)
+        ep["calls"] += 1
+        what = "is missing from PipeWire" if state == "missing" else "has no input profile"
+        log(f"{card_id} {what} with a signal present; re-probe {ep['attempts'] + 1}")
+        if self.p.reprobe(card_id):
+            ep["attempts"] += 1
         ep["next"] = now + RETRY_S
         return "reprobe"
 
