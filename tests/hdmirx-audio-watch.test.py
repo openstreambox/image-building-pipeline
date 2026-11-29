@@ -36,7 +36,7 @@ class FakeProbes:
         self.states = []
         self.reprobes = []
         self.queries = 0
-        self.accept = True
+        self.result = "done"
 
     def find_card(self):
         return self.card
@@ -54,7 +54,7 @@ class FakeProbes:
 
     def reprobe(self, card_id):
         self.reprobes.append(card_id)
-        return self.accept
+        return self.result
 
 
 class WatcherDecisions(unittest.TestCase):
@@ -93,24 +93,46 @@ class WatcherDecisions(unittest.TestCase):
         self.assertEqual(self.watch.tick(t + self.w.SETTLE_S), "reprobe")
         self.assertEqual(self.p.reprobes, ["HDMIIN"])
 
-    def test_refused_reprobe_does_not_spend_an_attempt_but_calls_are_bounded(self):
+    def test_failed_reprobe_spends_an_attempt(self):
         self.p.locked = True
-        self.p.accept = False
+        self.p.result = "failed"
+        self.watch.tick(0.0)
+        for t in range(1, 1000):
+            self.watch.tick(float(t))
+        self.assertEqual(len(self.p.reprobes), self.w.MAX_ATTEMPTS)
+
+    def test_throttled_reprobe_does_not_spend_an_attempt_but_calls_are_bounded(self):
+        self.p.locked = True
+        self.p.result = "throttled"
         self.watch.tick(0.0)
         results = [self.watch.tick(float(t)) for t in range(1, 2000)]
         self.assertEqual(len(self.p.reprobes), 2 * self.w.MAX_ATTEMPTS)
         self.assertEqual(results.count("gave-up"), 1)
 
-    def test_after_giving_up_the_receiver_is_queried_slowly(self):
+    def test_after_giving_up_a_short_signal_loss_opens_a_new_episode(self):
         self.p.locked = True
         self.watch.tick(0.0)
         t = 1
         while "gave-up" != self.watch.tick(float(t)):
             t += 1
-        q = self.p.queries
-        for u in range(t + 1, t + 101):
+        n = len(self.p.reprobes)
+        self.p.locked = False
+        self.assertEqual(self.watch.tick(float(t + 2)), "no-signal")
+        self.p.locked = True
+        for u in range(t + 4, t + 200):
             self.watch.tick(float(u))
-        self.assertLessEqual(self.p.queries - q, 100 // int(self.w.GAVE_UP_POLL_S) + 1)
+        self.assertGreater(len(self.p.reprobes), n)
+
+    def test_missing_grace_starts_at_the_first_missing_reading(self):
+        self.p.locked = True
+        self.p.states = ["unknown"] * 20 + ["missing"] * 100
+        self.watch.tick(0.0)
+        t = 1.0
+        while not self.p.reprobes and t < 400:
+            self.watch.tick(t)
+            t += 1
+        first_missing = self.w.SETTLE_S + 20 * self.w.UNKNOWN_RETRY_S
+        self.assertGreaterEqual(t - 1, first_missing + self.w.MISSING_GRACE_S - self.w.UNKNOWN_RETRY_S)
 
     def test_stuck_card_is_reprobed_after_settle_then_recovers(self):
         self.p.locked = True
@@ -138,9 +160,7 @@ class WatcherDecisions(unittest.TestCase):
         for t in range(1, 1000):
             self.watch.tick(float(t))
         self.p.locked = False
-        # After giving up the receiver is queried every GAVE_UP_POLL_S.
-        seen = [self.watch.tick(1000.0 + d) for d in range(int(self.w.GAVE_UP_POLL_S) + 1)]
-        self.assertIn("no-signal", seen)
+        self.assertEqual(self.watch.tick(1000.0), "no-signal")
         self.p.locked = True
         for t in range(1020, 2000):
             self.watch.tick(float(t))
@@ -306,11 +326,13 @@ class SystemProbes(unittest.TestCase):
 
     def test_reprobe_passes_only_the_card_id_and_reports_refusal(self):
         m = self.mod([])
-        self.assertTrue(m.reprobe("HDMIIN"))
+        self.assertEqual(m.reprobe("HDMIIN"), "done")
         self.assertEqual(self.reprobe_log.read_text(), "HDMIIN\n")
         os.environ["REPROBE_RC"] = "1"
         try:
-            self.assertFalse(m.reprobe("HDMIIN"))
+            self.assertEqual(m.reprobe("HDMIIN"), "failed")
+            write_exec(self.reprobe, '#!/bin/sh\necho "audio-reprobe: card reprobe rate limited" >&2\nexit 1\n')
+            self.assertEqual(m.reprobe("HDMIIN"), "throttled")
         finally:
             del os.environ["REPROBE_RC"]
 
