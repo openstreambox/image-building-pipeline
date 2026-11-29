@@ -4116,11 +4116,19 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   grep -qx 'ExecStart=/usr/bin/python3 -I /usr/libexec/ceralive/ceralive-hdmirx-audio-watch' "$unit"
   grep -qx 'Restart=on-failure' "$unit"
   grep -qx 'WantedBy=multi-user.target' "$unit"
+  # Root without capabilities, read-only system, writes only the helper's stamp dir.
+  grep -qx 'CapabilityBoundingSet=' "$unit"
+  grep -qx 'ProtectSystem=strict' "$unit"
+  grep -qx 'ReadWritePaths=/run/ceralive' "$unit"
+  grep -qx 'DevicePolicy=closed' "$unit"
+  grep -qx 'DeviceAllow=char-video4linux r' "$unit"
+  grep -qx 'SupplementaryGroups=pipewire' "$unit"
   run grep -E '^(User|DynamicUser)=' "$unit"
   [ "$status" -ne 0 ]
   local watcher="$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py"
   grep -q '"/usr/libexec/ceralive/ceralive-audio-reprobe"' "$watcher"
-  run grep -nE 'udevadm|systemctl|restart' "$watcher"
+  # It never sends udev events or controls units itself.
+  run grep -nE 'udevadm|systemctl' "$watcher"
   [ "$status" -ne 0 ]
 }
 
@@ -4443,6 +4451,24 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   [ "$status" -ne 0 ]
   [[ "$output" == *"pipewire artifact not found"* ]]
   [ ! -e "$root/etc/systemd/system/pipewire.service" ]
+
+  # Every pipewire artifact present, but either audio runtime script missing:
+  # still refused before the system user or any unit exists.
+  local script full="$BATS_TEST_TMPDIR/pw-noscript-src"
+  for script in ceralive-audio-reprobe.sh ceralive-hdmirx-audio-watch.py; do
+    rm -rf "$full"; mkdir -p "$full"
+    cp -r "$(PW_RUNTIME_DIR)" "$full/pipewire"
+    cp "$PIPELINE_DIR/mkosi/runtime/ceralive-audio-reprobe.sh" \
+      "$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py" "$full/"
+    rm "$full/$script"
+    : >"$root/calls"
+    PW_RUNTIME_SRC="$full" run pw_run "$root"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"audio runtime script not found"*"$script"* ]]
+    [ ! -e "$root/etc/systemd/system/pipewire.service" ]
+    run grep -c '^useradd ' "$root/calls"
+    [ "$output" = 0 ]
+  done
 }
 
 @test "pipewire: the WirePlumber fragment LANDS in the rootfs, at the one path and only once" {

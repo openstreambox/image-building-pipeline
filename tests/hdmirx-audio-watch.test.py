@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -34,6 +35,8 @@ class FakeProbes:
         self.locked = False
         self.states = []
         self.reprobes = []
+        self.queries = 0
+        self.accept = True
 
     def find_card(self):
         return self.card
@@ -42,6 +45,7 @@ class FakeProbes:
         return self.node
 
     def signal_locked(self, node):
+        self.queries += 1
         return self.locked
 
     def card_state(self, number):
@@ -50,7 +54,7 @@ class FakeProbes:
 
     def reprobe(self, card_id):
         self.reprobes.append(card_id)
-        return True
+        return self.accept
 
 
 class WatcherDecisions(unittest.TestCase):
@@ -68,12 +72,45 @@ class WatcherDecisions(unittest.TestCase):
 
     def test_locked_card_with_input_profile_is_left_alone(self):
         self.p.locked = True
-        self.p.states = ["ok"]
+        self.p.states = ["ok"] * 10
         self.assertEqual(self.watch.tick(0.0), "wait")
         self.assertEqual(self.watch.tick(self.w.SETTLE_S), "ok")
+        queries = self.p.queries
         for t in range(10, 200):
-            self.assertEqual(self.watch.tick(float(t)), "wait")
+            self.assertEqual(self.watch.tick(float(t)), "settled")
         self.assertEqual(self.p.reprobes, [])
+        # Settled: the receiver is not queried at all, PipeWire once a minute.
+        self.assertEqual(self.p.queries, queries)
+        self.assertLessEqual(10 - len(self.p.states), 1 + 200 // int(self.w.SETTLED_CHECK_S))
+
+    def test_settled_card_parked_again_reopens_an_episode(self):
+        self.p.locked = True
+        self.p.states = ["ok", "stuck", "stuck"]
+        self.watch.tick(0.0)
+        self.assertEqual(self.watch.tick(self.w.SETTLE_S), "ok")
+        t = self.w.SETTLE_S + self.w.SETTLED_CHECK_S
+        self.assertEqual(self.watch.tick(t), "wait")   # parked: new episode opens
+        self.assertEqual(self.watch.tick(t + self.w.SETTLE_S), "reprobe")
+        self.assertEqual(self.p.reprobes, ["HDMIIN"])
+
+    def test_refused_reprobe_does_not_spend_an_attempt_but_calls_are_bounded(self):
+        self.p.locked = True
+        self.p.accept = False
+        self.watch.tick(0.0)
+        results = [self.watch.tick(float(t)) for t in range(1, 2000)]
+        self.assertEqual(len(self.p.reprobes), 2 * self.w.MAX_ATTEMPTS)
+        self.assertEqual(results.count("gave-up"), 1)
+
+    def test_after_giving_up_the_receiver_is_queried_slowly(self):
+        self.p.locked = True
+        self.watch.tick(0.0)
+        t = 1
+        while "gave-up" != self.watch.tick(float(t)):
+            t += 1
+        q = self.p.queries
+        for u in range(t + 1, t + 101):
+            self.watch.tick(float(u))
+        self.assertLessEqual(self.p.queries - q, 100 // int(self.w.GAVE_UP_POLL_S) + 1)
 
     def test_stuck_card_is_reprobed_after_settle_then_recovers(self):
         self.p.locked = True
@@ -101,20 +138,41 @@ class WatcherDecisions(unittest.TestCase):
         for t in range(1, 1000):
             self.watch.tick(float(t))
         self.p.locked = False
-        self.assertEqual(self.watch.tick(1000.0), "no-signal")
+        # After giving up the receiver is queried every GAVE_UP_POLL_S.
+        seen = [self.watch.tick(1000.0 + d) for d in range(int(self.w.GAVE_UP_POLL_S) + 1)]
+        self.assertIn("no-signal", seen)
         self.p.locked = True
-        for t in range(1001, 2000):
+        for t in range(1020, 2000):
             self.watch.tick(float(t))
         self.assertEqual(len(self.p.reprobes), 2 * self.w.MAX_ATTEMPTS)
 
     def test_unknown_pipewire_state_retries_without_spending_attempts(self):
         self.p.locked = True
-        self.p.states = ["unknown"] * 5 + ["ok"]
+        self.p.states = ["unknown"] * 5 + ["ok"] * 5
         self.watch.tick(0.0)
         for t in range(1, 60):
             self.watch.tick(float(t))
         self.assertEqual(self.p.reprobes, [])
-        self.assertTrue(self.watch.episode["done"])
+        self.assertIsNotNone(self.watch.settled_check)
+
+    def test_missing_card_waits_for_the_grace_period_before_reprobe(self):
+        self.p.locked = True
+        self.p.states = ["missing"] * 100
+        self.watch.tick(0.0)
+        for t in range(1, int(self.w.MISSING_GRACE_S)):
+            self.watch.tick(float(t))
+        self.assertEqual(self.p.reprobes, [])
+        for t in range(int(self.w.MISSING_GRACE_S), int(self.w.MISSING_GRACE_S) + 10):
+            self.watch.tick(float(t))
+        self.assertEqual(self.p.reprobes, ["HDMIIN"])
+
+    def test_missing_after_our_own_reprobe_is_retried_without_grace(self):
+        self.p.locked = True
+        self.p.states = ["stuck", "missing", "ok"]
+        self.watch.tick(0.0)
+        self.assertEqual(self.watch.tick(self.w.SETTLE_S), "reprobe")
+        self.assertEqual(self.watch.tick(self.w.SETTLE_S + self.w.RETRY_S), "reprobe")
+        self.assertEqual(self.watch.tick(self.w.SETTLE_S + 2 * self.w.RETRY_S), "ok")
 
     def test_board_without_receiver_card_does_nothing(self):
         self.p.card = None
@@ -132,6 +190,7 @@ def write_exec(path, body):
 class SystemProbes(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sound = self.tmp / "sound"
         self.v4l = self.tmp / "v4l"
         self.dev = self.tmp / "dev"
@@ -159,13 +218,23 @@ class SystemProbes(unittest.TestCase):
         })
 
     @staticmethod
-    def device(card, profiles):
+    def device(card, profiles, active="off"):
         return {
             "type": "PipeWire:Interface:Device",
             "info": {
                 "props": {"device.api": "alsa", "api.alsa.card": str(card)},
-                "params": {"EnumProfile": [{"name": n} for n in profiles]},
+                "params": {
+                    "EnumProfile": [{"name": n} for n in profiles],
+                    "Profile": [{"name": active}],
+                },
             },
+        }
+
+    @staticmethod
+    def node(card):
+        return {
+            "type": "PipeWire:Interface:Node",
+            "info": {"props": {"api.alsa.card": str(card), "media.class": "Audio/Source"}},
         }
 
     def test_finds_receiver_card_by_exact_id(self):
@@ -195,13 +264,37 @@ class SystemProbes(unittest.TestCase):
                       self.device(3, ["off", "pro-audio"])])
         self.assertEqual(m.card_state(3), "stuck")
 
+    def test_a_card_with_any_node_is_never_stuck(self):
+        dev = self.device(3, ["off", "pro-audio"], active="pro-audio")
+        self.assertEqual(self.mod([dev, self.node(3)]).card_state(3), "ok")
+        self.assertEqual(self.mod([self.device(3, ["off", "pro-audio"]), self.node(3)]).card_state(3), "ok")
+
+    def test_active_pro_audio_without_node_is_unknown_not_stuck(self):
+        dev = self.device(3, ["off", "pro-audio"], active="pro-audio")
+        self.assertEqual(self.mod([dev]).card_state(3), "unknown")
+
+    def test_missing_active_profile_is_unknown(self):
+        dev = self.device(3, ["off", "pro-audio"])
+        del dev["info"]["params"]["Profile"]
+        self.assertEqual(self.mod([dev]).card_state(3), "unknown")
+
     def test_card_with_an_input_profile_is_ok(self):
         m = self.mod([self.device(3, ["off", "input:stereo-fallback", "pro-audio"])])
         self.assertEqual(m.card_state(3), "ok")
 
-    def test_card_missing_while_other_alsa_cards_exist_is_stuck(self):
+    def test_card_missing_while_other_alsa_cards_exist_is_missing(self):
         m = self.mod([self.device(0, ["off", "input:stereo-fallback"])])
-        self.assertEqual(m.card_state(3), "stuck")
+        self.assertEqual(m.card_state(3), "missing")
+
+    def test_incomplete_profile_list_is_unknown_not_stuck(self):
+        empty = self.device(3, [])
+        self.assertEqual(self.mod([empty]).card_state(3), "unknown")
+        absent = self.device(3, ["off"])
+        del absent["info"]["params"]["EnumProfile"]
+        self.assertEqual(self.mod([absent]).card_state(3), "unknown")
+        unnamed = self.device(3, [])
+        unnamed["info"]["params"]["EnumProfile"] = [{"index": 0}]
+        self.assertEqual(self.mod([unnamed]).card_state(3), "unknown")
 
     def test_no_alsa_devices_or_bad_dump_is_unknown(self):
         self.assertEqual(self.mod([]).card_state(3), "unknown")

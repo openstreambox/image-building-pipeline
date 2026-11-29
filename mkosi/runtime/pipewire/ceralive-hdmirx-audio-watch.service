@@ -7,18 +7,32 @@ Wants=wireplumber.service
 
 [Service]
 Type=simple
+# The helper keeps its throttle stamp in the shared /run/ceralive.
+ExecStartPre=+/usr/bin/mkdir -p /run/ceralive
 ExecStart=/usr/bin/python3 -I /usr/libexec/ceralive/ceralive-hdmirx-audio-watch
 Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 Restart=on-failure
 RestartSec=10
-# Root is required: udevadm trigger writes the card's uevent file, and the
-# helper keeps its throttle stamp in /run/ceralive.
+Nice=10
+# Runs as root without capabilities: root owns the card's uevent file, the
+# receiver node and /run/ceralive; the pipewire group opens the graph socket.
+SupplementaryGroups=pipewire
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=yes
-ProtectSystem=full
+ProtectSystem=strict
+ReadWritePaths=/run/ceralive
 ProtectHome=yes
 PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+DevicePolicy=closed
+DeviceAllow=char-video4linux r
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-Nice=10
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
