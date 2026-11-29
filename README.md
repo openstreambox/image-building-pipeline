@@ -1726,8 +1726,22 @@ Measured cost: **+20.9 MiB net** (18 packages added, 2 removed) — see
 WirePlumber picks that profile deterministically whenever the card enumerated one,
 which is the case on any board probed with HDMI audio present. When the card was
 probed with no signal at all, ACP can describe no input profile, the card parks at
-`off`, and `hw:CARD=HDMIIN` is absent from the engine's device list until something
-re-enumerates the card — a known, deliberate limitation. The `pro-audio` floor that
+`off`, and `hw:CARD=HDMIIN` is absent from the engine's device list until the card
+is re-enumerated. On RK3588 this is the normal boot order, not a corner case:
+WirePlumber probes the card about 0.3 s after `ceralive-hdmirx-edid` raises
+hot-plug, before any source can answer. `ceralive-hdmirx-audio-watch.service`
+therefore queries the receiver's DV timings every 2 s while the card is not known to
+be healthy. Once a signal is locked and PipeWire lists the card parked at `off`, with
+no input profile and no node, it asks
+`/usr/libexec/ceralive/ceralive-audio-reprobe HDMIIN` to re-enumerate that card
+alone (at most 3 accepted attempts per signal episode, at least 35 s apart). A
+healthy card is left alone: the watcher stops querying the receiver and re-reads
+PipeWire once a minute, re-opening an episode only if the card is parked again (for
+example after a WirePlumber restart). The service runs as root with no capabilities,
+a read-only system and write access only to `/run/ceralive`. The helper sends
+a udev `remove` and then a `change`: `78-sound-card.rules` sets
+`SOUND_INITIALIZED` only on `change`, and PipeWire ignores a card without it, so an
+`add` would leave the card removed. The `pro-audio` floor that
 used to cover that case is removed: it published a capture node whose PCM cannot
 start without a signal (`set_hw_params: Link has been severed`), and the engine's
 always-on meter then leaked one PipeWire capture pipeline every 30 s against it —
