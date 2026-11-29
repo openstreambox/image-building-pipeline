@@ -166,6 +166,17 @@ class WatcherDecisions(unittest.TestCase):
             self.watch.tick(float(t))
         self.assertEqual(len(self.p.reprobes), 2 * self.w.MAX_ATTEMPTS)
 
+    def test_a_helper_that_could_not_start_keeps_the_missing_grace(self):
+        self.p.locked = True
+        self.p.result = "unrun"
+        self.p.states = ["stuck"] + ["missing"] * 100
+        self.watch.tick(0.0)
+        self.assertEqual(self.watch.tick(self.w.SETTLE_S), "reprobe")
+        t = self.w.SETTLE_S + self.w.RETRY_S
+        # Nothing was removed, so a missing card still gets its full grace.
+        self.assertEqual(self.watch.tick(t), "unknown")
+        self.assertEqual(len(self.p.reprobes), 1)
+
     def test_unknown_pipewire_state_retries_without_spending_attempts(self):
         self.p.locked = True
         self.p.states = ["unknown"] * 5 + ["ok"] * 5
