@@ -22,6 +22,9 @@ AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/run/ceralive
+# /sys stays writable for root: the helper writes the card's uevent file, and
+# narrowing /sys to that subtree did not hold on hardware. Without capabilities,
+# only root-owned sysfs attributes are writable.
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes

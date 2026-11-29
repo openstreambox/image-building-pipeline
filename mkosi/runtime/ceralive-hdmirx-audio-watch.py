@@ -51,7 +51,6 @@ MAX_ATTEMPTS = int(os.environ.get("CERALIVE_HDMIRX_AUDIO_MAX_ATTEMPTS", "3"))
 # unit ordering does not prove it has finished enumerating.
 MISSING_GRACE_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_MISSING_GRACE_S", "30"))
 SETTLED_CHECK_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_SETTLED_CHECK_S", "60"))
-GAVE_UP_POLL_S = float(os.environ.get("CERALIVE_HDMIRX_AUDIO_GAVE_UP_POLL_S", "10"))
 
 SYSFS_SOUND = os.environ.get("CERALIVE_AUDIO_SYSFS_ROOT", "/sys/class/sound")
 SYSFS_V4L = os.environ.get("CERALIVE_V4L_SYSFS_ROOT", "/sys/class/video4linux")
@@ -181,17 +180,21 @@ def card_state(card_number):
 
 
 def reprobe(card_id):
+    """'done', 'throttled' (the helper's lock or 30 s limit) or 'failed'."""
     try:
         res = subprocess.run(
             [REPROBE, card_id], capture_output=True, text=True, timeout=10
         )
     except (OSError, subprocess.SubprocessError) as exc:
         log(f"reprobe of {card_id} could not run: {exc}")
-        return False
-    if res.returncode != 0:
-        log(f"reprobe of {card_id} refused: {(res.stderr or res.stdout).strip()}")
-        return False
-    return True
+        return "failed"
+    if res.returncode == 0:
+        return "done"
+    why = (res.stderr or res.stdout).strip()
+    log(f"reprobe of {card_id} refused: {why}")
+    if "rate limited" in why or "already running" in why:
+        return "throttled"
+    return "failed"
 
 
 class Watcher:
@@ -201,15 +204,14 @@ class Watcher:
     the card is healthy ('ok') the watcher stops touching the capture node and
     only re-reads PipeWire every SETTLED_CHECK_S, re-opening an episode if the
     card is parked again (for example after a WirePlumber restart). After it
-    gives up on a source without audio it queries the receiver only every
-    GAVE_UP_POLL_S, to notice the signal dropping.
+    gives up on a source without audio it keeps querying the receiver every
+    tick, so a source switch (signal loss, then a new lock) opens a new episode.
     """
 
     def __init__(self, probes):
         self.p = probes
         self.episode = None
         self.settled_check = None   # next PipeWire check while settled
-        self.quiet_until = 0.0      # no receiver query before this time
 
     def _close(self, why=None):
         if why and self.episode is not None:
@@ -233,21 +235,17 @@ class Watcher:
                 return "settled"
             log(f"{card_id} is parked again; watching the receiver")
             self.settled_check = None
-            self.quiet_until = 0.0
-        if now < self.quiet_until:
-            return "wait"
         if not self.p.signal_locked(node):
             self._close("receiver lost its signal")
             return "no-signal"
         ep = self.episode
         if ep is None:
             ep = self.episode = {
-                "start": now, "next": now + SETTLE_S, "attempts": 0, "calls": 0,
-                "gave_up": False,
+                "next": now + SETTLE_S, "attempts": 0, "calls": 0,
+                "gave_up": False, "missing_since": None,
             }
             log("receiver locked a signal")
         if ep["gave_up"]:
-            self.quiet_until = now + GAVE_UP_POLL_S
             return "wait"
         if now < ep["next"]:
             return "wait"
@@ -258,8 +256,13 @@ class Watcher:
             self._close()
             self.settled_check = now + SETTLED_CHECK_S
             return "ok"
-        if state == "missing" and not ep["attempts"] and now - ep["start"] < MISSING_GRACE_S:
-            state = "unknown"
+        if state != "missing":
+            ep["missing_since"] = None
+        elif not ep["attempts"]:
+            if ep["missing_since"] is None:
+                ep["missing_since"] = now
+            if now - ep["missing_since"] < MISSING_GRACE_S:
+                state = "unknown"
         if state == "unknown":
             ep["next"] = now + UNKNOWN_RETRY_S
             return "unknown"
@@ -269,12 +272,11 @@ class Watcher:
                 "re-probes; the source may send no audio"
             )
             ep["gave_up"] = True
-            self.quiet_until = now + GAVE_UP_POLL_S
             return "gave-up"
         ep["calls"] += 1
         what = "is missing from PipeWire" if state == "missing" else "has no input profile"
         log(f"{card_id} {what} with a signal present; re-probe {ep['attempts'] + 1}")
-        if self.p.reprobe(card_id):
+        if self.p.reprobe(card_id) != "throttled":
             ep["attempts"] += 1
         ep["next"] = now + RETRY_S
         return "reprobe"
