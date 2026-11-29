@@ -376,7 +376,8 @@ setup_pipewire_system_mode() {
   for artifact in pipewire.socket pipewire.service wireplumber.service \
                   10-ceralive-system.conf 10-ceralive-headless.conf \
                   ceralive-pipewire.tmpfiles.conf ceralive-pipewire-bluez.dbus.conf \
-                  ceralive-cerastream-pipewire.dropin.conf; do
+                  ceralive-cerastream-pipewire.dropin.conf \
+                  ceralive-hdmirx-audio-watch.service; do
     [[ -f "${src}/${artifact}" ]] \
       || die "pipewire artifact not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
   done
@@ -422,6 +423,20 @@ setup_pipewire_system_mode() {
   # exists. A /dev/null symlink is what `systemctl --global mask` writes; writing it
   # directly avoids depending on systemctl's user-scope behaviour inside a build
   # chroot, and it is VERIFIED rather than assumed, like mask_service.
+  [[ -f "${CERALIVE_RUNTIME_SRC}/ceralive-audio-reprobe.sh" ]] \
+    || die "audio reprobe helper not found in runtime source"
+  [[ -f "${CERALIVE_RUNTIME_SRC}/ceralive-hdmirx-audio-watch.py" ]] \
+    || die "HDMI-RX audio watcher not found in runtime source"
+  local libexec_dir="${CERALIVE_LIBEXEC_DIR:-/usr/libexec/ceralive}"
+  # The card re-probe helper and the HDMI-RX watcher that calls it once the
+  # receiver locks (WirePlumber probes that card before a source can answer).
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC}/ceralive-audio-reprobe.sh" \
+    "${libexec_dir}/ceralive-audio-reprobe"
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC}/ceralive-hdmirx-audio-watch.py" \
+    "${libexec_dir}/ceralive-hdmirx-audio-watch"
+  install -D -m 0644 "${src}/ceralive-hdmirx-audio-watch.service" \
+    "${unit_dir}/ceralive-hdmirx-audio-watch.service"
+
   local user_unit
   install -d -m 0755 "${user_unit_dir}"
   for user_unit in pipewire.service pipewire.socket filter-chain.service wireplumber.service; do
@@ -437,6 +452,7 @@ setup_pipewire_system_mode() {
   enable_service pipewire.socket
   enable_service pipewire.service
   enable_service wireplumber.service
+  enable_service ceralive-hdmirx-audio-watch.service
 }
 
 # Seven stock Debian/systemd units that this image either can NEVER satisfy or must

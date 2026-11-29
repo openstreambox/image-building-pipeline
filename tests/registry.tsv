@@ -88,6 +88,8 @@ tests/packaging-hygiene.bats	bats	unit	default-bats	absence guards for removed s
 tests/mkosi-contract.bats	bats	unit	default-bats	build-log census signatures and the lint that governs them
 
 # --- shell suites (run order) --------------------------------------------
+tests/audio-card-reprobe.test.sh	shell	unit	default-shell	Selected sound card reprobe (remove then change), input refusal, per-card throttle and bounded udev failures
+tests/hdmirx-audio-watch.test.sh	shell	unit	default-shell	HDMI-RX audio watcher: re-probe only a locked receiver's card without an input profile, bounded per signal episode
 tests/brand-assets-integrity.test.sh	shell	unit	default-shell	vendored brand mark matches brand-assets.lock.json; notice and installer wiring
 tests/fetch-debs-apt-chain.test.sh	shell	integration	default-shell	first-party apt chain: gpg, mTLS, curl fallback, fatal failure legs
 tests/fetch-debs-retry.test.sh	shell	unit	default-shell	fetch retry bounds and backoff
@@ -301,3 +303,4 @@ tests/modem-usbspeed-test.py	helper	unit	invoked-by-suite	RM520N USB 2 quirk dec
 tests/modem-carrierlock.bats	bats	unit	default-bats	FM350-GL carrier unlock: udev rule, oneshot template, install wiring
 tests/modem-carrierlock-test.py	helper	unit	invoked-by-suite	FM350-GL carrier unlock decisions against fake sysfs, mmcli and a pty modem replaying recorded answers
 tests/image-sbom.test.sh	shell	integration	default-shell	Opt-in Debian snapshot, verified APT scope and final CycloneDX inventory
+tests/hdmirx-audio-watch.test.py	helper	unit	invoked-by-suite	Watcher decisions and sysfs/pw-dump/helper probes, driven by hdmirx-audio-watch.test.sh

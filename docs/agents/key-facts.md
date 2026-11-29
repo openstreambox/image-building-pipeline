@@ -5099,7 +5099,15 @@ has never carried this rule, sat flat at 49 fds for 2 h 30 m on the same engine.
 **The trade is stated rather than buried.** Removing the floor restores PR #180's
 original defect IN THE DEGRADED SET ONLY — a board probed with no HDMI audio parks
 the card at `off` and `hw:CARD=HDMIIN` leaves `list-devices` until something
-re-enumerates it. That is an operator-visible limitation, and it is strictly better
+re-enumerates it. `ceralive-hdmirx-audio-watch` (from
+`mkosi/runtime/ceralive-hdmirx-audio-watch.py`, unit in `mkosi/runtime/pipewire/`)
+does that once the receiver locks: it calls `ceralive-audio-reprobe` for the HDMI-RX
+card only while PipeWire lists it without an input profile, at most 3 times per
+signal episode. The helper sends udev `remove` then `change` for that card alone
+(an `add` lacks `SOUND_INITIALIZED` and leaves the card unregistered in PipeWire),
+under a per-card lock and a 30-second throttle; tests are
+`tests/audio-card-reprobe.test.sh` and `tests/hdmirx-audio-watch.test.sh`. The
+profile policy is unchanged, and the trade below still holds: it is strictly better
 than the alternative: the floor's benefit in that same degraded set was never
 demonstrated (the node it publishes cannot start without a signal), while its cost is
 a proven fleet-wide engine death.
