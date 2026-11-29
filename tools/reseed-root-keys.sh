@@ -27,7 +27,9 @@
 #
 # --image wants exactly one A and one B slot by GPT label (rootfs_a/rootfs_b, or
 # the bench overlay's xrootfs_a/xrootfs_b) and checks both read-only before it
-# writes either. The image root is untrusted: a symlink on any path the tool
+# writes either, with each slot mounted where only root can reach it. --root
+# refuses a tree that other users could change while the tool works on it.
+# The image root is untrusted: a symlink on any path the tool
 # reads or writes, or a file where a directory belongs (and the reverse), is
 # refused before anything is written, so nothing outside the slot is touched.
 #
@@ -103,6 +105,66 @@ check_shapes() {
   check_shape "${root}" "${FIRSTBOOT_REL}" file
   check_shape "${root}" "${BAKED_REL}" link-or-file
   check_shape "${root}" "${KEY_ONLY_REL}" file
+}
+
+# --root works on a tree the caller hands in, not on a private mount, so the
+# checks above only hold if nobody else can change the tree between check and
+# use. Walk from / down to every directory on a touched path. Each must belong
+# to root or the caller. Until a directory that also shuts out everyone else
+# (no group or other search bit) has been passed, an ancestor of the tree may
+# be writable by others only with the sticky bit and root ownership (as /tmp
+# is), and a directory inside the tree may not be writable by others at all.
+# Below such a shielding directory nobody else can reach anything.
+check_private_tree() {
+  local root="$1" real dir rel part comp rest
+  local -a dirs=() parents=()
+  real="$(realpath -e -- "${root}")" || die "cannot resolve ${root}"
+  dir="${real}"
+  while [[ "${dir}" != / ]]; do dir="$(dirname -- "${dir}")"; parents=("${dir}" "${parents[@]}"); done
+  for rel in "" "${SEED_REL}" "${SEEDER_REL}" "${UNIT_REL}" "${WANTS_REL}" "${FIRSTBOOT_REL}" \
+      "${BAKED_REL}" "${KEY_ONLY_REL}"; do
+    part=""; rest="${rel}"
+    while :; do
+      dir="${real}${part:+/${part}}"
+      [[ -d "${dir}" && ! -L "${dir}" ]] || break
+      dirs+=("${dir}")
+      [[ "${rest}" == */* ]] || break
+      comp="${rest%%/*}"; rest="${rest#*/}"
+      part="${part:+${part}/}${comp}"
+    done
+  done
+  private_walk ancestor "${parents[@]}" || return 0
+  local d shield covered
+  local -a sorted=() shields=()
+  # Sorted, so each directory comes after its parents; a shielding directory
+  # covers its own subtree only.
+  mapfile -t sorted < <(printf '%s\n' "${dirs[@]}" | LC_ALL=C sort -u)
+  for d in "${sorted[@]}"; do
+    covered=0
+    for shield in "${shields[@]}"; do
+      [[ "${d}" == "${shield}" || "${d}" == "${shield}/"* ]] && { covered=1; break; }
+    done
+    (( covered )) && continue
+    private_dir_ok "${d}" inside "${root}" || shields+=("${d}")
+  done
+}
+
+# Returns 1 once a shielding directory is found (callers stop checking).
+private_walk() {
+  local kind="$1" d; shift
+  for d in "$@"; do private_dir_ok "${d}" "${kind}" "${d}" || return 1; done
+}
+
+private_dir_ok() {
+  local dir="$1" kind="$2" name="$3" uid mode
+  read -r uid mode < <(stat -c '%u %a' -- "${dir}")
+  [[ "${uid}" == 0 || "${uid}" == "${EUID}" ]] || die "refusing ${name}: ${dir} belongs to uid ${uid}"
+  (( (8#${mode} & 8#011) == 0 )) && return 1
+  if (( (8#${mode} & 8#022) != 0 )); then
+    if [[ "${kind}" == ancestor ]] && (( (8#${mode} & 8#1000) != 0 && uid == 0 )); then return 0; fi
+    die "refusing ${name}: ${dir} is writable by other users; use --image, which mounts the slot privately"
+  fi
+  return 0
 }
 
 # A symlink's target exactly, into LINK_TARGET (a variable, because any
@@ -300,6 +362,10 @@ main() {
     release_remote_access_check_keys "${keys}" || exit 1
   fi
   if [[ -n "${root}" ]]; then
+    # Work on the resolved path that was checked, not on a name that could be
+    # re-pointed afterwards.
+    root="$(realpath -e -- "${root}")" || die "cannot resolve ${root}"
+    check_private_tree "${root}"
     if [[ "${mode}" == show ]]; then show_root "${root}" root; else reseed_root "${root}" "${keys}" root; fi
   else
     run_image "${image}" "${keys}" "${mode}"

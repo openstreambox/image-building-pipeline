@@ -130,6 +130,53 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
     /etc/systemd/system/ceralive-ssh-key-seed.service ]
 }
 
+# A base other users can search (bats' own temporary directories usually sit
+# below a private one, which already shields everything under it).
+open_base() {
+  OPEN_BASE="$(mktemp -d /tmp/reseed-root-keys.XXXXXX)"
+  chmod 0755 "$OPEN_BASE"
+}
+
+teardown() {
+  if [ -n "${OPEN_BASE:-}" ]; then rm -rf -- "$OPEN_BASE"; fi
+}
+
+@test "--root refuses a tree that other users could change meanwhile" {
+  open_base
+  local r="$OPEN_BASE/w/r"
+  release_root "$r"
+  chmod -R go-w "$OPEN_BASE"
+  chmod 0777 "$r/root"
+  local before; before="$(tree_sum "$r")"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$r/root is writable by other users"* ]]
+  run bash "$TOOL" --show --root "$r"
+  [ "$status" -ne 0 ]
+  [ "$(tree_sum "$r")" = "$before" ]
+  chmod 0700 "$r/root"
+  chmod 0777 "$OPEN_BASE/w"
+  before="$(tree_sum "$r")"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$OPEN_BASE/w is writable by other users"* ]]
+  [ "$(tree_sum "$r")" = "$before" ]
+  chmod 0755 "$OPEN_BASE/w"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "--root accepts an open tree below a directory only its owner can enter" {
+  open_base
+  local r="$OPEN_BASE/w/r"
+  release_root "$r"
+  chmod 0777 "$r/root"
+  chmod 0700 "$OPEN_BASE/w"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$r"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  cmp "$T/bench.pub" "$r/usr/share/ceralive/ssh/root_authorized_keys.seed"
+}
+
 @test "bad keys change nothing" {
   release_root "$T/r"
   local before; before="$(tree_sum "$T/r")"
@@ -388,5 +435,15 @@ stub_path() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"is not a directory"* ]]
   [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
+  no_leaks
+}
+
+@test "--image accepts a slot with an open directory, mounted privately (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  chmod 0777 "$T/tree/root"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   no_leaks
 }
