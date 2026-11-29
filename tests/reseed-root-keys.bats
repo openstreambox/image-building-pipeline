@@ -147,6 +147,22 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
   [ "$(tree_sum "$T/r")" = "$before" ]
 }
 
+@test "a relative --root path that starts with a dash is not read as an option" {
+  release_root "$T/-slot"
+  cd "$T"
+  run bash "$TOOL" --keys "$T/bench.pub" --root -slot
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  cmp "$T/bench.pub" "$T/-slot/usr/share/ceralive/ssh/root_authorized_keys.seed"
+}
+
+@test "overlapping partition extents are caught" {
+  # shellcheck source=/dev/null
+  source "$TOOL"
+  printf '2048 8192\n10240 40960\n51200 40960\n92160 38912\n' | extents_disjoint
+  if printf '2048 8192\n10240 40960\n51200 40960\n90000 38912\n' | extents_disjoint; then return 1; fi
+  if printf '10240 40960\n2048 8192\n12000 10\n' | extents_disjoint; then return 1; fi
+}
+
 @test "bad keys change nothing" {
   release_root "$T/r"
   local before; before="$(tree_sum "$T/r")"
@@ -361,7 +377,7 @@ image_case() {
 stub_path() {
   mkdir -p "$T/stub"
   local tool real
-  for tool in losetup e2fsck; do
+  for tool in losetup e2fsck mount; do
     real="$(command -v "$tool")"
     printf '#!/bin/sh\nprintf "%%s\\n" "%s $*" >>"%s/calls"\n[ "%s" = e2fsck ] && [ -e "%s/e2fsck-fails" ] && exit 4\nexec "%s" "$@"\n' \
       "$tool" "$T" "$tool" "$T" "$real" >"$T/stub/$tool"
@@ -415,5 +431,52 @@ stub_path() {
   make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
   run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  no_leaks
+}
+
+@test "slots mount nodev,nosuid,noexec inside a private directory under /run (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  stub_path
+  run env PATH="$T/stub:$PATH" bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(grep -c '^mount -t ext4 -o [^ ]*nodev,nosuid,noexec [^ ]* /run/reseed-root-keys\.[^/ ]*/slot$' "$T/calls")" -eq 4 ] \
+    || { cat "$T/calls"; return 1; }
+  [ "$(grep -c '^mount -t ext4 -o ro,noload,' "$T/calls")" -eq 2 ]
+  local left=(/run/reseed-root-keys.*)
+  [ ! -e "${left[0]}" ]
+  no_leaks
+}
+
+@test "an image other users can write is refused (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  chmod 0666 "$T/disk.raw"
+  local before; before="$(sha256sum <"$T/disk.raw")"
+  run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"image is writable by other users"* ]]
+  [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
+  no_leaks
+}
+
+@test "a slot with an external journal is refused before any mount (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  local loop; loop="$(losetup --find --show --partscan "$T/disk.raw")"
+  udevadm settle 2>/dev/null || true
+  mkfs.ext4 -q -F -O journal_dev -b 4096 "${loop}p4"
+  mkfs.ext4 -q -F -b 4096 -J device="${loop}p4" -d "$T/tree" "${loop}p3"
+  losetup -d "$loop"
+  local before; before="$(sha256sum <"$T/disk.raw")"
+  stub_path
+  run env PATH="$T/stub:$PATH" bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"rootfs_b: uses an external journal"* ]]
+  if grep -q '^mount ' "$T/calls"; then cat "$T/calls"; return 1; fi
+  [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
   no_leaks
 }

@@ -28,7 +28,11 @@
 #
 # --image wants exactly one A and one B slot by GPT label (rootfs_a/rootfs_b, or
 # the bench overlay's xrootfs_a/xrootfs_b) and checks both read-only before it
-# writes either, with each slot mounted where only root can reach it. --root
+# writes either, with each slot mounted where only root can reach it; the
+# partitions must not overlap and each slot must be ext4 with an internal
+# journal. Mounting an image as root still trusts the kernel's ext4 code with
+# its content, and a process that already holds the image file open for
+# writing is not something the tool can revoke. --root
 # never runs as root: a tree handed in by path stays reachable by other users.
 # The image root is untrusted: a symlink on any path the tool
 # reads or writes, or a file where a directory belongs (and the reverse), is
@@ -116,10 +120,18 @@ link_target() {
   LINK_TARGET="${LINK_TARGET%$'\n.'}"
 }
 
+# Owner execute bit from the mode, not [[ -x ]]: slots are mounted noexec,
+# and access() would call every file there non-executable.
+owner_executable() {
+  local mode
+  mode="$(stat -c %a -- "$1")" || return 1
+  (( (8#${mode} & 8#100) != 0 ))
+}
+
 seeder_enabled() {
   local root="$1"
-  [[ -f "${root}/${SEEDER_REL}" && -x "${root}/${SEEDER_REL}" && -f "${root}/${UNIT_REL}" \
-    && -L "${root}/${WANTS_REL}" ]] || return 1
+  [[ -f "${root}/${SEEDER_REL}" && -f "${root}/${UNIT_REL}" && -L "${root}/${WANTS_REL}" ]] || return 1
+  owner_executable "${root}/${SEEDER_REL}" || return 1
   link_target "${root}/${WANTS_REL}"
   [[ "${LINK_TARGET}" == "/${UNIT_REL}" || "${LINK_TARGET}" == ../ceralive-ssh-key-seed.service ]]
 }
@@ -184,7 +196,7 @@ reseed_root() {
   check_root "${root}" "${label}"
   write_seed "${root}" "${keys}"
 
-  if [[ ! -f "${root}/${SEEDER_REL}" || ! -x "${root}/${SEEDER_REL}" ]]; then
+  if [[ ! -f "${root}/${SEEDER_REL}" ]] || ! owner_executable "${root}/${SEEDER_REL}"; then
     install -D -m 0755 "${REMOTE_ACCESS_SRC}/ceralive-ssh-key-seed.sh" "${root}/${SEEDER_REL}"
     say "${label}: installed the seeder"
   fi
@@ -215,12 +227,14 @@ image_root_parts() {
 }
 
 # Loop device and mount point of the image being changed; globals so the EXIT
-# trap still sees them after run_image returns. The mount point sits inside a
-# 0700 root-owned directory: a mounted slot's own directory modes would
-# otherwise let other local users change it between the checks and the writes.
+# trap still sees them after run_image returns. The mount point sits in a
+# 0700 directory under /run (root-owned, writable by root only), so no other
+# local user can reach a mounted slot or move the directory between the
+# checks and the writes.
 IMAGE_LOOP=""
 IMAGE_DIR=""
 IMAGE_MNT=""
+IMAGE_FD=""
 cleanup_image() {
   if [[ -n "${IMAGE_MNT}" ]]; then
     if mountpoint -q "${IMAGE_MNT}" 2>/dev/null; then umount "${IMAGE_MNT}" || true; fi
@@ -228,25 +242,73 @@ cleanup_image() {
   fi
   if [[ -n "${IMAGE_DIR}" ]]; then rmdir "${IMAGE_DIR}" 2>/dev/null || true; fi
   if [[ -n "${IMAGE_LOOP}" ]]; then losetup -d "${IMAGE_LOOP}" || true; fi
+  if [[ -n "${IMAGE_FD}" ]]; then exec {IMAGE_FD}>&- || true; fi
+}
+
+# Partition extents (start size, in sectors) as the kernel exposes them must
+# be disjoint, or a write to a root slot could land in another partition.
+extents_disjoint() {
+  local -a starts=() sizes=()
+  local a b i j
+  while read -r a b; do starts+=("${a}"); sizes+=("${b}"); done
+  for ((i = 0; i < ${#starts[@]}; i++)); do
+    for ((j = i + 1; j < ${#starts[@]}; j++)); do
+      if (( starts[i] < starts[j] + sizes[j] && starts[j] < starts[i] + sizes[i] )); then
+        return 1
+      fi
+    done
+  done
+}
+
+part_extents() {
+  local dev="$1" part name
+  for part in "${dev}"p*; do
+    [[ -b "${part}" ]] || continue
+    name="$(basename -- "${part}")"
+    printf '%s %s\n' "$(<"/sys/class/block/${name}/start")" "$(<"/sys/class/block/${name}/size")"
+  done
+}
+
+# A slot must be plain ext4 with its journal inside it: an external journal
+# would make the read-write mount open another block device.
+check_slot_fs() {
+  local part="$1" label="$2" type header
+  type="$(blkid -p -s TYPE -o value "${part}" 2>/dev/null || true)"
+  [[ "${type}" == ext4 ]] || die "${label}: not ext4 (${type:-unknown})"
+  header="$(dumpe2fs -h "${part}" 2>/dev/null)" || die "${label}: cannot read the ext4 superblock"
+  if grep -qE '^Journal (device|UUID):' <<<"${header}"; then
+    die "${label}: uses an external journal; refusing to mount it read-write"
+  fi
 }
 
 run_image() {
-  local image="$1" keys="$2" mode="$3" mnt part label out labels
+  local image="$1" keys="$2" mode="$3" mnt part label out labels uid perm
   local -a parts=() names=()
   [[ ${EUID} -eq 0 ]] || die "--image needs root (loop devices and mounts)"
   [[ -f "${image}" && ! -L "${image}" ]] || die "not a regular file: ${image}"
   trap cleanup_image EXIT
-  IMAGE_DIR="$(mktemp -d)"
+  # Open the image once and attach that file, so renaming or replacing the
+  # path afterwards changes nothing. It must belong to root or the invoking
+  # user and not be writable by anyone else.
+  if [[ "${mode}" == show ]]; then exec {IMAGE_FD}<"${image}"; else exec {IMAGE_FD}<>"${image}"; fi
+  read -r uid perm < <(stat -L -c '%u %a' "/proc/self/fd/${IMAGE_FD}")
+  [[ "${uid}" == 0 || "${uid}" == "${SUDO_UID:-0}" ]] || die "image belongs to uid ${uid}"
+  (( (8#${perm} & 8#022) == 0 )) || die "image is writable by other users"
+  [[ -f "/proc/self/fd/${IMAGE_FD}" ]] || die "not a regular file: ${image}"
+  read -r uid perm < <(stat -c '%u %a' /run)
+  if [[ "${uid}" != 0 ]] || (( (8#${perm} & 8#022) != 0 )); then die "/run is not root-only; refusing"; fi
+  IMAGE_DIR="$(mktemp -d -p /run reseed-root-keys.XXXXXX)"
   chmod 0700 "${IMAGE_DIR}"
   IMAGE_MNT="${IMAGE_DIR}/slot"
   mkdir -m 0700 "${IMAGE_MNT}"
   mnt="${IMAGE_MNT}"
   if [[ "${mode}" == show ]]; then
-    IMAGE_LOOP="$(losetup --find --show --read-only --partscan "${image}")"
+    IMAGE_LOOP="$(losetup --find --show --read-only --partscan "/proc/self/fd/${IMAGE_FD}")"
   else
-    IMAGE_LOOP="$(losetup --find --show --partscan "${image}")"
+    IMAGE_LOOP="$(losetup --find --show --partscan "/proc/self/fd/${IMAGE_FD}")"
   fi
   udevadm settle 2>/dev/null || true
+  part_extents "${IMAGE_LOOP}" | extents_disjoint || die "partitions overlap; refusing"
   while read -r part label; do
     parts+=("${part}"); names+=("${label}")
   done < <(image_root_parts "${IMAGE_LOOP}")
@@ -256,10 +318,11 @@ run_image() {
     "rootfs_a rootfs_b " | "xrootfs_a xrootfs_b ") ;;
     *) die "expected one A and one B root slot (rootfs_a/rootfs_b or xrootfs_a/xrootfs_b), found: ${labels:-none}" ;;
   esac
-  local i
+  local i opts=nodev,nosuid,noexec
+  for i in "${!parts[@]}"; do check_slot_fs "${parts[i]}" "${names[i]}"; done
   if [[ "${mode}" == show ]]; then
     for i in "${!parts[@]}"; do
-      mount -o ro,noload "${parts[i]}" "${mnt}"
+      mount -t ext4 -o "ro,noload,${opts}" "${parts[i]}" "${mnt}"
       show_root "${mnt}" "${names[i]}"
       umount "${mnt}"
     done
@@ -267,18 +330,18 @@ run_image() {
   fi
   # Check every slot read-only first, so a refusal leaves the image untouched.
   for i in "${!parts[@]}"; do
-    mount -o ro,noload "${parts[i]}" "${mnt}"
+    mount -t ext4 -o "ro,noload,${opts}" "${parts[i]}" "${mnt}"
     check_root "${mnt}" "${names[i]}"
     umount "${mnt}"
   done
   for i in "${!parts[@]}"; do
-    mount "${parts[i]}" "${mnt}"
+    mount -t ext4 -o "${opts}" "${parts[i]}" "${mnt}"
     reseed_root "${mnt}" "${keys}" "${names[i]}"
     umount "${mnt}"
     out="$(e2fsck -fn "${parts[i]}" 2>&1)" \
       || { printf '%s\n' "${out}" >&2; die "${names[i]}: e2fsck reports errors after the change"; }
   done
-  sync -f "${image}"
+  sync -f "/proc/self/fd/${IMAGE_FD}"
 }
 
 main() {
@@ -308,10 +371,12 @@ main() {
     # --root runs only with the caller's own rights; as root, use --image,
     # which mounts each slot where only root can reach it.
     [[ ${EUID} -ne 0 ]] || die "--root does not run as root; use --image, which mounts each slot privately"
+    [[ "${root}" == /* ]] || root="./${root}"   # never read as an option
     if [[ "${mode}" == show ]]; then show_root "${root}" root; else reseed_root "${root}" "${keys}" root; fi
   else
     run_image "${image}" "${keys}" "${mode}"
   fi
 }
 
-main "$@"
+# Sourced (tests), only the functions load.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
