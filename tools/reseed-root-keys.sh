@@ -28,7 +28,8 @@
 # --image wants exactly one A and one B slot by GPT label (rootfs_a/rootfs_b, or
 # the bench overlay's xrootfs_a/xrootfs_b) and checks both read-only before it
 # writes either. The image root is untrusted: a symlink on any path the tool
-# reads or writes is refused, so nothing outside the slot is touched.
+# reads or writes, or a file where a directory belongs (and the reverse), is
+# refused before anything is written, so nothing outside the slot is touched.
 #
 # shellcheck shell=bash
 
@@ -66,46 +67,64 @@ fingerprints() {
 }
 
 # The image root is untrusted input to a root-run tool: an absolute symlink
-# inside it (root/.ssh -> /root) would send a read, write or rm to the host.
-# Refuse any symlink among the existing components of a path we touch; the
-# last component is checked too unless the caller allows a link there.
-guard_path() {
-  local root="$1" rel="$2" allow_last_link="${3:-0}" part="" comp rest="$2"
-  while [[ -n "${rest}" ]]; do
-    comp="${rest%%/*}"
-    if [[ "${rest}" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+# inside it (root/.ssh -> /root) would send a read, write or rm to the host,
+# and a file where a directory belongs (or the reverse) would fail or misplace
+# a write halfway. check_shape refuses both before anything is written: every
+# existing parent component must be a real directory, and an existing last
+# component must be of the expected kind. Tests use [[ ! -L ]] before any
+# test that follows links.
+#   kind: file (regular file), link (symlink), link-or-file
+check_shape() {
+  local root="$1" rel="$2" kind="$3" part="" comp rest="$2" leaf
+  while [[ "${rest}" == */* ]]; do
+    comp="${rest%%/*}"; rest="${rest#*/}"
     part="${part:+${part}/}${comp}"
-    [[ -z "${rest}" && "${allow_last_link}" == 1 ]] && return 0
     if [[ -L "${root}/${part}" ]]; then
       die "refusing /${rel}: /${part} is a symlink inside the image root"
     fi
     [[ -e "${root}/${part}" ]] || return 0
+    [[ -d "${root}/${part}" ]] || die "refusing /${rel}: /${part} is not a directory"
   done
+  leaf="${root}/${rel}"
+  [[ -L "${leaf}" || -e "${leaf}" ]] || return 0
+  case "${kind}" in
+    file) [[ ! -L "${leaf}" && -f "${leaf}" ]] || die "refusing /${rel}: not a regular file" ;;
+    link) [[ -L "${leaf}" ]] || die "refusing /${rel}: not a symlink" ;;
+    link-or-file) [[ -L "${leaf}" ]] || [[ -f "${leaf}" ]] || die "refusing /${rel}: neither a symlink nor a regular file" ;;
+  esac
 }
 
-guard_paths() {
+check_shapes() {
   local root="$1"
-  guard_path "${root}" "${SEED_REL}"
-  guard_path "${root}" "${SEEDER_REL}"
-  guard_path "${root}" "${UNIT_REL}"
-  guard_path "${root}" "${WANTS_REL}" 1
-  guard_path "${root}" "${FIRSTBOOT_REL}"
-  guard_path "${root}" "${BAKED_REL}" 1
-  guard_path "${root}" "${KEY_ONLY_REL}"
+  check_shape "${root}" "${SEED_REL}" file
+  check_shape "${root}" "${SEEDER_REL}" file
+  check_shape "${root}" "${UNIT_REL}" file
+  check_shape "${root}" "${WANTS_REL}" link
+  check_shape "${root}" "${FIRSTBOOT_REL}" file
+  check_shape "${root}" "${BAKED_REL}" link-or-file
+  check_shape "${root}" "${KEY_ONLY_REL}" file
+}
+
+# A symlink's target exactly, into LINK_TARGET (a variable, because any
+# $(...) around it would strip trailing newlines again).
+LINK_TARGET=""
+link_target() {
+  LINK_TARGET="$(readlink -- "$1"; printf .)"
+  LINK_TARGET="${LINK_TARGET%$'\n.'}"
 }
 
 seeder_enabled() {
-  local root="$1" target
+  local root="$1"
   [[ -f "${root}/${SEEDER_REL}" && -x "${root}/${SEEDER_REL}" && -f "${root}/${UNIT_REL}" \
     && -L "${root}/${WANTS_REL}" ]] || return 1
-  target="$(readlink "${root}/${WANTS_REL}")"
-  [[ "${target}" == "/${UNIT_REL}" || "${target}" == ../ceralive-ssh-key-seed.service ]]
+  link_target "${root}/${WANTS_REL}"
+  [[ "${LINK_TARGET}" == "/${UNIT_REL}" || "${LINK_TARGET}" == ../ceralive-ssh-key-seed.service ]]
 }
 
 show_root() {
   local root="$1" label="$2" baked
   [[ -d "${root}" ]] || die "not a directory: ${root}"
-  guard_paths "${root}"
+  check_shapes "${root}"
   say "${label}: seed:"
   fingerprints "${root}/${SEED_REL}" | sed 's/^/  /'
   if seeder_enabled "${root}"; then
@@ -114,17 +133,22 @@ show_root() {
     say "${label}: seeder: missing or not enabled"
   fi
   if [[ -L "${root}/${BAKED_REL}" ]]; then
-    baked="link to $(readlink "${root}/${BAKED_REL}")"
+    link_target "${root}/${BAKED_REL}"
+    baked="link to ${LINK_TARGET@Q}"
   elif [[ -e "${root}/${BAKED_REL}" ]]; then
     baked="regular file (replaced at first boot, never read)"
   else
     baked=absent
   fi
   say "${label}: /${BAKED_REL}: ${baked}"
-  if [[ -f "${root}/${KEY_ONLY_REL}" ]] && grep -qix 'PasswordAuthentication no' "${root}/${KEY_ONLY_REL}"; then
-    say "${label}: sshd: key only"
+  # Reported as what the slot carries, not as effective sshd policy (another
+  # drop-in could override it): the first-boot check proves the behaviour.
+  if [[ ! -e "${root}/${KEY_ONLY_REL}" ]]; then
+    say "${label}: sshd: no key-only drop-in"
+  elif cmp -s "${REMOTE_ACCESS_SRC}/05-ceralive-key-only.conf" "${root}/${KEY_ONLY_REL}"; then
+    say "${label}: sshd: key-only drop-in as built"
   else
-    say "${label}: sshd: image default"
+    say "${label}: sshd: key-only drop-in differs from the build's"
   fi
 }
 
@@ -133,7 +157,7 @@ show_root() {
 check_root() {
   local root="$1" label="$2"
   [[ -d "${root}" ]] || die "not a directory: ${root}"
-  guard_paths "${root}"
+  check_shapes "${root}"
   # The store the seeder writes to is created by first-boot hardening; a slot
   # without it would never link root's authorized_keys to the store.
   [[ -f "${root}/${FIRSTBOOT_REL}" ]] \
@@ -169,7 +193,7 @@ reseed_root() {
     ln -sfn "/${UNIT_REL}" "${root}/${WANTS_REL}"
     say "${label}: enabled ceralive-ssh-key-seed.service"
   fi
-  if [[ -f "${root}/${BAKED_REL}" && ! -L "${root}/${BAKED_REL}" ]]; then
+  if [[ ! -L "${root}/${BAKED_REL}" && -f "${root}/${BAKED_REL}" ]]; then
     rm -f -- "${root}/${BAKED_REL}"
     say "${label}: removed a regular /${BAKED_REL} (first boot replaces it with the store link)"
   fi
@@ -188,14 +212,18 @@ image_root_parts() {
 }
 
 # Loop device and mount point of the image being changed; globals so the EXIT
-# trap still sees them after run_image returns.
+# trap still sees them after run_image returns. The mount point sits inside a
+# 0700 root-owned directory: a mounted slot's own directory modes would
+# otherwise let other local users change it between the checks and the writes.
 IMAGE_LOOP=""
+IMAGE_DIR=""
 IMAGE_MNT=""
 cleanup_image() {
   if [[ -n "${IMAGE_MNT}" ]]; then
     if mountpoint -q "${IMAGE_MNT}" 2>/dev/null; then umount "${IMAGE_MNT}" || true; fi
     rmdir "${IMAGE_MNT}" 2>/dev/null || true
   fi
+  if [[ -n "${IMAGE_DIR}" ]]; then rmdir "${IMAGE_DIR}" 2>/dev/null || true; fi
   if [[ -n "${IMAGE_LOOP}" ]]; then losetup -d "${IMAGE_LOOP}" || true; fi
 }
 
@@ -205,7 +233,10 @@ run_image() {
   [[ ${EUID} -eq 0 ]] || die "--image needs root (loop devices and mounts)"
   [[ -f "${image}" && ! -L "${image}" ]] || die "not a regular file: ${image}"
   trap cleanup_image EXIT
-  IMAGE_MNT="$(mktemp -d)"
+  IMAGE_DIR="$(mktemp -d)"
+  chmod 0700 "${IMAGE_DIR}"
+  IMAGE_MNT="${IMAGE_DIR}/slot"
+  mkdir -m 0700 "${IMAGE_MNT}"
   mnt="${IMAGE_MNT}"
   if [[ "${mode}" == show ]]; then
     IMAGE_LOOP="$(losetup --find --show --read-only --partscan "${image}")"

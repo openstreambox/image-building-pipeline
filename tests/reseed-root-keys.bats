@@ -163,7 +163,7 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
   [[ "$output" == *"$(ssh-keygen -l -f "$T/support.pub" | awk '{print $2}')"* ]]
   [[ "$output" == *"seeder: enabled"* ]]
   [[ "$output" == *"regular file (replaced at first boot, never read)"* ]]
-  [[ "$output" == *"sshd: key only"* ]]
+  [[ "$output" == *"sshd: key-only drop-in as built"* ]]
   [ "$(tree_sum "$T/r")" = "$before" ]
   run bash "$TOOL" --show --keys "$T/bench.pub" --root "$T/r"
   [ "$status" -ne 0 ]
@@ -180,12 +180,55 @@ tree_sum() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort && find 
   [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
 }
 
-@test "an empty key-only drop-in is not reported as key only" {
+@test "a key-only drop-in is reported as built only when it matches the build's" {
   release_root "$T/r"
+  run bash "$TOOL" --show --root "$T/r"
+  [[ "$output" == *"sshd: no key-only drop-in"* ]]
   install -D -m 0644 /dev/null "$T/r/etc/ssh/sshd_config.d/05-ceralive-key-only.conf"
   run bash "$TOOL" --show --root "$T/r"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"sshd: image default"* ]]
+  [[ "$output" == *"sshd: key-only drop-in differs from the build's"* ]]
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication yes\n' \
+    >"$T/r/etc/ssh/sshd_config.d/05-ceralive-key-only.conf"
+  run bash "$TOOL" --show --root "$T/r"
+  [[ "$output" == *"sshd: key-only drop-in differs from the build's"* ]]
+}
+
+@test "a file where a directory belongs, or the reverse, is refused before any write" {
+  release_root "$T/r"
+  rm -r "$T/r/usr/share/ceralive/ssh"; printf 'x\n' >"$T/r/usr/share/ceralive/ssh"
+  local before; before="$(tree_sum "$T/r")"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/usr/share/ceralive/ssh is not a directory"* ]]
+  [ "$(tree_sum "$T/r")" = "$before" ]
+  release_root "$T/r2"
+  rm "$T/r2/usr/share/ceralive/ssh/root_authorized_keys.seed"
+  mkdir "$T/r2/usr/share/ceralive/ssh/root_authorized_keys.seed"
+  before="$(tree_sum "$T/r2")"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r2"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"root_authorized_keys.seed: not a regular file"* ]]
+  [ "$(tree_sum "$T/r2")" = "$before" ]
+  release_root "$T/r3"
+  rm "$T/r3/etc/systemd/system/multi-user.target.wants/ceralive-ssh-key-seed.service"
+  mkdir "$T/r3/etc/systemd/system/multi-user.target.wants/ceralive-ssh-key-seed.service"
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r3"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ceralive-ssh-key-seed.service: not a symlink"* ]]
+}
+
+@test "an enable link whose target ends in a newline is not taken as enabled" {
+  release_root "$T/r"
+  ln -sfn "/etc/systemd/system/ceralive-ssh-key-seed.service"$'\n' \
+    "$T/r/etc/systemd/system/multi-user.target.wants/ceralive-ssh-key-seed.service"
+  run bash "$TOOL" --show --root "$T/r"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"seeder: missing or not enabled"* ]]
+  run bash "$TOOL" --keys "$T/bench.pub" --root "$T/r"
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$T/r/etc/systemd/system/multi-user.target.wants/ceralive-ssh-key-seed.service"; printf .)" = \
+    "/etc/systemd/system/ceralive-ssh-key-seed.service"$'\n.' ]
 }
 
 # --- raw images (root only: loop devices and mounts) ---------------------------
@@ -214,8 +257,9 @@ make_image() {
 
 # No loop device or mount of this test's image may outlive the tool.
 no_leaks() {
-  ! losetup -j "$T/disk.raw" | grep -q .
-  ! grep -q "$T" /proc/self/mounts
+  # (a bare "! cmd" does not fail a Bats test unless it is the last command)
+  [ -z "$(losetup -j "$T/disk.raw")" ] || { losetup -j "$T/disk.raw"; return 1; }
+  if grep -qF "$T" /proc/self/mounts; then grep -F "$T" /proc/self/mounts; return 1; fi
 }
 
 @test "--image rewrites both root slots and nothing else (root only)" {
@@ -291,6 +335,58 @@ image_case() {
   [[ "$output" == *"expected one A and one B root slot"* ]]
   run bash "$TOOL" --show --image "$T/disk.raw"
   [ "$status" -ne 0 ]
+  [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
+  no_leaks
+}
+
+# Stub directory first on PATH: records each call and runs the real tool,
+# except e2fsck, which can be made to fail.
+stub_path() {
+  mkdir -p "$T/stub"
+  local tool real
+  for tool in losetup e2fsck; do
+    real="$(command -v "$tool")"
+    printf '#!/bin/sh\nprintf "%%s\\n" "%s $*" >>"%s/calls"\n[ "%s" = e2fsck ] && [ -e "%s/e2fsck-fails" ] && exit 4\nexec "%s" "$@"\n' \
+      "$tool" "$T" "$tool" "$T" "$real" >"$T/stub/$tool"
+    chmod +x "$T/stub/$tool"
+  done
+}
+
+@test "--show attaches the image read-only and never runs e2fsck (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  stub_path
+  run env PATH="$T/stub:$PATH" bash "$TOOL" --show --image "$T/disk.raw"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q -- '^losetup --find --show --read-only --partscan ' "$T/calls"
+  if grep -q '^e2fsck' "$T/calls"; then cat "$T/calls"; return 1; fi
+  no_leaks
+}
+
+@test "a slot that fails e2fsck after the write fails the run (root only)" {
+  need_root_tools
+  release_root "$T/tree"
+  make_image rootfs_a "$T/tree" rootfs_b "$T/tree"
+  stub_path
+  : >"$T/e2fsck-fails"
+  run env PATH="$T/stub:$PATH" bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"rootfs_a: e2fsck reports errors after the change"* ]]
+  grep -q '^e2fsck -fn ' "$T/calls"
+  no_leaks
+}
+
+@test "a malformed second slot leaves the first one unwritten (root only)" {
+  need_root_tools
+  release_root "$T/good"
+  release_root "$T/bad"
+  rm -r "$T/bad/usr/share/ceralive/ssh"; printf 'x\n' >"$T/bad/usr/share/ceralive/ssh"
+  make_image rootfs_a "$T/good" rootfs_b "$T/bad"
+  local before; before="$(sha256sum <"$T/disk.raw")"
+  run bash "$TOOL" --keys "$T/bench.pub" --image "$T/disk.raw"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is not a directory"* ]]
   [ "$(sha256sum <"$T/disk.raw")" = "$before" ]
   no_leaks
 }
