@@ -907,8 +907,9 @@ exceptions are two arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
 `1.24.2-2~ceralive.3+osb2`, with the fm350gl `+CGCONTRDP` fix and the two-digit AcT
 `+CREG`/`+CGREG`/`+CEREG` fix
 ([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb2--2026-11-25)),
-and the sender `srtla` `4.2.0+osb1`, with reloaded-uplink registration and fresh-link
-probation ([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb1-2026-11-25)).
+and the sender `srtla` `4.2.0+osb2`, with reloaded-uplink registration, fresh-link
+probation, signal handlers installed before startup and reload lookups off the packet loop
+([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb2-2026-11-30)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
 Every package a build takes from `--first-party-local-debs` is pinned in the

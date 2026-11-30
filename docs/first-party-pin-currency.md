@@ -356,9 +356,71 @@ the physical-device reconnect path is not qualified. The CeraUI PR pinning this
 sender in its own CI is separate. No image was built or flashed, and APT serving,
 installation and hardware were not checked for this combined pin change.
 
+## Downstream srtla sender rebuild +osb2 (2026-11-30)
+
+On arm64 the image now selects `srtla` `4.2.0+osb2`: the `+osb1` sender below
+plus two more fork changes.
+
+- [openstreambox/srtla-send-rs#18](https://github.com/openstreambox/srtla-send-rs/pull/18)
+  installs the SIGHUP, SIGTERM and SIGINT handlers in `main`, before the sender
+  publishes its stats file or opens the control socket or the SRT listener.
+  Every earlier sender published those first and caught signals only after uplink
+  setup, so a stop or a reload in that window killed it by signal and left a stale
+  stats file. A SIGTERM or SIGINT during uplink setup now cancels the setup.
+  Stated limit: a hostname lookup already running on the blocking pool, or the
+  synchronous read of the IP list, can still hold a startup SIGTERM until it
+  returns (up to the resolver timeout). The exit is then clean but late.
+- [openstreambox/srtla-send-rs#19](https://github.com/openstreambox/srtla-send-rs/pull/19)
+  moves the receiver hostname lookups that a reload needs for new sockets off the
+  packet loop. Before, a reload that added or re-created a link resolved the
+  hostname inside the event loop, once per new socket, so every link already
+  sending stopped until the resolver answered (about 10 s per socket with a
+  silent resolver at glibc defaults). The lookups now run on a separate thread
+  and the reload applies when they answer. Everything else keeps the old order:
+  a SIGHUP that arrives during the lookups is read after that reload, and
+  re-homing waits for it. A reload with no new socket, or to an IP literal,
+  applies at once. A link added while DNS is down still fails as before; the rest
+  of the bond keeps streaming.
+
+- **Source:** openstreambox/srtla-send-rs `osb/release/v4.2.0-osb2` at
+  `2cf38b809570f676c5423066e8a0e4d634edda8b`: `osb/release/v4.2.0-osb1`
+  (`0ae0dceb`), then #18 (head `85f687df`) and #19 (head `b8b5ae44`, stacked on
+  #18) as a fast-forward, and one commit that sets the crate version to
+  `4.2.0+osb2`. The dependency closure is 4.2.0's.
+- **Tests at that commit:** `cargo fmt --check` clean;
+  `cargo test --workspace --features test-internals` 795 pass and 2 fail, the
+  2 being `device_binding::a_failed_flush_*`, which fail the same way on the
+  base on that host; the release version and deb ordering contract scripts pass.
+- **Build:** the `+osb1` recipe below with only the source pin, release tag name
+  (`v4.2.0+osb2`) and output file name changed. In the same session a control
+  rebuild of v4.2.0 matched the release deb exactly, and a second build of
+  `+osb2` matched the first.
+- **Against 4.2.0's deb:** paths, modes, ownership and timestamps are
+  identical. `DEBIAN/control` differs in `Version` and `Installed-Size` (5000 to
+  5168), and `/usr/bin/srtla_send` differs. Under user-mode emulation with the
+  build's arm64 libc, `srtla_send -v` prints `4.2.0+osb2 [srtla_send]` and
+  `--capabilities-json` equals `+osb1`'s apart from `version`.
+- **CeraUI contract:** command line, capability document, stats file, control
+  socket and the reload interface (`SIGHUP` with the ips file and bind map) are
+  unchanged. Only the timing changes: signals are caught earlier, and a reload
+  that needs a lookup applies when the lookup answers instead of blocking the loop.
+  Not yet run on hardware with this package; the image's own acceptance run
+  covers it.
+- **Ordering:** `4.2.0+osb1 < 4.2.0+osb2 < 4.2.1`; the pin-currency check
+  compares it with the `4.2.0` release it was rebuilt from.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `srtla_4.2.0+osb2_arm64.deb` | `f46924cd6bb0ef72ea6037200f5646951844ace95d064d986772079167062ee2` |
+
+Executable `usr/bin/srtla_send`:
+`ec6d699ed8ebabe0b91b9e0b73eca52d5413fc76677b387b34be92fc66529bed`.
+
 ## Downstream srtla sender rebuild +osb1 (2026-11-25)
 
-On arm64 the image now selects `srtla` `4.2.0+osb1`: CeraLive's v4.2.0 sender plus
+Until the `+osb2` receipt above, arm64 selected `srtla` `4.2.0+osb1`: CeraLive's v4.2.0 sender plus
 two fork changes,
 [openstreambox/srtla-send-rs#12](https://github.com/openstreambox/srtla-send-rs/pull/12)
 (register a replacement uplink socket as soon as a reload opens it) and
