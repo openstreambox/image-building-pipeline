@@ -1122,6 +1122,23 @@ typec_rock_reprobe_fixture() {
   export CERALIVE_TYPEC_REBIND_GAP=0 CERALIVE_TYPEC_BIND_WAIT=0
 }
 
+# typec_rock_wake_fixture <root> — the J11 state measured on a ROCK 5B+ with a
+# modem on J11 at power-on: back power present, a partner,
+# port0 source/host, the OTG role switch at host, and nothing enumerated under
+# the OTG controller (only its two root hubs). Settle times, spacing and the
+# device-role gap are zero, so each recheck run is one decision.
+typec_rock_wake_fixture() {
+  local root="$1"
+  typec_rock_reprobe_fixture "$root"
+  rm -f "$root/run/nopartner"
+  mkdir -p "$root/typec/port0-partner" \
+    "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch"
+  printf 'host\n' >"$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  printf 'host\n' >"$root/iio/role-held"
+  export CERALIVE_TYPEC_WAKE_SETTLE=0 CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
+  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0
+}
+
 # typec_fake_rest_state <root> — the unattached state the fake tcpm rests in:
 # SRC_UNATTACHED or SNK_UNATTACHED, or `none` when no reset or probe has run.
 # A port_type write leaves a reset pending; the fake resolves it at the next
@@ -1255,6 +1272,28 @@ run_typec_rock() {
             builtin printf "[source] sink\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/power_role"
           fi
           [[ "$2" != sink || ! -e "$CERALIVE_TYPEC_IIO_DIR/reject-preferred-sink" ]] || return 1
+          ;;
+        "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role)
+          # Fake dwc3 role switch: every write is recorded. wake-enumerates: the
+          # device stuck behind the xHCI enumerates once host is written back.
+          # detach-on-device: the partner leaves during the device step and
+          # tcpm sets none. reject-role-<value>: the kernel refuses that write.
+          # The shell truncates the file before the write; sysfs never does, so
+          # a refused write puts the role the fake kernel holds back.
+          builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/role-writes"
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reject-role-$2" ]]; then
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            return 1
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-device" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            builtin printf "none\n" | tee "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            return 0
+          fi
+          builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-held"
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/wake-enumerates" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_OTG_DEV/xhci-hcd.3.auto/usb3/3-1"
+          fi
           ;;
         "$CERALIVE_TYPEC_RUN_DIR/reprobe")
           if [[ "$2" == attempted &&

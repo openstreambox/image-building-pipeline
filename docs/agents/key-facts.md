@@ -6110,6 +6110,32 @@ Guards: the "typec policy: fusb302 rebind …" cases and their neighbours in
 `runtime-services.bats` drive a mocked sysfs whose fake kernel removes and restores the
 driver link and `port0` and can create the partner.
 
+**Host with a partner, but no device on the bus (role wake).** On a Rock 5B+ with an
+RM520N-GL on J11 through a C-to-A adapter, plugged in before power-on, the early rebind
+found the partner and `port0` settled as source/host with VBUS on; the role switch
+(`fc000000.usb/usb_role/fc000000.usb-role-switch/role`) read `host` and the controller's
+`xhci-hcd` was bound, yet both xHCI ports stayed in RxDetect with no connect: nothing in
+10 and 13 minutes on two cold boots, 163 s and 242 s on two more, and up by itself only
+after 9 min on a warm reboot. Writing `device`, waiting 3 s and writing `host` brought the
+modem up about 5 s later (2 of 2, 3-4 min after boot). Type-C never sees this state, so no
+step above acts on it. The recheck now does: with back power present, a partner, `port0`
+source/host, the role switch at `host` and nothing enumerated under `fc000000.usb` (the same
+device-port test as the rebind) for `CERALIVE_TYPEC_WAKE_SETTLE` (20 s), it writes `device`,
+waits `CERALIVE_TYPEC_WAKE_GAP` (3 s) and writes `host`. At most `CERALIVE_TYPEC_WAKE_MAX`
+(3) wakes per attach, `CERALIVE_TYPEC_WAKE_SPACING` (30 s) apart, and
+`CERALIVE_TYPEC_WAKE_BOOT_MAX` (10) per boot (`wake-count`, `wake-boot`; the count is
+recorded before the first write). Once a device has enumerated in an attach, a device that
+leaves gets `CERALIVE_TYPEC_WAKE_LOST_SETTLE` (60 s) first, so a modem restarting on its own
+is not cut short. A partner with nothing behind it (an empty adapter, a charge-only device)
+costs its three wakes and one info line; only a detach re-arms them. If the role reads
+anything but `device` after the gap (tcpm sets `none` on a detach), the wake leaves it to
+the Type-C driver; a refused `host` write is retried once, logged at error and restored on
+later ticks. The role switch does not touch VBUS or the Type-C state. Journal tag
+`usb-role-wake:`. Never in the boot-time or udev runs. The same kernel build had enumerated this modem on
+J11 on another board, so this is not a kernel regression between builds; the root cause in
+the controller or PHY is open. Guards: the "typec policy: … role wake …"
+cases in `runtime-services.bats`, whose fake role switch records every write.
+
 Guards: `runtime-services.bats` §18d "typec policy: …" (10 cases) — installer +
 enablement with the legacy script/unit asserted ABSENT, the udev handoff (both
 `typec_partner` and `typec_port` add events, exactly two `SYSTEMD_WANTS+=`, zero
