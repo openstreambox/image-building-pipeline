@@ -6131,14 +6131,19 @@ wake. Once a device has enumerated in an attach, a device that leaves gets
 `CERALIVE_TYPEC_WAKE_LOST_SETTLE` (60 s) first, so a modem restarting on its own is not cut
 short. An empty adapter or a charge-only partner costs those wakes and two info lines. dwc3
 maps a role of `none` (tcpm on a detach) to its default, `device`, so a detach during the gap
-reads like the wake's own write: before writing `host` the wake re-checks the partner and
-`port0` source/host and leaves the port to the Type-C driver if either changed. dwc3 applies
-a role in a work item, so the `host` read-back is polled for `CERALIVE_TYPEC_WAKE_READBACK`
-(3 s). A `wake-restore` marker is written before the `device` write and cleared once `host`
-reads back, so a wake killed in the gap, or a `host` that does not take (retried once, logged
-at error), is put back to `host` by a later tick while Type-C still reads source/host. The
-gap is capped below 10 s and the read-back at 10 s, so a wake behind the 20 s lock wait stays
-inside the unit's 60 s start timeout. The `role` file exists only where the kernel lets
+reads like the wake's own write. Right before each `host` write (the first and the one retry)
+the wake reads, fresh, that the same attach is there (the partner directory's inode, taken
+when the wake began) and that `port0` still reads source/host; otherwise it leaves the port
+to the Type-C driver. dwc3 applies a role in a work item (the last request wins), so the
+`host` read-back is polled for `CERALIVE_TYPEC_WAKE_READBACK` (3 s, at most 1 s per poll). A
+`wake-restore` marker holding that attach's identity is written before the `device` write and
+cleared only once `host` reads back after a `host` write of its own. A wake killed in the gap
+(even with its `device` request still queued and `host` still reading back), or a `host` that
+does not take (logged at error), is therefore put back to `host` by a later tick while the
+same attach reads source/host; a new attach or another Type-C decision drops it. Timing
+inputs are checked as text before any arithmetic (no leading zeros, at most six digits); the
+gap stays below 10 s and the read-back at most 10 s, so a wake behind the 20 s lock wait
+(about 41 s at these maxima) stays inside the unit's 60 s start timeout. The `role` file exists only where the kernel lets
 userspace control the switch (`7.2.0-ceralive11` does); without it the recheck logs that once
 per boot and never writes. dwc3 skips its mode re-initialisation when asked for the role it
 already has, so tcpm's own host request on attach cannot do what the toggle does.

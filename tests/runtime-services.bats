@@ -2774,7 +2774,8 @@ typec_rock_early_fixture() {
   local root="$BATS_TEST_TMPDIR/rock" bad
   for bad in CERALIVE_TYPEC_WAKE_SETTLE=08 CERALIVE_TYPEC_WAKE_SPACING=-1 CERALIVE_TYPEC_WAKE_MAX=x \
       CERALIVE_TYPEC_WAKE_SLOW_SPACING=09 CERALIVE_TYPEC_WAKE_GAP=60 CERALIVE_TYPEC_WAKE_GAP=01 \
-      CERALIVE_TYPEC_WAKE_READBACK=11; do
+      CERALIVE_TYPEC_WAKE_READBACK=11 CERALIVE_TYPEC_WAKE_READBACK=00 \
+      CERALIVE_TYPEC_WAKE_SETTLE=1000000 CERALIVE_TYPEC_WAKE_BOOT_MAX=18446744073709551617; do
     typec_rock_wake_fixture "$root"
     export "${bad?}"
     run run_typec_rock
@@ -2783,6 +2784,68 @@ typec_rock_early_fixture() {
     [ ! -e "$root/iio/role-writes" ]
     unset "${bad%%=*}"
   done
+}
+
+@test "typec policy: a Type-C role change or a new attach during the gap is never overwritten with host" {
+  local root="$BATS_TEST_TMPDIR/rock" flag
+  for flag in data-device-on-device reattach-on-device; do
+    typec_rock_wake_fixture "$root"
+    touch "$root/iio/$flag"
+    run run_typec_rock
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ "$(cat "$root/iio/role-writes")" = device ]
+    [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step"*"left to the Type-C driver"* ]]
+    [ ! -e "$root/run/wake-restore" ]
+  done
+}
+
+@test "typec policy: a Type-C change before the host retry stops the retry" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/reject-role-host" "$root/iio/data-device-on-host-reject"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed before the host retry — left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a kill after a queued device request still ends at host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/role-queued" "$root/iio/kill-after-device-queued"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 143 ]
+  [ "$(cat "$role")" = host ]                       # the device request is still queued
+  [ "$(cat "$root/iio/role-pending")" = device ]
+  [ -e "$root/run/wake-restore" ]
+
+  # Next tick: host still reads back (stale), yet the wake writes host, which
+  # replaces the queued device request (dwc3 applies the last one).
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ ! -e "$root/run/wake-restore" ]
+  [ "$(cat "$root/iio/role-pending")" = host ]
+  cp "$root/iio/role-pending" "$role"               # the worker runs
+  [ "$(cat "$role")" = host ]
+}
+
+@test "typec policy: a long settle poll never stretches the host read-back" {
+  local root="$BATS_TEST_TMPDIR/rock" start
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_READBACK=1 CERALIVE_TYPEC_POLL=60
+  printf '100\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  start=$SECONDS
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  (( SECONDS - start < 10 ))
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 1s after the host write"* ]]
 }
 
 @test "typec policy: a refused device write leaves the role at host" {
@@ -2805,7 +2868,7 @@ typec_rock_early_fixture() {
   run run_typec_rock
   [ "$status" -eq 0 ]
   [ "$(cat "$root/iio/role-writes")" = device ]
-  [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step (partner gone, power_role=source, data_role=host, fc000000.usb-role-switch=device) — left to the Type-C driver"* ]]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step (partner new or gone, power_role=source, data_role=host, fc000000.usb-role-switch=device) — left to the Type-C driver"* ]]
   # dwc3 reads none back as device; the wake must not write host over it.
   [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = device ]
   # The detach starts a new attach on the next tick.

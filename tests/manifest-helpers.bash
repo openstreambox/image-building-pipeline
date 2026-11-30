@@ -1282,10 +1282,36 @@ run_typec_rock() {
           # <n>: after a host write the next n reads still show device (dwc3 applies roles in a work item).
           # The shell truncates the file before the write; sysfs never does, so
           # a refused write puts the role the fake kernel holds back.
+          # role-queued: like the dwc3 work item, a write only replaces the
+          # pending request (the last one wins) and the role reads unchanged;
+          # kill-after-device-queued then kills the unit right after the device
+          # request. data-device-on-device / reattach-on-device: tcpm swaps the
+          # data role, or a new partner attaches, during the device step.
+          # data-device-on-host-reject: the data role swaps as host is refused.
           builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/role-writes"
           if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reject-role-$2" ]]; then
             command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-host-reject" ]]; then
+              builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+            fi
             return 1
+          fi
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/role-queued" ]]; then
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-pending"
+            if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/kill-after-device-queued" ]]; then
+              rm -f "$CERALIVE_TYPEC_IIO_DIR/kill-after-device-queued"
+              exit 143
+            fi
+            return 0
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-device" ]]; then
+            builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/reattach-on-device" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            mkdir -p "$CERALIVE_TYPEC_IIO_DIR/spacer"   # take an inode so the new partner differs
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
           fi
           if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-device" ]]; then
             rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
