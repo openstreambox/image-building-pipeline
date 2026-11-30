@@ -1136,7 +1136,7 @@ typec_rock_wake_fixture() {
   printf 'host\n' >"$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
   printf 'host\n' >"$root/iio/role-held"
   export CERALIVE_TYPEC_WAKE_SETTLE=0 CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
-  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0
+  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0 CERALIVE_TYPEC_WAKE_READBACK=0
 }
 
 # typec_fake_rest_state <root> — the unattached state the fake tcpm rests in:
@@ -1276,8 +1276,10 @@ run_typec_rock() {
         "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role)
           # Fake dwc3 role switch: every write is recorded. wake-enumerates: the
           # device stuck behind the xHCI enumerates once host is written back.
-          # detach-on-device: the partner leaves during the device step and
-          # tcpm sets none. reject-role-<value>: the kernel refuses that write.
+          # detach-on-device: the partner leaves during the device step; tcpm
+          # sets none, which dwc3 reads back as its default role, device.
+          # reject-role-<value>: the kernel refuses that write. role-lag-on-host
+          # <n>: after a host write the next n reads still show device (dwc3 applies roles in a work item).
           # The shell truncates the file before the write; sysfs never does, so
           # a refused write puts the role the fake kernel holds back.
           builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/role-writes"
@@ -1287,10 +1289,12 @@ run_typec_rock() {
           fi
           if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-device" ]]; then
             rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
-            builtin printf "none\n" | tee "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            builtin printf "device\n" | tee "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
             return 0
           fi
           builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-held"
+          [[ "$2" != host || ! -e "$CERALIVE_TYPEC_IIO_DIR/role-lag-on-host" ]] ||
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-lag-on-host" >"$CERALIVE_TYPEC_IIO_DIR/role-lag"
           if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/wake-enumerates" ]]; then
             mkdir -p "$CERALIVE_TYPEC_OTG_DEV/xhci-hcd.3.auto/usb3/3-1"
           fi
@@ -1310,6 +1314,12 @@ run_typec_rock() {
     # partner shows up on the third poll.
     sleep() {
       typec_fake_resolve_reset
+      # kill-in-gap: the unit is killed while a role wake holds device.
+      if [[ -e "$CERALIVE_TYPEC_IIO_DIR/kill-in-gap" &&
+            "$(command cat "$CERALIVE_TYPEC_OTG_DEV"/usb_role/*/role 2>/dev/null)" == device ]]; then
+        rm -f "$CERALIVE_TYPEC_IIO_DIR/kill-in-gap"
+        exit 143
+      fi
       if [[ -e "$CERALIVE_TYPEC_IIO_DIR/clock-armed" ]]; then
         local n=0
         [[ ! -r "$CERALIVE_TYPEC_IIO_DIR/sleeps" ]] || n="$(command cat "$CERALIVE_TYPEC_IIO_DIR/sleeps")"
@@ -1321,6 +1331,17 @@ run_typec_rock() {
       command sleep "$@"
     }
     cat() {
+      # A dwc3 role switch whose work item has not run yet.
+      if [[ "${*: -1}" == "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role &&
+            -s "$CERALIVE_TYPEC_IIO_DIR/role-lag" ]]; then
+        local lag
+        lag="$(command cat "$CERALIVE_TYPEC_IIO_DIR/role-lag")"
+        if (( lag > 0 )); then
+          builtin printf "%s\n" "$((lag - 1))" >"$CERALIVE_TYPEC_IIO_DIR/role-lag"
+          builtin printf "device\n"
+          return 0
+        fi
+      fi
       # A partner that leaves right after the settle wait reads its role.
       if [[ -n "${CERALIVE_TYPEC_SETTLED_POWER_ROLE:-}" && "${*: -1}" == "$CERALIVE_TYPEC_SETTLED_POWER_ROLE" &&
             -e "$CERALIVE_TYPEC_IIO_DIR/detach-after-role-read" ]]; then
