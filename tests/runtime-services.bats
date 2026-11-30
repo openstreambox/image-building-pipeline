@@ -4124,7 +4124,14 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   grep -qx 'ReadWritePaths=/run/ceralive' "$unit"
   # The namespace needs /run/ceralive at start: tmpfiles creates it at boot, and
   # no ExecStartPre tries (it would run after the failed namespace setup).
-  grep -qx 'd /run/ceralive 0700 root root -' "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf"
+  local tmpf="$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf"
+  grep -qx 'd /run/ceralive 0755 root root -' "$tmpf"
+  # The parent must stay traversable for unprivileged readers of the attention
+  # status that ceralive-attention publishes 0755 beneath it.
+  grep -qx 'RuntimeDirectory=ceralive/attention ceralive/attention-status' "$PIPELINE_DIR/mkosi/runtime/ceralive-attention.service"
+  grep -qx 'RuntimeDirectoryMode=0755' "$PIPELINE_DIR/mkosi/runtime/ceralive-attention.service"
+  run grep -E '^d /run/ceralive 07[0-4][0-4] ' "$tmpf"
+  [ "$status" -ne 0 ]
   grep -qx 'After=systemd-tmpfiles-setup.service' "$unit"
   run grep -E '^ExecStartPre=' "$unit"
   [ "$status" -ne 0 ]
