@@ -384,8 +384,8 @@ plus two more fork changes.
 
 - **Source:** openstreambox/srtla-send-rs `osb/release/v4.2.0-osb2` at
   `2cf38b809570f676c5423066e8a0e4d634edda8b`: `osb/release/v4.2.0-osb1`
-  (`0ae0dceb`), then #18 (head `85f687df`) and #19 (head `b8b5ae44`, stacked on
-  #18) as a fast-forward, and one commit that sets the crate version to
+  (`0ae0dceb`), then srtla-send-rs#18 (head `85f687df`) and srtla-send-rs#19
+  (head `b8b5ae44`, stacked on the first) as a fast-forward, and one commit that sets the crate version to
   `4.2.0+osb2`. The dependency closure is 4.2.0's.
 - **Tests at that commit:** `cargo fmt --check` clean;
   `cargo test --workspace --features test-internals` 795 pass and 2 fail, the
