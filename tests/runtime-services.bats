@@ -4101,6 +4101,8 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   cmp "$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py" "$watcher"
   cmp "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.service" \
     "$root/etc/systemd/system/ceralive-hdmirx-audio-watch.service"
+  cmp "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf" \
+    "$root/etc/tmpfiles.d/ceralive-hdmirx-audio-watch.conf"
 
   run cat "$root/calls"
   [ "$status" -eq 0 ]
@@ -4120,6 +4122,12 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   grep -qx 'CapabilityBoundingSet=' "$unit"
   grep -qx 'ProtectSystem=strict' "$unit"
   grep -qx 'ReadWritePaths=/run/ceralive' "$unit"
+  # The namespace needs /run/ceralive at start: tmpfiles creates it at boot, and
+  # no ExecStartPre tries (it would run after the failed namespace setup).
+  grep -qx 'd /run/ceralive 0700 root root -' "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf"
+  grep -qx 'After=systemd-tmpfiles-setup.service' "$unit"
+  run grep -E '^ExecStartPre=' "$unit"
+  [ "$status" -ne 0 ]
   grep -qx 'DevicePolicy=closed' "$unit"
   grep -qx 'DeviceAllow=char-video4linux r' "$unit"
   grep -qx 'SupplementaryGroups=pipewire' "$unit"

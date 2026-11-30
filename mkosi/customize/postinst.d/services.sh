@@ -377,7 +377,8 @@ setup_pipewire_system_mode() {
                   10-ceralive-system.conf 10-ceralive-headless.conf \
                   ceralive-pipewire.tmpfiles.conf ceralive-pipewire-bluez.dbus.conf \
                   ceralive-cerastream-pipewire.dropin.conf \
-                  ceralive-hdmirx-audio-watch.service; do
+                  ceralive-hdmirx-audio-watch.service \
+                  ceralive-hdmirx-audio-watch.tmpfiles.conf; do
     [[ -f "${src}/${artifact}" ]] \
       || die "pipewire artifact not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
   done
@@ -436,6 +437,8 @@ setup_pipewire_system_mode() {
     "${libexec_dir}/ceralive-hdmirx-audio-watch"
   install -D -m 0644 "${src}/ceralive-hdmirx-audio-watch.service" \
     "${unit_dir}/ceralive-hdmirx-audio-watch.service"
+  install -D -m 0644 "${src}/ceralive-hdmirx-audio-watch.tmpfiles.conf" \
+    "${tmpfiles_dir}/ceralive-hdmirx-audio-watch.conf"
 
   local user_unit
   install -d -m 0755 "${user_unit_dir}"
