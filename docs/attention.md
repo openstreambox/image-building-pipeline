@@ -43,8 +43,17 @@ The consumer runs without `/data`. Documents are generated in `/run`, escaped
 as text, with no scripts, links, forms or write actions. The normal TLS front
 serves them when its existing certificate storage works. If storage
 readiness fails and the normal backend and setup portal are inactive, a bounded
-inetd HTTP handler temporarily uses the normal backend's IPv4 wildcard port 80.
-No extra port or IPv6 listener is opened. This fallback exposes `/`, `/attention/` and `/attention/status.json`, GET
+inetd HTTP handler temporarily takes IPv4 wildcard port 80. The browser front
+door binds port 80 on every address, so the fallback socket conflicts with it:
+systemd stops the front door before the bind, and the daemon records that it
+yielded. When the backend returns or the condition clears, the daemon starts
+the front door again, which stops the fallback, and retries on each pass until
+the front door runs (a start refused by systemd's start limit succeeds once the
+limit window passes). It skips this when the setup portal is active
+(provisioning stops and starts the front door itself) or the front door is not
+enabled. Stopping the daemon gives port 80 back the same way.
+No extra port or IPv6 listener is opened; while the fallback runs, HTTPS and
+IPv6 connections are refused instead of reaching a front door with no backend. This fallback exposes `/`, `/attention/` and `/attention/status.json`, GET
 and HEAD, with no-store, a strict CSP, five-second connections and eight clients
 maximum. Successful readiness stops the socket before application startup.
 The daemon never stops a running backend to display a condition. Non-storage

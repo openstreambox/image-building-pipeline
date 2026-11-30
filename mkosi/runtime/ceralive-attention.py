@@ -17,6 +17,8 @@ OUTPUT = Path('/run/ceralive/attention-status')
 SEVERITY = {'info': 0, 'warn': 1, 'critical': 2, 'fatal': 3}
 IDENTIFIER = re.compile(r'[a-z][a-z0-9-]{0,63}\Z')
 LED = '/usr/local/sbin/ceralive-led-status'
+FALLBACK = 'ceralive-data-diagnostic.socket'
+FRONT_DOOR = 'ceralive-button-ingress.service'
 
 
 def atomic(path, value):
@@ -228,15 +230,40 @@ def apply(top):
     command(LED, 'attention', top['severity'] if top and top['led'] != 'none' else 'clear')
 
 
+def yielded():
+    # Not *.json, so conditions() never reads it; kept across service restarts.
+    return INPUT / 'front-door-yielded'
+
+
+def hand_back(portal):
+    # Starting the front door stops the fallback socket (Conflicts=). Retry on
+    # each pass until it runs, so a refused start cannot leave port 80 empty.
+    # Provisioning stops and starts the front door itself. --job-mode=fail
+    # leaves a queued shutdown alone.
+    if not yielded().exists():
+        return
+    if (portal in ('active', 'activating') or command('systemctl', 'is-enabled', FRONT_DOOR) != 'enabled'
+            or command('systemctl', 'is-active', FRONT_DOOR) == 'active'):
+        yielded().unlink(missing_ok=True)
+    else:
+        command('systemctl', '--no-block', '--job-mode=fail', 'start', FRONT_DOOR)
+
+
 def listener(items):
     # Fallback only when the backend and provisioning are absent. Never
     # stop a running application just to display an attention condition.
     ui = command('systemctl', 'is-active', 'ceralive.service')
     portal = command('systemctl', 'is-active', 'ceralive-portal.socket')
     if any(i['id'] == 'data-readiness' for i in items) and ui in ('failed', 'inactive') and portal in ('inactive', 'failed'):
-        command('systemctl', '--no-block', 'start', 'ceralive-data-diagnostic.socket')
+        # The browser front door binds port 80 on every address, so the
+        # wildcard fallback cannot bind beside it, and with the backend down
+        # it has nothing to forward to. The socket's Conflicts= stops it first.
+        if not yielded().exists():
+            atomic(yielded(), '')
+        command('systemctl', '--no-block', 'start', FALLBACK)
     else:
-        command('systemctl', '--no-block', 'stop', 'ceralive-data-diagnostic.socket')
+        hand_back(portal)
+        command('systemctl', '--no-block', 'stop', FALLBACK)
 
 
 def watch():
@@ -266,7 +293,8 @@ def watch():
     finally:
         console.release()
         command(LED, 'attention', 'clear')
-        command('systemctl', '--no-block', 'stop', 'ceralive-data-diagnostic.socket')
+        hand_back(command('systemctl', 'is-active', 'ceralive-portal.socket'))
+        command('systemctl', '--no-block', 'stop', FALLBACK)
 
 
 def main():
