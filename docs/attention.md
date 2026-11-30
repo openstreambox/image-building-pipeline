@@ -31,7 +31,7 @@ end in `.json`. All text is public LAN content: no credentials, identifiers,
 raw logs or network configuration. Expiry is wall-clock based; producers must
 refresh after a clock correction. A bad clock can expire a condition early.
 
-CeraUI can read `/run/ceralive/attention-status/status.json` (schema:
+CeraUI can read `/run/ceralive-attention-status/status.json` (schema:
 `conditions` sorted array, `highest` object or null). On the normal TLS front,
 GET/HEAD `/attention/` renders the page and `/attention/status.json` exposes the
 same conditions. CeraUI display integration is prepared, not implemented here.
@@ -39,8 +39,8 @@ The JSON is a snapshot; consumers should apply each condition's expiry.
 
 ## Outputs and ownership
 
-The consumer runs without `/data`. Documents are generated in `/run`, escaped
-as text, with no scripts, links, forms or write actions. The normal TLS front
+The consumer runs without `/data`. Documents are generated in
+`/run/ceralive-attention-status` (0755), escaped as text, with no scripts, links, forms or write actions. The normal TLS front
 serves them when its existing certificate storage works. If storage
 readiness fails and the normal backend and setup portal are inactive, a bounded
 inetd HTTP handler temporarily uses the normal backend's IPv4 wildcard port 80.
