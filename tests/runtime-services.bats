@@ -2700,7 +2700,7 @@ typec_rock_early_fixture() {
   run run_typec_rock
   [ "$status" -eq 0 ]
   [ "$(cat "$root/iio/role-writes")" = $'device\nhost\nhost' ]
-  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 0s after the host write — J11 has no USB host until a later tick restores it"* ]]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch refused host twice — J11 may stay in device role until a later tick restores it"* ]]
   [ -e "$root/run/wake-restore" ]
 
   # Still refused: the next tick tries host again, quietly, and never device.
@@ -2846,6 +2846,41 @@ typec_rock_early_fixture() {
   [ "$status" -eq 0 ]
   (( SECONDS - start < 10 ))
   [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 1s after the host write"* ]]
+}
+
+@test "typec policy: a Type-C decision published right after the host write gets the role back" {
+  local root="$BATS_TEST_TMPDIR/rock" flag want
+  for flag in data-device-on-host detach-on-host; do
+    typec_rock_wake_fixture "$root"
+    touch "$root/iio/$flag"
+    want=device; [ "$flag" = data-device-on-host ] || want=none
+    run run_typec_rock
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ "$(cat "$root/iio/role-writes")" = "device"$'\n'"host"$'\n'"$want" ]
+    [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = "$want" ]
+    [[ "$output" == *"WARNING: usb-role-wake: port0 changed right after the host write — role set to $want, left to the Type-C driver"* ]]
+    [ ! -e "$root/run/wake-restore" ]
+  done
+}
+
+@test "typec policy: two refused host writes keep the restore marker even when host still reads back" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/role-queued" "$root/iio/reject-role-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-pending")" = device ]          # still queued
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch refused host twice"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  rm -f "$root/iio/reject-role-host"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-pending")" = host ]            # replaces the queued device
+  [ ! -e "$root/run/wake-restore" ]
 }
 
 @test "typec policy: a refused device write leaves the role at host" {
@@ -3030,7 +3065,7 @@ SH
   local outside="$BATS_TEST_TMPDIR/outside-rock"
   grep -Fq 'rock_back_power_correction() {' "$script"
   awk '
-    /^(rock_back_power_correction|rock_usb_role_wake)\(\) \{/ { inside=1 }
+    /^(rock_back_power_correction|rock_usb_role_wake|wake_yield)\(\) \{/ { inside=1 }
     !inside { print }
     inside && /^}/ { inside=0 }
   ' "$script" >"$outside"
@@ -3052,22 +3087,24 @@ SH
   # rebind) and the re-arm, which only the Rock correction calls.
   [ "$(grep -c 'rock_fusb302_reprobe "' "$script")" -eq 3 ]
   [ "$(grep -c 'rock_reprobe_rearm "' "$script")" -eq 1 ]
-  # Role-switch writes live only in the role wake, which only the Rock
-  # correction calls, and only from the recheck.
+  # Role-switch writes live only in the role wake and its yield step, which
+  # only the wake calls; the Rock correction calls the wake, only from the recheck.
   awk '
-    /^rock_usb_role_wake\(\) \{/ { inside=1 }
+    /^(rock_usb_role_wake|wake_yield)\(\) \{/ { inside=1 }
     !inside { print }
     inside && /^}/ { inside=0 }
   ' "$script" >"$outside"
   run grep -E '>"\$\{USB_ROLE_FILE\}"' "$outside"
   [ "$status" -ne 0 ]
   [ "$(grep -c 'rock_usb_role_wake$' "$script")" -eq 1 ]
+  [ "$(grep -c 'wake_yield "' "$script")" -eq 2 ]
   body() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" { inside=1 } inside { print } inside && /^}/ { inside=0 }' "$script"; }
   body rock_back_power_correction | grep -Fxq '      rock_fusb302_reprobe "${last}" "${now}"'
   body rock_back_power_correction | grep -Fxq '    rock_fusb302_reprobe "${last}" "${now}" early'
   body rock_back_power_correction | grep -Fq 'rock_reprobe_rearm "${last}" "${now}"'
   body rock_reprobe_rearm | grep -Fq 'rock_fusb302_reprobe "${last}" "${now}" "$((count + 1))/${REARM_MAX}"'
   body rock_back_power_correction | grep -Fxq '    [[ "${MODE}" != recheck ]] || rock_usb_role_wake'
+  [ "$(body rock_usb_role_wake | grep -c 'wake_yield "')" -eq 2 ]
 }
 
 @test "typec policy: absent partner and unsettled role attributes are bounded clean no-ops" {

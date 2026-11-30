@@ -1136,7 +1136,7 @@ typec_rock_wake_fixture() {
   printf 'host\n' >"$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
   printf 'host\n' >"$root/iio/role-held"
   export CERALIVE_TYPEC_WAKE_SETTLE=0 CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
-  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0 CERALIVE_TYPEC_WAKE_READBACK=0
+  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0 CERALIVE_TYPEC_WAKE_READBACK=0 CERALIVE_TYPEC_WAKE_YIELD=0
 }
 
 # typec_fake_rest_state <root> — the unattached state the fake tcpm rests in:
@@ -1304,6 +1304,14 @@ run_typec_rock() {
               exit 143
             fi
             return 0
+          fi
+          # data-device-on-host / detach-on-host: tcpm swaps the data role, or
+          # the partner leaves, right as host is written, and publishes it after.
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-host" ]]; then
+            builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+          fi
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-host" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
           fi
           if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-device" ]]; then
             builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"

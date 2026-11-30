@@ -67,6 +67,8 @@
 #   CERALIVE_TYPEC_WAKE_GAP           seconds in device role during a wake (default 3)
 #   CERALIVE_TYPEC_WAKE_READBACK      seconds to wait for the role to read host
 #                                     after the host write (default 3)
+#   CERALIVE_TYPEC_WAKE_YIELD         seconds to let tcpm publish a decision made
+#                                     around the host write (default 1)
 
 set -uo pipefail
 
@@ -114,18 +116,20 @@ WAKE_MAX="${CERALIVE_TYPEC_WAKE_MAX:-3}"
 WAKE_BOOT_MAX="${CERALIVE_TYPEC_WAKE_BOOT_MAX:-10}"
 WAKE_GAP="${CERALIVE_TYPEC_WAKE_GAP:-3}"
 WAKE_READBACK="${CERALIVE_TYPEC_WAKE_READBACK:-3}"
+WAKE_YIELD="${CERALIVE_TYPEC_WAKE_YIELD:-1}"
 # Checked as text before any arithmetic: decimal without leading zeros (bash
 # reads 08 as bad octal) and at most six digits (no integer wrap). The gap
-# stays below 10 s, the read-back at most 10 s and its poll at most 1 s, so a
-# wake behind the 20 s lock wait (about 41 s at these maxima) stays inside the
-# unit's 60 s start timeout.
+# stays below 10 s, the read-back at most 10 s and its poll at most 1 s, the
+# yield below 4 s, so a wake behind the 20 s lock wait (about 45 s at these
+# maxima) stays inside the unit's 60 s start timeout.
 for v in "${WAKE_SETTLE}" "${WAKE_LOST_SETTLE}" "${WAKE_SPACING}" "${WAKE_SLOW_SPACING}" \
     "${WAKE_MAX}" "${WAKE_BOOT_MAX}"; do
   [[ "${v}" =~ ^(0|[1-9][0-9]{0,5})$ ]] \
     || die "CERALIVE_TYPEC_WAKE_* settle, spacing and count values must be decimal integers below 1000000"
 done
-[[ "${WAKE_GAP}" =~ ^[0-9](\.[0-9]{1,3})?$ && "${WAKE_READBACK}" =~ ^([0-9]|10)$ ]] \
-  || die "CERALIVE_TYPEC_WAKE_GAP must be a number below 10 and CERALIVE_TYPEC_WAKE_READBACK at most 10"
+[[ "${WAKE_GAP}" =~ ^[0-9](\.[0-9]{1,3})?$ && "${WAKE_READBACK}" =~ ^([0-9]|10)$ &&
+   "${WAKE_YIELD}" =~ ^[0-3](\.[0-9]{1,3})?$ ]] \
+  || die "CERALIVE_TYPEC_WAKE_GAP must be a number below 10, CERALIVE_TYPEC_WAKE_READBACK at most 10 and CERALIVE_TYPEC_WAKE_YIELD below 4"
 WAKE_POLL=0.25
 [[ ! "${POLL_INTERVAL}" =~ ^(0(\.[0-9]{1,3})?|1)$ ]] || WAKE_POLL="${POLL_INTERVAL}"
 
@@ -570,7 +574,7 @@ wake_still_ours() {
 # that does not take, is put back to host by a later tick.
 rock_usb_role_wake() {
   local power=unreadable data=unreadable role=unreadable sw since=0 count=0 last=0 boot=0
-  local settle what n="" spacing rid="" id
+  local settle what n="" spacing rid="" id accepted
   mono_now
   if j11_enumerated; then
     if [[ -r "${RUN_DIR}/wake-pending" ]]; then
@@ -602,7 +606,8 @@ rock_usb_role_wake() {
   if [[ -e "${RUN_DIR}/wake-restore" ]]; then
     read -r rid <"${RUN_DIR}/wake-restore" || rid=""
     if wake_still_ours "${rid}"; then
-      if printf '%s\n' host >"${USB_ROLE_FILE}" 2>/dev/null && wait_role host; then
+      if printf '%s\n' host >"${USB_ROLE_FILE}" 2>/dev/null && wait_role host &&
+          wake_yield "${rid}"; then
         [[ "${role}" == host ]] || wake_log INFO "${sw} is host again"
         rm -f "${RUN_DIR}/wake-restore"
       fi
@@ -682,6 +687,9 @@ rock_usb_role_wake() {
     rm -f "${RUN_DIR}/wake-restore"
     return 0
   fi
+  # Only an accepted host write counts: after two refusals a host read-back is
+  # the role from before a device request that may still be queued.
+  accepted=1
   if ! printf '%s\n' host >"${USB_ROLE_FILE}"; then
     sleep 1
     if ! wake_still_ours "${id}"; then
@@ -689,14 +697,40 @@ rock_usb_role_wake() {
       rm -f "${RUN_DIR}/wake-restore"
       return 0
     fi
-    printf '%s\n' host >"${USB_ROLE_FILE}"
+    printf '%s\n' host >"${USB_ROLE_FILE}" || accepted=0
   fi
-  if wait_role host; then
-    rm -f "${RUN_DIR}/wake-restore"
-  else
+  if (( ! accepted )); then
+    wake_log ERROR "${sw} refused host twice — J11 may stay in device role until a later tick restores it"
+  elif ! wait_role host; then
     wake_log ERROR "${sw} reads '$(active_role "${USB_ROLE_FILE}")' ${WAKE_READBACK}s after the host write — J11 has no USB host until a later tick restores it"
+  elif wake_yield "${id}"; then
+    rm -f "${RUN_DIR}/wake-restore"
   fi
   return 0
+}
+
+# wake_yield <partner id> — after an accepted host write. Userspace cannot take
+# tcpm's lock, and tcpm requests a new role (a data-role swap, a detach) before
+# it publishes data_role, so a host write can land after that request. Give it
+# CERALIVE_TYPEC_WAKE_YIELD seconds, read Type-C fresh, and if it no longer
+# reads this attach at source/host, set the role to what it now reads (device,
+# or none with no partner) and give the port back. False when it handed back.
+wake_yield() {
+  local want
+  sleep "${WAKE_YIELD}"
+  ! wake_still_ours "$1" || return 0
+  want=device
+  [[ -e "${PARTNER_DIR}" ]] || want=none
+  if [[ -e "${PARTNER_DIR}" && -r "${DATA_ROLE}" && "$(active_role "${DATA_ROLE}")" == host ]]; then
+    want=host   # a new attach at host: tcpm asked for host too
+  fi
+  if [[ "${want}" != host ]]; then
+    printf '%s\n' "${want}" >"${USB_ROLE_FILE}" \
+      || wake_log ERROR "${USB_ROLE_FILE%/role} refused ${want} after a Type-C change"
+  fi
+  wake_log WARNING "${PORT} changed right after the host write — role set to ${want}, left to the Type-C driver"
+  rm -f "${RUN_DIR}/wake-restore"
+  return 1
 }
 
 # wait_role <role> — poll the role switch until it reads <role>, up to
