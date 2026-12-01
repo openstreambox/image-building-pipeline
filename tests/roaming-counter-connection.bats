@@ -34,7 +34,8 @@ NETWORKING="${ROOT}/mkosi/customize/postinst.d/networking.sh"
 }
 
 @test "roaming counter: the interface name is a valid netdev name outside every uplink class" {
-  name=roam-counter
+  name="$(sed -n 's/^interface-name=//p' "${PROFILE}")"
+  [ -n "${name}" ]
   # IFNAMSIZ: at most 15 characters.
   [ "${#name}" -le 15 ]
   # Not a name the image or CeraUI treats as an uplink, a radio or a modem: the
@@ -43,6 +44,15 @@ NETWORKING="${ROOT}/mkosi/customize/postinst.d/networking.sh"
     # shellcheck disable=SC2053  # the glob is meant to match
     [[ "${name}" != ${glob} ]] || { echo "matches ${glob}"; return 1; }
   done
+}
+
+@test "roaming counter: the setup portal ignores the profile's interface name by default" {
+  # ceralive-provision.sh leaves this device out when it reads NetworkManager's
+  # "limited" state; its default must name the device the keyfile creates.
+  name="$(sed -n 's/^interface-name=//p' "${PROFILE}")"
+  [ -n "${name}" ]
+  grep -qF "COUNTER_IFACE=\"\${CERALIVE_ROAMING_COUNTER_IFACE:-${name}}\"" \
+    "${ROOT}/mkosi/runtime/ceralive-provision.sh"
 }
 
 @test "roaming counter: libnm accepts the keyfile and normalizes it to the same settings" {

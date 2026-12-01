@@ -30,6 +30,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME="$(cd "${HERE}/../mkosi/runtime" && pwd)"
 PROVISION="${RUNTIME}/ceralive-provision.sh"
 PORTAL="${RUNTIME}/ceralive-portal.sh"
+# The roaming coordinator's counter device, as the shipped keyfile names it.
+COUNTER_NAME="$(sed -n 's/^interface-name=//p' "${RUNTIME}/ceralive-roaming-counter.nmconnection")"
+[ -n "${COUNTER_NAME}" ] || { echo "no interface-name in ceralive-roaming-counter.nmconnection" >&2; exit 1; }
 
 FAILED=0
 pass() { printf '  PASS  %s\n' "$1"; }
@@ -827,22 +830,23 @@ offline_boot; rc=$?
 # "limited" from the roaming counter's dummy device alone is not an uplink: NM rates any
 # activated device without a default route "limited" when no connectivity check is set.
 reset_state; boot_units
-offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES=$'roam-counter:connected\nlo:connected (externally)\nwlan0:disconnected'; rc=$?
+offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES="${COUNTER_NAME}:connected"$'\nlo:connected (externally)\nwlan0:disconnected'; rc=$?
 [ "${rc}" -eq 0 ] && called "${AP_UP_CALL}" && called "nmcli -t -f DEVICE,STATE device" \
                                                  && pass "limited from the roaming counter (and loopback) alone: setup AP comes up" || fail "limited from the roaming counter (and loopback) alone: setup AP comes up (rc=${rc})"
 reset_state; boot_units
-offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES=$'roam-counter:connected\neth0:connected'; rc=$?
+offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES="${COUNTER_NAME}:connected"$'\neth0:connected'; rc=$?
 [ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}" && grep -q "connectivity detected" "${OUTF}" \
                                                  && pass "limited with another connected device still counts (unchanged)" || fail "limited with another connected device still counts (unchanged) (rc=${rc})"
 reset_state; boot_units
 offline_boot STUB_CONNECTIVITY=limited STUB_DEV_LIST_RC=8; rc=$?
 [ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}"   && pass "limited with an unreadable device list still counts (conservative)" || fail "limited with an unreadable device list still counts (conservative) (rc=${rc})"
 reset_state; boot_units
-offline_boot STUB_CONNECTIVITY=none STUB_DEVICES=$'roam-counter:connected' STUB_DEFAULT_ROUTE=1; rc=$?
+offline_boot STUB_CONNECTIVITY=none STUB_DEVICES="${COUNTER_NAME}:connected" STUB_DEFAULT_ROUTE=1; rc=$?
 [ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}"   && pass "a default route still counts next to the roaming counter" || fail "a default route still counts next to the roaming counter (rc=${rc})"
 reset_state; boot_units
-offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES=$'roam-counter:connected' STUB_DEFAULT_ROUTE=1; rc=$?
-[ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}"   && pass "limited from the roaming counter alone falls through to the default-route check" || fail "limited from the roaming counter alone falls through to the default-route check (rc=${rc})"
+offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES="${COUNTER_NAME}:connected" STUB_DEFAULT_ROUTE=1; rc=$?
+[ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}" && called "ip -4 route show default" \
+                                                 && pass "limited from the roaming counter alone falls through to the default-route check" || fail "limited from the roaming counter alone falls through to the default-route check (rc=${rc})"
 # Setup AP identity unreadable (malformed record): the count falls back to leaving out
 # every profile called ceralive-ap, as before.
 reset_state; boot_units; station_named_ap
