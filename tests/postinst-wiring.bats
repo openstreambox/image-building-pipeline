@@ -632,15 +632,16 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   done
 }
 
-@test "srtla: arm64 sender is the downstream +osb1 rebuild with link probation, amd64 keeps 4.2.0" {
+@test "srtla: arm64 sender is the downstream +osb2 rebuild, amd64 keeps 4.2.0" {
   local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
-  # CeraLive's 4.2.0 plus the reloaded-uplink registration and fresh-link probation changes.
+  # CeraLive's 4.2.0 plus reloaded-uplink registration, fresh-link probation, signal handlers
+  # installed before startup, and reload lookups off the packet loop.
   # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
-  [ "$(awk -F= '$1=="srtla[arm64]"{print $2}' "$pins")" = "4.2.0+osb1" ]
+  [ "$(awk -F= '$1=="srtla[arm64]"{print $2}' "$pins")" = "4.2.0+osb2" ]
   [ "$(awk -F= '$1=="srtla"{print $2}' "$pins")" = "4.2.0" ]
   ! grep -q '^srtla\[amd64\]' "$pins"
   local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt"
-  [ "$(awk -v f="srtla_4.2.0+osb1_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+  [ "$(awk -v f="srtla_4.2.0+osb2_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
 }
 
 @test "modem closure: the app postinst classifies all nine as RUNTIME_APP_PKGS (never sysext/appfs)" {

@@ -194,7 +194,8 @@ assert_repos_integrity
 # AcT in +CREG/+CGREG/+CEREG), which is
 # not on apt.ceralive.tv and comes in through --first-party-local-debs
 # (docs/first-party-pin-currency.md). The same holds for the arm64 sender
-# `srtla` 4.2.0+osb1 (4.2.0 plus fresh-link probation).
+# `srtla` 4.2.0+osb2 (4.2.0 plus fresh-link probation, early signal handlers and
+# off-loop reload lookups).
 # The companion is separately versioned at bare SemVer. They are staged like every
 # other first-party .deb (exact pins in
 # first-party-deb-versions.txt) and installed by the app layer (RUNTIME_APP_PKGS).
