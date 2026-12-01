@@ -188,6 +188,13 @@ xz -c "$work/fixture.raw" >"$work/candidate/fixture.raw.xz"
 cp "$output" "$work/reference"
 "${emit[@]}"
 cmp "$output" "$work/reference"
+# A deferred-signing descriptor checksum is accepted as an SBOM artifact.
+printf '{}' >"$work/fixture.raucb-content.json"
+(cd "$work" && sha256sum fixture.raucb-content.json >fixture.raucb-content.json.sha256)
+"${emit[@]}" --artifact "$work/fixture.raucb-content.json.sha256"
+grep -F '"ceralive:artifact:sha256:fixture.raucb-content.json"' "$output" >/dev/null
+"${emit[@]}"
+cmp "$output" "$work/reference"
 write_build_snapshot_record 20260825T000000Z "$template" "$record"
 if "${emit[@]}"; then
   echo "accepted a rootfs from a different snapshot" >&2
@@ -198,5 +205,12 @@ cmp "$output" "$work/reference"
   # shellcheck source=lib/stages/packages-lock.sh
   source "$repo/lib/stages/packages-lock.sh"
   CERALIVE_DEBIAN_SNAPSHOT='' stage_image_sbom
+)
+(
+  # shellcheck source=lib/stages/packages-lock.sh
+  source "$repo/lib/stages/packages-lock.sh"
+  [[ "$(CERALIVE_RAUC_SIGNING=inline image_sbom_bundle_checksum /x/s)" == /x/s.raucb.sha256 ]]
+  [[ "$(CERALIVE_RAUC_SIGNING='' image_sbom_bundle_checksum /x/s)" == /x/s.raucb.sha256 ]]
+  [[ "$(CERALIVE_RAUC_SIGNING=deferred image_sbom_bundle_checksum /x/s)" == /x/s.raucb-content.json.sha256 ]]
 )
 echo 'Snapshot and SBOM checks passed'
