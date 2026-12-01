@@ -301,6 +301,7 @@ tests/clat-netns.py	helper	privileged	opt-in	two synthetic cellular links, hotsp
 tests/clat-nm-fixture.py	helper	privileged	invoked-by-suite	private NetworkManager D-Bus fixture for the CLAT network test
 tests/modem-usbspeed.bats	bats	unit	default-bats	RM520N USB 2 quirk: udev rule, oneshot template, install wiring
 tests/modem-port-hints.bats	bats	unit	default-bats	ModemManager port hints: rule content, install wiring, udevadm match against recorded modem compositions
+tests/roaming-counter-connection.bats	bats	unit	default-bats	Wi-Fi roaming counter connection: keyfile settings, libnm normalization, install path, owner and mode
 tests/modem-usbspeed-test.py	helper	unit	invoked-by-suite	RM520N USB 2 quirk decisions against fake sysfs, mmcli and a pty modem
 tests/modem-carrierlock.bats	bats	unit	default-bats	FM350-GL carrier unlock: udev rule, oneshot template, install wiring
 tests/modem-carrierlock-test.py	helper	unit	invoked-by-suite	FM350-GL carrier unlock decisions against fake sysfs, mmcli and a pty modem replaying recorded answers

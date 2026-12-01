@@ -474,15 +474,30 @@ release_marker() {
 }
 
 # --- connectivity probe --------------------------------------------------------
-# "link-up connectivity" = NM reports a connected state (full/limited/portal) OR a
-# default route exists. Either means an uplink (wired / modem / known WiFi) is
+# "link-up connectivity" = NM reports a connected state (full/limited/portal, with
+# the exception below for limited) OR a default route exists. Either means an uplink (wired / modem / known WiFi) is
 # carrying IP, so streaming is possible and the AP must not contend for wlan0.
 # Errs toward NOT starting the AP (the conservative, conflict-safe choice).
+#
+# One exception: the roaming coordinator's counter connection (a dummy device with no
+# addresses, ceralive-roaming-counter.nmconnection) is always activated. With no
+# connectivity check configured, NetworkManager rates an activated device without a
+# default route "limited" and reports the best device rating globally, so that device
+# alone makes the box read "limited". "limited" therefore counts only when another
+# device (not loopback, which NetworkManager may also show as connected) is connected,
+# or when the device list cannot be read.
+COUNTER_IFACE="${CERALIVE_ROAMING_COUNTER_IFACE:-roam-counter}"
+other_device_connected() {
+  local rows
+  rows="$("${NMCLI}" -t -f DEVICE,STATE device 2>/dev/null)" || return 0
+  awk -F: -v c="${COUNTER_IFACE}" '$1 != c && $1 != "lo" && $2 ~ /^connected/ { f = 1 } END { exit !f }' <<<"${rows}"
+}
 have_connectivity() {
   local state
   state="$("${NMCLI}" -t -f CONNECTIVITY general status 2>/dev/null)"
   case "${state}" in
-    full|limited|portal) return 0 ;;
+    full|portal) return 0 ;;
+    limited) other_device_connected && return 0 ;;
   esac
   if "${IP_BIN}" -4 route show default 2>/dev/null | grep -q '^default '; then
     return 0

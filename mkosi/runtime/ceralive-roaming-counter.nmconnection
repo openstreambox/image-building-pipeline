@@ -1,0 +1,41 @@
+# The Wi-Fi roaming coordinator's counter connection.
+#
+# NetworkManager hands out the version ids of applied connections from one
+# process-wide counter. Before it changes a station's applied connection, the
+# coordinator reapplies this connection with only its own marker changed and
+# reads the version id it got back; nothing else writes this connection, so that
+# id is the counter at that moment. Without this connection active, the
+# coordinator steers nothing.
+#
+# A dummy device with IPv4 and IPv6 disabled: no address, no route, no radio and
+# no traffic. NetworkManager brings it up at boot through autoconnect. It needs
+# the kernel's dummy driver (CONFIG_DUMMY). On a kernel without it NetworkManager
+# cannot create the device, the connection stays inactive, nothing else on the
+# box changes, and the coordinator reports that the counter is missing.
+#
+# While active, the device counts toward NetworkManager's global connectivity:
+# with no connectivity check configured it reads "limited" even when the box has
+# no uplink. ceralive-provision.sh therefore ignores this device when it decides
+# whether the box is online.
+#
+# Installed by setup_roaming_counter_connection to
+# /usr/lib/NetworkManager/system-connections/ (root, 0600): the image owns it
+# and it follows slot updates. The coordinator only reapplies the active
+# connection and never saves the profile. Saving or deleting it through
+# NetworkManager (nmcli connection modify or delete) would put a copy or a
+# .nmmeta tombstone into the /data-backed /etc/NetworkManager/system-connections
+# store, which then hides this file on every later slot until it is removed.
+# The uuid and interface name are fixed; the coordinator and CeraUI's interface
+# lists match them.
+[connection]
+id=ceralive-roaming-counter
+uuid=6d9b98f2-d62e-4057-a30b-e268bf371ea0
+type=dummy
+interface-name=roam-counter
+autoconnect=true
+
+[ipv4]
+method=disabled
+
+[ipv6]
+method=disabled
