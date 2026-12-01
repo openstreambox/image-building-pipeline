@@ -4126,10 +4126,8 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   # no ExecStartPre tries (it would run after the failed namespace setup).
   local tmpf="$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf"
   grep -qx 'd /run/ceralive 0755 root root -' "$tmpf"
-  # The parent must stay traversable for unprivileged readers of the attention
-  # status that ceralive-attention publishes 0755 beneath it.
-  grep -qx 'RuntimeDirectory=ceralive/attention ceralive/attention-status' "$PIPELINE_DIR/mkosi/runtime/ceralive-attention.service"
-  grep -qx 'RuntimeDirectoryMode=0755' "$PIPELINE_DIR/mkosi/runtime/ceralive-attention.service"
+  # Boot creates it traversable. Unprivileged readers of the attention status
+  # still never depend on it: tests/attention.test.sh keeps that status outside.
   run grep -E '^d /run/ceralive 07[0-4][0-4] ' "$tmpf"
   [ "$status" -ne 0 ]
   grep -qx 'After=systemd-tmpfiles-setup.service' "$unit"

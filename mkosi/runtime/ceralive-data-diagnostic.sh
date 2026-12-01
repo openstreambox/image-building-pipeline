@@ -2,7 +2,7 @@
 # One volatile status document, shared by the console and bounded inetd handler.
 set -euo pipefail
 export LC_ALL=C
-state=${CERALIVE_ATTENTION_OUTPUT:-/run/ceralive/attention-status}
+state=${CERALIVE_ATTENTION_OUTPUT:-/run/ceralive-attention-status}
 serve() {
   local method target version line count=0 code='200 OK' body content_type='text/html; charset=utf-8'
   IFS=' ' read -r -t 2 -n 4096 method target version || return 0
