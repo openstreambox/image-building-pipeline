@@ -1122,6 +1122,23 @@ typec_rock_reprobe_fixture() {
   export CERALIVE_TYPEC_REBIND_GAP=0 CERALIVE_TYPEC_BIND_WAIT=0
 }
 
+# typec_rock_wake_fixture <root> — the J11 state measured on a ROCK 5B+ with a
+# modem on J11 at power-on: back power present, a partner,
+# port0 source/host, the OTG role switch at host, and nothing enumerated under
+# the OTG controller (only its two root hubs). Settle times, spacing and the
+# device-role gap are zero, so each recheck run is one decision.
+typec_rock_wake_fixture() {
+  local root="$1"
+  typec_rock_reprobe_fixture "$root"
+  rm -f "$root/run/nopartner"
+  mkdir -p "$root/typec/port0-partner" \
+    "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch"
+  printf 'host\n' >"$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  printf 'host\n' >"$root/iio/role-held"
+  export CERALIVE_TYPEC_WAKE_SETTLE=0 CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
+  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0 CERALIVE_TYPEC_WAKE_READBACK=0 CERALIVE_TYPEC_WAKE_YIELD=0
+}
+
 # typec_fake_rest_state <root> — the unattached state the fake tcpm rests in:
 # SRC_UNATTACHED or SNK_UNATTACHED, or `none` when no reset or probe has run.
 # A port_type write leaves a reset pending; the fake resolves it at the next
@@ -1256,6 +1273,66 @@ run_typec_rock() {
           fi
           [[ "$2" != sink || ! -e "$CERALIVE_TYPEC_IIO_DIR/reject-preferred-sink" ]] || return 1
           ;;
+        "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role)
+          # Fake dwc3 role switch: every write is recorded. wake-enumerates: the
+          # device stuck behind the xHCI enumerates once host is written back.
+          # detach-on-device: the partner leaves during the device step; tcpm
+          # sets none, which dwc3 reads back as its default role, device.
+          # reject-role-<value>: the kernel refuses that write. role-lag-on-host
+          # <n>: after a host write the next n reads still show device (dwc3 applies roles in a work item).
+          # The shell truncates the file before the write; sysfs never does, so
+          # a refused write puts the role the fake kernel holds back.
+          # role-queued: like the dwc3 work item, a write only replaces the
+          # pending request (the last one wins) and the role reads unchanged;
+          # kill-after-device-queued then kills the unit right after the device
+          # request. data-device-on-device / reattach-on-device: tcpm swaps the
+          # data role, or a new partner attaches, during the device step.
+          # data-device-on-host-reject: the data role swaps as host is refused.
+          builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/role-writes"
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reject-role-$2" ]]; then
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-host-reject" ]]; then
+              builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+            fi
+            return 1
+          fi
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/role-queued" ]]; then
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-pending"
+            if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/kill-after-device-queued" ]]; then
+              rm -f "$CERALIVE_TYPEC_IIO_DIR/kill-after-device-queued"
+              exit 143
+            fi
+            return 0
+          fi
+          # data-device-on-host / detach-on-host: tcpm swaps the data role, or
+          # the partner leaves, right as host is written, and publishes it after.
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-host" ]]; then
+            builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+          fi
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-host" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-device" ]]; then
+            builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/reattach-on-device" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            mkdir -p "$CERALIVE_TYPEC_IIO_DIR/spacer"   # take an inode so the new partner differs
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-device" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            builtin printf "device\n" | tee "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            return 0
+          fi
+          builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-held"
+          [[ "$2" != host || ! -e "$CERALIVE_TYPEC_IIO_DIR/role-lag-on-host" ]] ||
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-lag-on-host" >"$CERALIVE_TYPEC_IIO_DIR/role-lag"
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/wake-enumerates" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_OTG_DEV/xhci-hcd.3.auto/usb3/3-1"
+          fi
+          ;;
         "$CERALIVE_TYPEC_RUN_DIR/reprobe")
           if [[ "$2" == attempted &&
                 -e "$CERALIVE_TYPEC_IIO_DIR/partner-on-attempt" ]]; then
@@ -1271,6 +1348,12 @@ run_typec_rock() {
     # partner shows up on the third poll.
     sleep() {
       typec_fake_resolve_reset
+      # kill-in-gap: the unit is killed while a role wake holds device.
+      if [[ -e "$CERALIVE_TYPEC_IIO_DIR/kill-in-gap" &&
+            "$(command cat "$CERALIVE_TYPEC_OTG_DEV"/usb_role/*/role 2>/dev/null)" == device ]]; then
+        rm -f "$CERALIVE_TYPEC_IIO_DIR/kill-in-gap"
+        exit 143
+      fi
       if [[ -e "$CERALIVE_TYPEC_IIO_DIR/clock-armed" ]]; then
         local n=0
         [[ ! -r "$CERALIVE_TYPEC_IIO_DIR/sleeps" ]] || n="$(command cat "$CERALIVE_TYPEC_IIO_DIR/sleeps")"
@@ -1282,6 +1365,17 @@ run_typec_rock() {
       command sleep "$@"
     }
     cat() {
+      # A dwc3 role switch whose work item has not run yet.
+      if [[ "${*: -1}" == "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role &&
+            -s "$CERALIVE_TYPEC_IIO_DIR/role-lag" ]]; then
+        local lag
+        lag="$(command cat "$CERALIVE_TYPEC_IIO_DIR/role-lag")"
+        if (( lag > 0 )); then
+          builtin printf "%s\n" "$((lag - 1))" >"$CERALIVE_TYPEC_IIO_DIR/role-lag"
+          builtin printf "device\n"
+          return 0
+        fi
+      fi
       # A partner that leaves right after the settle wait reads its role.
       if [[ -n "${CERALIVE_TYPEC_SETTLED_POWER_ROLE:-}" && "${*: -1}" == "$CERALIVE_TYPEC_SETTLED_POWER_ROLE" &&
             -e "$CERALIVE_TYPEC_IIO_DIR/detach-after-role-read" ]]; then

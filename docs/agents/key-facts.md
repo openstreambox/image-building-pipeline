@@ -6119,6 +6119,58 @@ Guards: the "typec policy: fusb302 rebind …" cases and their neighbours in
 `runtime-services.bats` drive a mocked sysfs whose fake kernel removes and restores the
 driver link and `port0` and can create the partner.
 
+**Host with a partner, but no device on the bus (role wake).** On a Rock 5B+ with an
+RM520N-GL on J11 through a C-to-A adapter, plugged in before power-on, the early rebind
+found the partner and `port0` settled as source/host with VBUS on; the role switch
+(`fc000000.usb/usb_role/fc000000.usb-role-switch/role`) read `host` and the controller's
+`xhci-hcd` was bound, yet both xHCI ports stayed in RxDetect with no connect: nothing in
+10 and 13 minutes on two cold boots, 163 s and 242 s on two more, and up by itself only
+after 9 min on a warm reboot. Writing `device`, waiting 3 s and writing `host` brought the
+modem up about 5 s later (2 of 2, 3-4 min after boot). Type-C never sees this state, so no
+step above acts on it. The recheck now does: with back power present, a partner, `port0`
+source/host, the role switch at `host` and nothing enumerated under `fc000000.usb` (the same
+device-port test as the rebind) for `CERALIVE_TYPEC_WAKE_SETTLE` (20 s, counted from the first
+recheck that sees it), it writes `device`, waits `CERALIVE_TYPEC_WAKE_GAP` (3 s) and writes
+`host`. The first `CERALIVE_TYPEC_WAKE_MAX` (3) wakes of an attach come
+`CERALIVE_TYPEC_WAKE_SPACING` (30 s) apart, later ones `CERALIVE_TYPEC_WAKE_SLOW_SPACING`
+(300 s) apart, all within `CERALIVE_TYPEC_WAKE_BOOT_MAX` (10) per boot (`wake-count`,
+`wake-boot`, recorded before the first write). The slow wakes cover a modem plugged into a
+C-to-A adapter already in J11, which is no Type-C attach, and a controller that needs a later
+wake. Once a device has enumerated in an attach, a device that leaves gets
+`CERALIVE_TYPEC_WAKE_LOST_SETTLE` (60 s) first, so a modem restarting on its own is not cut
+short. An empty adapter or a charge-only partner costs those wakes and two info lines. dwc3
+maps a role of `none` (tcpm on a detach) to its default, `device`, so a detach during the gap
+reads like the wake's own write. Right before each `host` write (the first and the one retry)
+the wake reads, fresh, that the same attach is there (the partner directory's inode, taken
+when the wake began) and that `port0` still reads source/host; otherwise it leaves the port
+to the Type-C driver. dwc3 applies a role in a work item (the last request wins), so the
+`host` read-back is polled for `CERALIVE_TYPEC_WAKE_READBACK` (3 s, at most 1 s per poll). Userspace cannot
+take tcpm's lock, and tcpm requests a new role (a data-role swap, a detach) before it
+publishes `data_role`, so a `host` write can still land after such a request. After each
+accepted `host` write the wake therefore waits `CERALIVE_TYPEC_WAKE_YIELD` (1 s), reads Type-C
+again, and if it no longer reads this attach at source/host, hands the role back: with a partner,
+the role Type-C now reads (`device` after a data-role swap); with no partner, nothing,
+because tcpm sets `host` on an attach before it registers the partner, so writing `none`
+could strand a replug in progress, and after a real detach tcpm sets the role itself. A
+marker found later that no longer belongs to a source/host attach gets the same hand-back. A
+`wake-restore` marker holding that attach's identity is written before the `device` write and
+cleared only once an accepted `host` write of its own reads back and survives that check; two
+refused `host` writes keep it, even when the old `host` still reads back. A wake killed in the gap
+(even with its `device` request still queued and `host` still reading back), or a `host` that
+does not take (logged at error), is therefore put back to `host` by a later tick while the
+same attach reads source/host; a new attach or another Type-C decision drops it. Timing
+inputs are checked as text before any arithmetic (no leading zeros, at most six digits); the
+gap stays below 10 s, the read-back at most 10 s and the yield below 4 s, so a wake behind the
+20 s lock wait (about 45 s at these maxima) stays inside the unit's 60 s start timeout. The `role` file exists only where the kernel lets
+userspace control the switch (`7.2.0-ceralive11` does); without it the recheck logs that once
+per boot and never writes. dwc3 skips its mode re-initialisation when asked for the role it
+already has, so tcpm's own host request on attach cannot do what the toggle does.
+The role switch does not touch VBUS or the Type-C state. Journal tag
+`usb-role-wake:`. Never in the boot-time or udev runs. The same kernel build had enumerated this modem on
+J11 on another board, so this is not a kernel regression between builds; the root cause in
+the controller or PHY is open. Guards: the "typec policy: … role wake …"
+cases in `runtime-services.bats`, whose fake role switch records every write.
+
 Guards: `runtime-services.bats` §18d "typec policy: …" (10 cases) — installer +
 enablement with the legacy script/unit asserted ABSENT, the udev handoff (both
 `typec_partner` and `typec_port` add events, exactly two `SYSTEMD_WANTS+=`, zero

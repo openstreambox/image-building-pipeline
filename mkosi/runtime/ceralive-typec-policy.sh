@@ -18,6 +18,10 @@
 # A cycle that leaves the port with no partner is followed by one more cycle
 # with sink preferred: a reset with source preferred restarts tcpm in
 # SRC_UNATTACHED, from where the FUSB302 raises no attach for a later plug.
+# A J11 that Type-C reports as source/host with a partner can still have an
+# xHCI that never sees the device (both ports in RxDetect, no connect). The
+# recheck then cycles the OTG controller's USB role switch device -> host, a
+# bounded number of times (rock_usb_role_wake).
 #
 # udev starts the systemd oneshot on partner and port add events. The boot enable
 # is a second coldplug path, so every run inspects CURRENT sysfs state and is safe
@@ -50,6 +54,21 @@
 #   CERALIVE_TYPEC_OTG_DEV            OTG controller (default /sys/bus/platform/devices/fc000000.usb)
 #   CERALIVE_TYPEC_SINK_RESET_SETTLE  seconds the sink-first reset may take before
 #                                     the source preference returns (default 2)
+#   CERALIVE_TYPEC_USB_ROLE           OTG role switch role file (default the one
+#                                     under CERALIVE_TYPEC_OTG_DEV/usb_role)
+#   CERALIVE_TYPEC_WAKE_SETTLE        seconds a host J11 partner may show no USB
+#                                     device before the first role wake (default 20)
+#   CERALIVE_TYPEC_WAKE_LOST_SETTLE   the same once a device had enumerated in
+#                                     this attach and went away (default 60)
+#   CERALIVE_TYPEC_WAKE_SPACING       seconds between an attach's first wakes (default 30)
+#   CERALIVE_TYPEC_WAKE_MAX           such wakes per attach (default 3)
+#   CERALIVE_TYPEC_WAKE_SLOW_SPACING  seconds between later wakes (default 300)
+#   CERALIVE_TYPEC_WAKE_BOOT_MAX      role wakes per boot (default 10)
+#   CERALIVE_TYPEC_WAKE_GAP           seconds in device role during a wake (default 3)
+#   CERALIVE_TYPEC_WAKE_READBACK      seconds to wait for the role to read host
+#                                     after the host write (default 3)
+#   CERALIVE_TYPEC_WAKE_YIELD         seconds to let tcpm publish a decision made
+#                                     around the host write (default 1)
 
 set -uo pipefail
 
@@ -89,6 +108,30 @@ BIND_WAIT="${CERALIVE_TYPEC_BIND_WAIT:-3}"
 OTG_DEV="${CERALIVE_TYPEC_OTG_DEV:-/sys/bus/platform/devices/fc000000.usb}"
 SINK_RESET_SETTLE="${CERALIVE_TYPEC_SINK_RESET_SETTLE:-2}"
 [[ "${SINK_RESET_SETTLE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "CERALIVE_TYPEC_SINK_RESET_SETTLE must be a non-negative number"
+WAKE_SETTLE="${CERALIVE_TYPEC_WAKE_SETTLE:-20}"
+WAKE_LOST_SETTLE="${CERALIVE_TYPEC_WAKE_LOST_SETTLE:-60}"
+WAKE_SPACING="${CERALIVE_TYPEC_WAKE_SPACING:-30}"
+WAKE_SLOW_SPACING="${CERALIVE_TYPEC_WAKE_SLOW_SPACING:-300}"
+WAKE_MAX="${CERALIVE_TYPEC_WAKE_MAX:-3}"
+WAKE_BOOT_MAX="${CERALIVE_TYPEC_WAKE_BOOT_MAX:-10}"
+WAKE_GAP="${CERALIVE_TYPEC_WAKE_GAP:-3}"
+WAKE_READBACK="${CERALIVE_TYPEC_WAKE_READBACK:-3}"
+WAKE_YIELD="${CERALIVE_TYPEC_WAKE_YIELD:-1}"
+# Checked as text before any arithmetic: decimal without leading zeros (bash
+# reads 08 as bad octal) and at most six digits (no integer wrap). The gap
+# stays below 10 s, the read-back at most 10 s and its poll at most 1 s, the
+# yield below 4 s, so a wake behind the 20 s lock wait (about 45 s at these
+# maxima) stays inside the unit's 60 s start timeout.
+for v in "${WAKE_SETTLE}" "${WAKE_LOST_SETTLE}" "${WAKE_SPACING}" "${WAKE_SLOW_SPACING}" \
+    "${WAKE_MAX}" "${WAKE_BOOT_MAX}"; do
+  [[ "${v}" =~ ^(0|[1-9][0-9]{0,5})$ ]] \
+    || die "CERALIVE_TYPEC_WAKE_* settle, spacing and count values must be decimal integers below 1000000"
+done
+[[ "${WAKE_GAP}" =~ ^[0-9](\.[0-9]{1,3})?$ && "${WAKE_READBACK}" =~ ^([0-9]|10)$ &&
+   "${WAKE_YIELD}" =~ ^[0-3](\.[0-9]{1,3})?$ ]] \
+  || die "CERALIVE_TYPEC_WAKE_GAP must be a number below 10, CERALIVE_TYPEC_WAKE_READBACK at most 10 and CERALIVE_TYPEC_WAKE_YIELD below 4"
+WAKE_POLL=0.25
+[[ ! "${POLL_INTERVAL}" =~ ^(0(\.[0-9]{1,3})?|1)$ ]] || WAKE_POLL="${POLL_INTERVAL}"
 
 PORT_DIR="${CLASS_DIR}/${PORT}"
 PARTNER_DIR="${PORT_DIR}-partner"
@@ -184,6 +227,13 @@ mono_now() {
   fi
 }
 
+# j11_enumerated — a USB device is enumerated under the OTG controller. Device
+# ports start at 1: every root hub has its own N-0:1.0 interface, and host role
+# with nothing enumerated is not a working data path.
+j11_enumerated() {
+  compgen -G "${OTG_DEV}/xhci-hcd.*/usb[0-9]*/[0-9]*-[1-9]*" >/dev/null
+}
+
 # wait_bound <device dir> <want: bound|unbound> — poll the driver link, the only
 # trustworthy result: a deferred probe fails the bind write yet may bind later,
 # and a repeated write to a bound device fails with EBUSY.
@@ -266,9 +316,7 @@ rock_fusb302_reprobe() {
     reprobe_defer "${PORT} power_role=${power}, not source"
     return 2
   fi
-  # Device ports start at 1: every root hub has its own N-0:1.0 interface, and
-  # host role with nothing enumerated is not a working data path.
-  if compgen -G "${OTG_DEV}/xhci-hcd.*/usb[0-9]*/[0-9]*-[1-9]*" >/dev/null; then
+  if j11_enumerated; then
     reprobe_defer "a USB device is enumerated under ${OTG_DEV##*/}"
     return 2
   fi
@@ -452,6 +500,264 @@ rock_reprobe_rearm() {
   (( $? != 2 ))
 }
 
+# wake_log <INFO|WARNING|ERROR> <text> — role-wake decisions, tagged and
+# prioritised like the rebind's.
+wake_log() {
+  local prio=5
+  case "$1" in ERROR) prio=3 ;; WARNING) prio=4 ;; esac
+  printf '<%s>ceralive-typec-policy: %s: usb-role-wake: %s\n' "${prio}" "$1" "$2"
+}
+
+# wake_reset — no partner: the next one is a new attach with its own wakes. The
+# per-boot count (wake-boot) stays.
+wake_reset() {
+  rm -f "${RUN_DIR}/wake-since" "${RUN_DIR}/wake-seen" "${RUN_DIR}/wake-count" \
+    "${RUN_DIR}/wake-pending" "${RUN_DIR}/wake-slow" "${RUN_DIR}/wake-restore"
+}
+
+# usb_role_file — the OTG controller's role switch into USB_ROLE_FILE. The class
+# device sits under its parent (fc000000.usb/usb_role/fc000000.usb-role-switch),
+# so it is found from CERALIVE_TYPEC_OTG_DEV like the xHCI it controls.
+usb_role_file() {
+  local f
+  USB_ROLE_FILE="${CERALIVE_TYPEC_USB_ROLE:-}"
+  [[ -z "${USB_ROLE_FILE}" ]] || return 0
+  for f in "${OTG_DEV}"/usb_role/*/role; do
+    [[ -e "${f}" ]] || continue
+    USB_ROLE_FILE="${f}"
+    return 0
+  done
+  return 1
+}
+
+# partner_id — the identity of the current J11 attach: the partner's sysfs
+# directory inode (a new partner object is a new directory), or empty.
+partner_id() {
+  stat -c %i -- "${PARTNER_DIR}" 2>/dev/null
+}
+
+# wake_still_ours <partner id> — the attach the wake began on is still there and
+# Type-C still reads source/host. Read fresh right before every host write, so a
+# newer Type-C decision is never overwritten.
+wake_still_ours() {
+  [[ -n "$1" && "$(partner_id)" == "$1" ]] || return 1
+  [[ -r "${POWER_ROLE}" && "$(active_role "${POWER_ROLE}")" == source ]] || return 1
+  [[ -r "${DATA_ROLE}" && "$(active_role "${DATA_ROLE}")" == host ]]
+}
+
+# rock_usb_role_wake — runs in the Rock recheck with back power present and a
+# partner, under the policy lock. Type-C can settle J11 as source/host with VBUS
+# on and the OTG controller in host role, yet the xHCI never sees the device:
+# both its ports stay in RxDetect with no connect, for minutes or until reboot
+# (ROCK 5B+, an LTE/5G modem on J11 at power-on, kernel 7.2). Writing the role
+# switch to device and back to host restarts the controller, and the device
+# enumerated about 5 s after each such toggle by hand. Type-C never sees this
+# state, so no other step of this policy acts on it. (dwc3 skips its mode
+# re-initialisation when asked for the role it already has, so the host request
+# tcpm makes on attach cannot do the same.)
+#
+# The wake runs when Type-C reads source/host, the role switch reads host and
+# nothing is enumerated under the OTG controller for CERALIVE_TYPEC_WAKE_SETTLE
+# seconds from the first recheck that sees it (CERALIVE_TYPEC_WAKE_LOST_SETTLE
+# once a device had enumerated and left, so a modem restarting on its own is not
+# cut short). The first CERALIVE_TYPEC_WAKE_MAX wakes of an attach come
+# CERALIVE_TYPEC_WAKE_SPACING apart, later ones CERALIVE_TYPEC_WAKE_SLOW_SPACING
+# apart (a modem plugged into a C-to-A adapter already in J11 is no Type-C
+# attach), all within CERALIVE_TYPEC_WAKE_BOOT_MAX per boot. An empty adapter or
+# a charge-only partner costs those wakes and an info line; nothing loops. The
+# role switch never touches VBUS or the Type-C state.
+#
+# dwc3 reads a role of none (tcpm on a detach) back as its default, device, and
+# applies a role in a work item. So host is written only while the partner and
+# source/host still hold, and its read-back is polled. A restore marker is
+# written before the device write, so a wake killed in between, or a host write
+# that does not take, is put back to host by a later tick.
+rock_usb_role_wake() {
+  local power=unreadable data=unreadable role=unreadable sw since=0 count=0 last=0 boot=0
+  local settle what n="" spacing rid="" id accepted
+  mono_now
+  if j11_enumerated; then
+    if [[ -r "${RUN_DIR}/wake-pending" ]]; then
+      read -r n <"${RUN_DIR}/wake-pending"
+      wake_log INFO "a USB device enumerated on ${PORT} after role wake ${n}"
+    fi
+    rm -f "${RUN_DIR}/wake-since" "${RUN_DIR}/wake-pending"
+    [[ -e "${RUN_DIR}/wake-seen" ]] || : >"${RUN_DIR}/wake-seen" \
+      || wake_log ERROR "cannot record the enumerated device"
+    return 0
+  fi
+  [[ ! -r "${POWER_ROLE}" ]] || power="$(active_role "${POWER_ROLE}")"
+  [[ ! -r "${DATA_ROLE}" ]] || data="$(active_role "${DATA_ROLE}")"
+  if ! usb_role_file || [[ ! -r "${USB_ROLE_FILE}" ]]; then
+    # The role file exists only where the kernel allows userspace control.
+    if [[ "${power}" == source && "${data}" == host && ! -e "${RUN_DIR}/wake-noswitch" ]]; then
+      wake_log INFO "${PORT} is source/host with no USB device, but ${OTG_DEV##*/} has no readable role switch — no role wake"
+      : >"${RUN_DIR}/wake-noswitch" || wake_log ERROR "cannot record the missing role switch"
+    fi
+    return 0
+  fi
+  sw="${USB_ROLE_FILE%/role}" sw="${sw##*/}"
+  role="$(active_role "${USB_ROLE_FILE}")"
+
+  # A wake not confirmed back at host. A host read here is not proof: a device
+  # request queued just before a kill may still be applied. So while the same
+  # attach is there at source/host, write host and keep the marker until host
+  # reads back. A new attach or another Type-C decision owns the role instead.
+  if [[ -e "${RUN_DIR}/wake-restore" ]]; then
+    read -r rid <"${RUN_DIR}/wake-restore" || rid=""
+    if wake_still_ours "${rid}"; then
+      if printf '%s\n' host >"${USB_ROLE_FILE}" 2>/dev/null && wait_role host &&
+          wake_yield "${rid}"; then
+        [[ "${role}" == host ]] || wake_log INFO "${sw} is host again"
+        rm -f "${RUN_DIR}/wake-restore"
+      fi
+      return 0
+    fi
+    wake_hand_back "since the unfinished role wake"
+    return 0
+  fi
+
+  if [[ "${power}" != source || "${data}" != host || "${role}" != host ]]; then
+    # Not the state this wake is for: a sink or device attach, or a role the
+    # Type-C driver is still changing.
+    rm -f "${RUN_DIR}/wake-since"
+    return 0
+  fi
+  if [[ ! -r "${RUN_DIR}/wake-since" ]]; then
+    printf '%s\n' "${MONO_NOW}" >"${RUN_DIR}/wake-since" \
+      || wake_log ERROR "cannot record when ${PORT} was first seen with no USB device"
+    return 0
+  fi
+  read -r since <"${RUN_DIR}/wake-since"
+  [[ "${since}" =~ ^[0-9]+$ ]] || { rm -f "${RUN_DIR}/wake-since"; return 0; }
+  settle="${WAKE_SETTLE}" what="since the recheck first saw it"
+  if [[ -e "${RUN_DIR}/wake-seen" ]]; then
+    settle="${WAKE_LOST_SETTLE}" what="since its USB device left"
+  fi
+  (( MONO_NOW - since >= settle )) || return 0
+
+  [[ ! -r "${RUN_DIR}/wake-count" ]] || read -r count last <"${RUN_DIR}/wake-count"
+  [[ "${count}" =~ ^[0-9]+$ && "${last}" =~ ^[0-9]+$ ]] || { count=0; last=0; }
+  [[ ! -r "${RUN_DIR}/wake-boot" ]] || read -r boot <"${RUN_DIR}/wake-boot"
+  [[ "${boot}" =~ ^[0-9]+$ ]] || boot=0
+  if (( boot >= WAKE_BOOT_MAX )); then
+    if [[ ! -e "${RUN_DIR}/wake-spent" ]]; then
+      wake_log INFO "role wake limit of ${WAKE_BOOT_MAX} per boot reached — none more this boot"
+      : >"${RUN_DIR}/wake-spent" || wake_log ERROR "cannot record the spent role wakes"
+    fi
+    return 0
+  fi
+  spacing="${WAKE_SPACING}"
+  if (( count >= WAKE_MAX )); then
+    spacing="${WAKE_SLOW_SPACING}"
+    if [[ ! -e "${RUN_DIR}/wake-slow" ]]; then
+      wake_log INFO "${PORT} still has no USB device after ${count} role wake(s) — one every ${WAKE_SLOW_SPACING}s from now, up to ${WAKE_BOOT_MAX} per boot"
+      : >"${RUN_DIR}/wake-slow" || wake_log ERROR "cannot record the slow role wakes"
+    fi
+  fi
+  (( count == 0 || MONO_NOW - last >= spacing )) || return 0
+
+  # Record before acting: a crash or kill mid-wake must neither earn another
+  # wake nor leave J11 in device role.
+  id="$(partner_id)"
+  if [[ -z "${id}" ]] ||
+      ! printf '%s %s\n' "$((count + 1))" "${MONO_NOW}" >"${RUN_DIR}/wake-count" ||
+      ! printf '%s\n' "$((boot + 1))" >"${RUN_DIR}/wake-boot" ||
+      ! printf '%s\n' "${id}" >"${RUN_DIR}/wake-restore"; then
+    wake_log ERROR "cannot record the role wake — no role write"
+    rm -f "${RUN_DIR}/wake-restore"
+    return 0
+  fi
+  printf '%s\n' "$((count + 1))" >"${RUN_DIR}/wake-pending" \
+    || wake_log ERROR "cannot record the pending role wake"
+  wake_log INFO "${PORT} is source/host with a partner and no USB device $((MONO_NOW - since))s ${what}: role wake $((count + 1)) (${WAKE_MAX} fast, ${WAKE_BOOT_MAX} per boot), ${sw} device then host"
+  if ! printf '%s\n' device >"${USB_ROLE_FILE}"; then
+    wake_log WARNING "${sw} device write was rejected — role left at host"
+    rm -f "${RUN_DIR}/wake-restore"
+    return 0
+  fi
+  sleep "${WAKE_GAP}"
+  # A detach during the gap reads like our own device write (dwc3 reads tcpm's
+  # none back as device), so judge the attach and the Type-C roles, fresh,
+  # right before each host write.
+  if ! wake_still_ours "${id}"; then
+    power=unreadable data=unreadable
+    [[ ! -r "${POWER_ROLE}" ]] || power="$(active_role "${POWER_ROLE}")"
+    [[ ! -r "${DATA_ROLE}" ]] || data="$(active_role "${DATA_ROLE}")"
+    wake_log WARNING "${PORT} changed during the device step (partner $([[ "$(partner_id)" == "${id}" ]] && echo same || echo new or gone), power_role=${power}, data_role=${data}, ${sw}=$(active_role "${USB_ROLE_FILE}")) — left to the Type-C driver"
+    rm -f "${RUN_DIR}/wake-restore"
+    return 0
+  fi
+  # Only an accepted host write counts: after two refusals a host read-back is
+  # the role from before a device request that may still be queued.
+  accepted=1
+  if ! printf '%s\n' host >"${USB_ROLE_FILE}"; then
+    sleep 1
+    if ! wake_still_ours "${id}"; then
+      wake_log WARNING "${PORT} changed before the host retry — left to the Type-C driver"
+      rm -f "${RUN_DIR}/wake-restore"
+      return 0
+    fi
+    printf '%s\n' host >"${USB_ROLE_FILE}" || accepted=0
+  fi
+  if (( ! accepted )); then
+    wake_log ERROR "${sw} refused host twice — J11 may stay in device role until a later tick restores it"
+  elif ! wait_role host; then
+    wake_log ERROR "${sw} reads '$(active_role "${USB_ROLE_FILE}")' ${WAKE_READBACK}s after the host write — J11 has no USB host until a later tick restores it"
+  elif wake_yield "${id}"; then
+    rm -f "${RUN_DIR}/wake-restore"
+  fi
+  return 0
+}
+
+# wake_yield <partner id> — after an accepted host write. Userspace cannot take
+# tcpm's lock, and tcpm requests a new role (a data-role swap, a detach) before
+# it publishes data_role, so a host write can land after that request. Give it
+# CERALIVE_TYPEC_WAKE_YIELD seconds and read Type-C fresh; if it no longer reads
+# this attach at source/host, hand the role back. False when it handed back.
+wake_yield() {
+  sleep "${WAKE_YIELD}"
+  ! wake_still_ours "$1" || return 0
+  wake_hand_back "right after the host write"
+  return 1
+}
+
+# wake_hand_back <when> — the attach a wake began on is gone or no longer reads
+# source/host. With a partner, set the role to what Type-C reads now: device
+# after a data-role swap (host needs no write). With no partner, write nothing:
+# tcpm sets host on an attach before it registers the partner, so writing none
+# here could strand a replug in progress, and after a real detach tcpm sets the
+# role itself. Drops the restore marker either way.
+wake_hand_back() {
+  local data=unreadable done="nothing written"
+  if [[ -e "${PARTNER_DIR}" ]]; then
+    [[ ! -r "${DATA_ROLE}" ]] || data="$(active_role "${DATA_ROLE}")"
+    if [[ "${data}" == device ]]; then
+      if printf '%s\n' device >"${USB_ROLE_FILE}"; then
+        done="role set to device"
+      else
+        wake_log ERROR "${USB_ROLE_FILE%/role} refused device after a data-role swap"
+      fi
+    fi
+  fi
+  wake_log WARNING "${PORT} changed ${1} — ${done}, left to the Type-C driver"
+  rm -f "${RUN_DIR}/wake-restore"
+}
+
+# wait_role <role> — poll the role switch until it reads <role>, up to
+# CERALIVE_TYPEC_WAKE_READBACK seconds.
+wait_role() {
+  local deadline
+  mono_now
+  deadline=$((MONO_NOW + WAKE_READBACK))
+  while :; do
+    [[ "$(active_role "${USB_ROLE_FILE}")" != "$1" ]] || return 0
+    mono_now
+    (( MONO_NOW < deadline )) || return 1
+    sleep "${WAKE_POLL}"
+  done
+}
+
 rock_back_power_correction() {
   local adc first second decision=unknown previous="" retry deadline stamp=0
   local settled_power identity=unknown original_port_type rstate
@@ -463,6 +769,7 @@ rock_back_power_correction() {
   # A detached partner starts a new attach, regardless of the current ADC result.
   if [[ ! -e "${PARTNER_DIR}" ]]; then
     rm -f "${RUN_DIR}/failed"
+    wake_reset
   fi
   mono_now
   deadline=$((MONO_NOW + retry))
@@ -543,6 +850,8 @@ rock_back_power_correction() {
       fi
       tries=0 last=0
     fi
+    # Host with a partner but nothing on the bus: only the recheck wakes it.
+    [[ "${MODE}" != recheck ]] || rock_usb_role_wake
     [[ ! -e "${RUN_DIR}/failed" ]] || return 0
   else
     # A camera that advertises Rp but never drives VBUS leaves tcpm waiting in
