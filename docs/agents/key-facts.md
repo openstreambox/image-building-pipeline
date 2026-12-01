@@ -6139,8 +6139,11 @@ to the Type-C driver. dwc3 applies a role in a work item (the last request wins)
 take tcpm's lock, and tcpm requests a new role (a data-role swap, a detach) before it
 publishes `data_role`, so a `host` write can still land after such a request. After each
 accepted `host` write the wake therefore waits `CERALIVE_TYPEC_WAKE_YIELD` (1 s), reads Type-C
-again, and if it no longer reads this attach at source/host, sets the role to what Type-C now
-reads (`device`, or `none` with no partner) and leaves the port alone. A
+again, and if it no longer reads this attach at source/host, hands the role back: with a partner,
+the role Type-C now reads (`device` after a data-role swap); with no partner, nothing,
+because tcpm sets `host` on an attach before it registers the partner, so writing `none`
+could strand a replug in progress, and after a real detach tcpm sets the role itself. A
+marker found later that no longer belongs to a source/host attach gets the same hand-back. A
 `wake-restore` marker holding that attach's identity is written before the `device` write and
 cleared only once an accepted `host` write of its own reads back and survives that check; two
 refused `host` writes keep it, even when the old `host` still reads back. A wake killed in the gap

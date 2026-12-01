@@ -613,7 +613,8 @@ rock_usb_role_wake() {
       fi
       return 0
     fi
-    rm -f "${RUN_DIR}/wake-restore"
+    wake_hand_back "since the unfinished role wake"
+    return 0
   fi
 
   if [[ "${power}" != source || "${data}" != host || "${role}" != host ]]; then
@@ -712,25 +713,35 @@ rock_usb_role_wake() {
 # wake_yield <partner id> — after an accepted host write. Userspace cannot take
 # tcpm's lock, and tcpm requests a new role (a data-role swap, a detach) before
 # it publishes data_role, so a host write can land after that request. Give it
-# CERALIVE_TYPEC_WAKE_YIELD seconds, read Type-C fresh, and if it no longer
-# reads this attach at source/host, set the role to what it now reads (device,
-# or none with no partner) and give the port back. False when it handed back.
+# CERALIVE_TYPEC_WAKE_YIELD seconds and read Type-C fresh; if it no longer reads
+# this attach at source/host, hand the role back. False when it handed back.
 wake_yield() {
-  local want
   sleep "${WAKE_YIELD}"
   ! wake_still_ours "$1" || return 0
-  want=device
-  [[ -e "${PARTNER_DIR}" ]] || want=none
-  if [[ -e "${PARTNER_DIR}" && -r "${DATA_ROLE}" && "$(active_role "${DATA_ROLE}")" == host ]]; then
-    want=host   # a new attach at host: tcpm asked for host too
-  fi
-  if [[ "${want}" != host ]]; then
-    printf '%s\n' "${want}" >"${USB_ROLE_FILE}" \
-      || wake_log ERROR "${USB_ROLE_FILE%/role} refused ${want} after a Type-C change"
-  fi
-  wake_log WARNING "${PORT} changed right after the host write — role set to ${want}, left to the Type-C driver"
-  rm -f "${RUN_DIR}/wake-restore"
+  wake_hand_back "right after the host write"
   return 1
+}
+
+# wake_hand_back <when> — the attach a wake began on is gone or no longer reads
+# source/host. With a partner, set the role to what Type-C reads now: device
+# after a data-role swap (host needs no write). With no partner, write nothing:
+# tcpm sets host on an attach before it registers the partner, so writing none
+# here could strand a replug in progress, and after a real detach tcpm sets the
+# role itself. Drops the restore marker either way.
+wake_hand_back() {
+  local data=unreadable done="nothing written"
+  if [[ -e "${PARTNER_DIR}" ]]; then
+    [[ ! -r "${DATA_ROLE}" ]] || data="$(active_role "${DATA_ROLE}")"
+    if [[ "${data}" == device ]]; then
+      if printf '%s\n' device >"${USB_ROLE_FILE}"; then
+        done="role set to device"
+      else
+        wake_log ERROR "${USB_ROLE_FILE%/role} refused device after a data-role swap"
+      fi
+    fi
+  fi
+  wake_log WARNING "${PORT} changed ${1} — ${done}, left to the Type-C driver"
+  rm -f "${RUN_DIR}/wake-restore"
 }
 
 # wait_role <role> — poll the role switch until it reads <role>, up to
