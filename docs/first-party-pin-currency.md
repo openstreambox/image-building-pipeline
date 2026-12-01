@@ -505,9 +505,54 @@ sequences already sent on the delivering socket, and its first ACK came 290 to
 sender process and ended with 38,622 packets received, 10 losses (all
 retransmitted in time) and no late drops at the receiver.
 
-## Downstream ModemManager rebuild +osb2 — 2026-11-25
+## Downstream ModemManager rebuild +osb3 — 2026-12-01
 
 On arm64 the image now selects `modemmanager` and `libmm-glib0`
+`1.24.2-2~ceralive.3+osb3`: the `+osb2` rebuild below plus one quilt patch from
+[openstreambox/modem-stack#13](https://github.com/openstreambox/modem-stack/pull/13).
+When an FM350-GL refuses activation of its attach context with
+`+CME ERROR: 5847`, the connection attempt still fails, and the fm350gl plugin
+then attempts a radio cycle (`+CFUN=4`, `+CFUN=1`, checked with `+CFUN?`) under
+the modem's operation lock, so a later dial can meet a fresh attach. It does so
+only on an eligible modem: enabled, registered, no bearer connected; at most
+twice, at least 600 s apart, between successful activations. Without it, such a
+modem can stay registered without data for minutes or until it restarts. amd64 keeps the released build.
+
+- **Source:** openstreambox/modem-stack `osb/release/v1.4.0-osb1` at
+  `c6d6a5af2b42a6db9a5c315c021a8259926d6813`, the merge of #13 onto `+osb2`'s
+  `e12cc071`. In `packaging/ModemManager/debian` it adds only
+  `patches/0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch`
+  and its `patches/series` line. Built the same way as `+osb2`: the same 20
+  carried arm64 debs, ModemManager rebuilt with
+  `BUILD_SOURCES=modemmanager EXACT_SUFFIX='~ceralive.3+osb3' build-stack.sh arm64` in
+  `debian:trixie@sha256:3cda3ca4…dafba2`; package-set equality and the merged
+  runtime closure pass.
+- **Content against `+osb2`:** same file lists in both packages. In loaded
+  sections only `libmm-plugin-fm350gl.so` differs. `ModemManager`, `mmcli`, every other plugin and
+  shared object differ only in `.gnu_debuglink`/`.gnu_debugaltlink`, and
+  `libmm-glib.so.0.11.0` is byte-identical. Besides that, only the changelogs differ.
+- **Tests at that source:** `meson test` 31/31, `test-plugin-fm350gl` 26/26
+  (8 new), the FM350 patch contract passes and fails on `+osb2`'s source.
+- **Hardware:** a test build of an earlier head of #13 ran on an FM350-GL
+  (`81600.0000.00.29.22.19`) on a network that attaches on IMS after a module
+  start. 3 of 3 module restarts hit 5847 and recovered with no host action,
+  and the next dial connected at its first attempt. The radio-on step changed
+  after that run, to a raw `+CFUN=1` checked with `+CFUN?`; it is re-checked
+  with this build before merge.
+- **Ordering:** `~ceralive.3+osb2` < `~ceralive.3+osb3` < `~ceralive.3+osb10`
+  < `~ceralive.4`. Bench-only test builds named `~ceralive.3+osbtestN` sort above
+  `+osb3` and never belong on an image or a box.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb2`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `modemmanager_1.24.2-2~ceralive.3+osb3_arm64.deb` | `791f1566824b2cd337f92358af525120f5a47fb29adeaa8078334c7a4eaa5d2d` |
+| `libmm-glib0_1.24.2-2~ceralive.3+osb3_arm64.deb` | `ff79128ed04a0e17355ace132cae074be838fbba2b8690fe3d32ef5faa9a82c0` |
+
+## Downstream ModemManager rebuild +osb2 — 2026-11-25
+
+Until the `+osb3` receipt above, arm64 selected `modemmanager` and `libmm-glib0`
 `1.24.2-2~ceralive.3+osb2`. That is the `+osb1` rebuild below plus one quilt
 patch from
 [openstreambox/modem-stack#12](https://github.com/openstreambox/modem-stack/pull/12):
