@@ -130,8 +130,10 @@ assert '${CERALIVE_ATTENTION_OUTPUT:-'+output+'}' in Path('mkosi/runtime/ceraliv
 nginx=Path('mkosi/runtime/ceralive-tls.nginx.conf').read_text()
 aliases=re.findall(r'alias (\S+);', nginx)
 assert aliases==[output+'/index.html', output+'/status.json'], aliases
-for path in ('mkosi/runtime/ceralive-attention.py','mkosi/runtime/ceralive-data-diagnostic.sh','mkosi/runtime/ceralive-tls.nginx.conf','mkosi/runtime/ceralive-attention.service','docs/attention.md'):
-    assert '/run/ceralive/attention-status' not in Path(path).read_text(), path
+old='/run/ceralive/' + 'attention-status'
+stale=[str(p) for top in ('mkosi','docs','lib','tests','README.md') for p in ([Path(top)] if Path(top).is_file() else Path(top).rglob('*'))
+       if p.is_file() and p.suffix not in ('.deb','.gz','.xz','.raw','.png') and old in p.read_text(errors='ignore')]
+assert not stale, stale
 sock=configparser.ConfigParser()
 sock.read('mkosi/runtime/ceralive-data-diagnostic.socket')
 assert sock['Socket']['ListenStream']=='0.0.0.0:80'

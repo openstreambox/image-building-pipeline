@@ -1784,7 +1784,7 @@ alone (at most 3 accepted attempts per signal episode, at least 35 s apart). A
 healthy card is left alone: the watcher stops querying the receiver and re-reads
 PipeWire once a minute, re-opening an episode only if the card is parked again (for
 example after a WirePlumber restart). The service runs as root with no capabilities,
-a read-only system and write access only to `/run/ceralive`, which its tmpfiles.d entry creates at boot (0755 root, traversable for the attention status readers) so the sandbox can be set up. The helper sends
+a read-only system and write access only to `/run/ceralive`, which its tmpfiles.d entry creates at boot (0755 root) so the sandbox can be set up. Status readers do not depend on that mode: the attention status lives in `/run/ceralive-attention-status`. The helper sends
 a udev `remove` and then a `change`: `78-sound-card.rules` sets
 `SOUND_INITIALIZED` only on `change`, and PipeWire ignores a card without it, so an
 `add` would leave the card removed. The `pro-audio` floor that

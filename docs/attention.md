@@ -32,16 +32,18 @@ raw logs or network configuration. Expiry is wall-clock based; producers must
 refresh after a clock correction. A bad clock can expire a condition early.
 
 CeraUI can read `/run/ceralive-attention-status/status.json` (schema:
-`conditions` sorted array, `highest` object or null). On the normal TLS front,
+`conditions` sorted array, `highest` object or null). On the nginx TLS front,
 GET/HEAD `/attention/` renders the page and `/attention/status.json` exposes the
-same conditions. CeraUI display integration is prepared, not implemented here.
+same conditions. Images with the button ingress mask nginx, and the ingress
+forwards these paths to CeraUI, which does not serve them yet. CeraUI display integration is prepared, not implemented here.
 The JSON is a snapshot; consumers should apply each condition's expiry.
 
 ## Outputs and ownership
 
 The consumer runs without `/data`. Documents are generated in
-`/run/ceralive-attention-status` (0755), escaped as text, with no scripts, links, forms or write actions. The normal TLS front
-serves them when its existing certificate storage works. If storage
+`/run/ceralive-attention-status` (0755), escaped as text, with no scripts, links, forms or write actions. The nginx TLS front
+serves them when its existing certificate storage works (not on images with the
+button ingress, see above). If storage
 readiness fails and the normal backend and setup portal are inactive, a bounded
 inetd HTTP handler temporarily uses the normal backend's IPv4 wildcard port 80.
 No extra port or IPv6 listener is opened. This fallback exposes `/`, `/attention/` and `/attention/status.json`, GET
