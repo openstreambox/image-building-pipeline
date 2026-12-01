@@ -27,6 +27,17 @@ stage_export_debs() {
   log_success "[6d/9] image packages: ${output}"
 }
 
+# image_sbom_bundle_checksum <stem> — the bundle checksum the SBOM records. A deferred-signing
+# build has no signed bundle yet (lib/sign-bundle.sh makes it later), so it records the unsigned
+# content descriptor, which names exactly what gets signed.
+image_sbom_bundle_checksum() {
+  if [[ "${CERALIVE_RAUC_SIGNING:-inline}" == deferred ]]; then
+    printf '%s\n' "$1.raucb-content.json.sha256"
+  else
+    printf '%s\n' "$1.raucb.sha256"
+  fi
+}
+
 stage_image_sbom() {
   [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" ]] || return 0
   local stem="${out_dir}/${ts}" boot_blobs="" mediamtx_version
@@ -36,7 +47,7 @@ stage_image_sbom() {
   fi
   if [[ "${INSTALL_BOOT_BSP}" == "1" ]]; then
     checksums+=(--artifact "${stem}.raw.sha256" --artifact "${stem}.raw.xz.sha256"
-                --artifact "${stem}.raucb.sha256")
+                --artifact "$(image_sbom_bundle_checksum "${stem}")")
     if [[ "${RAUC_BOOTLOADER_ADAPTER}" == "custom" ]]; then
       # The disk writer already verified these hashes against the written gap.
       boot_blobs="$("${WRITE_BOOTLOADER_SH:-${HERE}/write-bootloader.sh}" plan \
