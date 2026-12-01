@@ -840,6 +840,9 @@ offline_boot STUB_CONNECTIVITY=limited STUB_DEV_LIST_RC=8; rc=$?
 reset_state; boot_units
 offline_boot STUB_CONNECTIVITY=none STUB_DEVICES=$'roam-counter:connected' STUB_DEFAULT_ROUTE=1; rc=$?
 [ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}"   && pass "a default route still counts next to the roaming counter" || fail "a default route still counts next to the roaming counter (rc=${rc})"
+reset_state; boot_units
+offline_boot STUB_CONNECTIVITY=limited STUB_DEVICES=$'roam-counter:connected' STUB_DEFAULT_ROUTE=1; rc=$?
+[ "${rc}" -eq 0 ] && ! called "${AP_UP_CALL}"   && pass "limited from the roaming counter alone falls through to the default-route check" || fail "limited from the roaming counter alone falls through to the default-route check (rc=${rc})"
 # Setup AP identity unreadable (malformed record): the count falls back to leaving out
 # every profile called ceralive-ap, as before.
 reset_state; boot_units; station_named_ap

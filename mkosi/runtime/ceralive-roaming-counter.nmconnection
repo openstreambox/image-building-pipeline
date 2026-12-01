@@ -19,11 +19,14 @@
 # whether the box is online.
 #
 # Installed by setup_roaming_counter_connection to
-# /usr/lib/NetworkManager/system-connections/ (root, 0600): the image owns it,
-# it follows slot updates, and the /data-backed
-# /etc/NetworkManager/system-connections store never holds a copy. The uuid and
-# interface name are fixed; the coordinator and CeraUI's interface lists match
-# them.
+# /usr/lib/NetworkManager/system-connections/ (root, 0600): the image owns it
+# and it follows slot updates. The coordinator only reapplies the active
+# connection and never saves the profile. Saving or deleting it through
+# NetworkManager (nmcli connection modify or delete) would put a copy or a
+# .nmmeta tombstone into the /data-backed /etc/NetworkManager/system-connections
+# store, which then hides this file on every later slot until it is removed.
+# The uuid and interface name are fixed; the coordinator and CeraUI's interface
+# lists match them.
 [connection]
 id=ceralive-roaming-counter
 uuid=6d9b98f2-d62e-4057-a30b-e268bf371ea0

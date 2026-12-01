@@ -474,8 +474,8 @@ release_marker() {
 }
 
 # --- connectivity probe --------------------------------------------------------
-# "link-up connectivity" = NM reports a connected state (full/limited/portal) OR a
-# default route exists. Either means an uplink (wired / modem / known WiFi) is
+# "link-up connectivity" = NM reports a connected state (full/limited/portal, with
+# the exception below for limited) OR a default route exists. Either means an uplink (wired / modem / known WiFi) is
 # carrying IP, so streaming is possible and the AP must not contend for wlan0.
 # Errs toward NOT starting the AP (the conservative, conflict-safe choice).
 #
