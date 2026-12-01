@@ -512,13 +512,11 @@ On arm64 the image now selects `modemmanager` and `libmm-glib0`
 [openstreambox/modem-stack#13](https://github.com/openstreambox/modem-stack/pull/13).
 When an FM350-GL refuses activation of its attach context with
 `+CME ERROR: 5847`, the connection attempt still fails, and the fm350gl plugin
-then turns the radio off and on once (`+CFUN=4`, `+CFUN=1`, checked with
-`+CFUN?`) under the modem's operation lock, so the next attempt meets a fresh
-attach. It cycles at most twice, 600 s apart, between successful activations,
-never while a bearer of the modem is connected, and only on an enabled,
-registered modem. Without it, such a modem stays registered without data until
-it restarts; on a network that attaches on IMS after every module start, not
-even a restart helps. amd64 keeps the released build.
+then attempts a radio cycle (`+CFUN=4`, `+CFUN=1`, checked with `+CFUN?`) under
+the modem's operation lock, so a later dial can meet a fresh attach. It does so
+only on an eligible modem: enabled, registered, no bearer connected; at most
+twice, at least 600 s apart, between successful activations. Without it, such a
+modem can stay registered without data for minutes or until it restarts. amd64 keeps the released build.
 
 - **Source:** openstreambox/modem-stack `osb/release/v1.4.0-osb1` at
   `c6d6a5af2b42a6db9a5c315c021a8259926d6813`, the merge of #13 onto `+osb2`'s
