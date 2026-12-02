@@ -21,7 +21,7 @@ the shared non-cancelling `ceralive-kernel-floor` job group. Strict channel JSON
 is unchanged.
 See [kernel reuse](../kernel-build-from-source.md#released-kernel-reuse-exists)
 and [release admission](../RELEASE-PROCESS.md#signed-channel-publishing-ceraui-os-agent).
-The fork candidate source revision is `7.2.0-ceralive13`, adding the mt76 USB transmit
+The fork candidate source revision is `7.2.0-ceralive14`, adding the mt76 USB transmit
 fixes, the MediaTek USB Wi-Fi drivers and the dummy driver to revision 11, which added explicit rfkill
 requirements to revision 9 (the ramoops reservation) on top of revision 8 (nftables
 reject for NetworkManager shared mode and the Rock 5B+ sink-first Type-C default

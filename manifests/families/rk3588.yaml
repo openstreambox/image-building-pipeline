@@ -309,9 +309,10 @@ variants:
       # upstream order: f5dd4833463e (pad failure leaves the skb to its caller) and
       # 82856da2d3b6 (USB transmit frees the skb on every error). The second alone
       # frees a skb twice when padding fails, so neither may be dropped singly.
-      # No MediaTek USB Wi-Fi driver is enabled without this pair.
+      # No MediaTek USB Wi-Fi driver is enabled without this pair. Five fan-related
+      # patches (0053 to 0057) sit below them.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: dbb9ec42e0a42607bae5a716403ae57869fd73f3
+      patches_commit: 00674f129d1dc428107a5529ef0bea0d0e320156
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -324,7 +325,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 34-member series applied and the resolved
+      # pinned commit, with this exact 39-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -346,10 +347,10 @@ variants:
       # Revision 11 combines revision 9's ramoops reservation with the explicit
       # rfkill configuration, without 0052; neither revision 9's nor the retired
       # revision 10's bytes are reissued under this version.
-      # Revision 12 is claimed by the unmerged fan-profile candidate and is not used.
+      # Revision 12 was an unmerged fan-profile candidate and is not used.
       # Revision 13 adds the mt76 USB transmit fixes, the MediaTek USB Wi-Fi drivers
-      # and the dummy network driver.
-      package_version: 7.2.0-ceralive13
+      # and the dummy network driver. Revision 14 adds the Rock 5B+ case fan profiles.
+      package_version: 7.2.0-ceralive14
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -408,6 +409,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive13+test1
+      package_version: 7.2.0-ceralive14+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip
