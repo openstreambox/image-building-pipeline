@@ -43,9 +43,22 @@ Two overlays exist, and both build from pinned source:
 
 ## 1. The variant model
 
-### Current pin — Rock sink-first Type-C, island v2026.9.5
+### Current pin — mt76 USB transmit fixes on the Rock sink-first series
 
 `manifests/families/rk3588.yaml` pins `patches_commit`
+`dbb9ec42e0a42607bae5a716403ae57869fd73f3` from
+[openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches).
+Its 34-entry series is the 32-entry series below plus two upstream mt76 commits,
+unchanged and in upstream order: `f5dd4833463e` (slot 0058) and `82856da2d3b6`
+(slot 0059). Together they free each transmit buffer exactly once when a MediaTek
+USB adapter cannot accept it. Package revision 13 also enables `CONFIG_MT7921U`,
+`CONFIG_MT7925U` and `CONFIG_DUMMY`. Revision 12 is claimed by the unmerged
+fan-profile candidate and is not used. Source and resolved-config checks do not
+qualify a radio or a board boot.
+
+### Previous pin — Rock sink-first Type-C, island v2026.9.5
+
+Revision 11 pinned `patches_commit`
 `bc7e44fa35d3eded23567dd48e65f6dc799f4b34`, the merged
 [kernel-patches PR #28](https://github.com/CERALIVE/rk3588-kernel-patches/pull/28).
 Its 32-entry series retires patch 0029's Rock 5B+ Try.SRC preference, leaving
@@ -472,7 +485,8 @@ The kernel epoch comes from the pinned kernel commit's **committer** time in
 the verified clone, before patches are applied, for image and kernel-only
 builds alike. It does not use image-repository HEAD or an ambient epoch override.
 Debian packaging timestamps, including its changelog, use that same pinned epoch.
-The fork candidate source pin is `7.2.0-ceralive11`, adding explicit rfkill
+The fork candidate source pin is `7.2.0-ceralive13`, adding the mt76 USB transmit
+fixes, the MediaTek USB Wi-Fi drivers and the dummy driver to revision 11, which added explicit rfkill
 requirements to revision 9 (the ramoops reservation) on top of revision 8, which added nftables reject for
 NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
 the kernel-patches PR #28 pin; revision 10 was an unpublished candidate and is retired;
@@ -980,7 +994,8 @@ only the compiler boundary stubbed.
 
 Kernels and images are built locally on the owner's workstation. These gates
 consume artifacts; they do not authorize publication or add a kernel workflow.
-The fork candidate source pin is `7.2.0-ceralive11`, adding explicit rfkill
+The fork candidate source pin is `7.2.0-ceralive13`, adding the mt76 USB transmit
+fixes, the MediaTek USB Wi-Fi drivers and the dummy driver to revision 11, which added explicit rfkill
 requirements to revision 9 (the ramoops reservation) on top of revision 8, which added nftables reject for
 NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
 the kernel-patches PR #28 pin; publication remains owner-gated.
