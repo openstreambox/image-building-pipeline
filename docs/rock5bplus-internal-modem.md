@@ -100,7 +100,7 @@ case) and `grep -o 'cera_slot_power=[a-z]*' /proc/cmdline`.
 ## Kernel sequence and radio release
 
 The kernel uses the base series at `bc7e44fa35d3eded23567dd48e65f6dc799f4b34`
-(CERALIVE/rk3588-kernel-patches PR #28) with no B-key patch: `vcc3v3_wwan_pwr`
+(CERALIVE/rk3588-kernel-patches PR #28) plus unrelated mt76 USB fixes, with no B-key patch: `vcc3v3_wwan_pwr`
 (FULL_CARD_POWER_OFF#, GPIO2_B1) keeps `regulator-boot-on` and is never toggled at
 probe, and the RESET# hog in `&gpio2` drives GPIO2_B3 high at bank probe.
 `ci/check-internal-modem-dtb.py <dtb>` checks a built board DTB for this (no

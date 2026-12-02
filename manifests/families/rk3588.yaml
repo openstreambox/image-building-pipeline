@@ -305,8 +305,13 @@ variants:
       # off-on delay) was refuted on hardware and retired. The ROCK 5B+ slot
       # power order is set by the boot script instead:
       # docs/rock5bplus-internal-modem.md.
-      patches_git_url: https://github.com/CERALIVE/rk3588-kernel-patches.git
-      patches_commit: bc7e44fa35d3eded23567dd48e65f6dc799f4b34
+      # The fork series adds two upstream mt76 commits to that 32-member base, in
+      # upstream order: f5dd4833463e (pad failure leaves the skb to its caller) and
+      # 82856da2d3b6 (USB transmit frees the skb on every error). The second alone
+      # frees a skb twice when padding fails, so neither may be dropped singly.
+      # No MediaTek USB Wi-Fi driver is enabled without this pair.
+      patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
+      patches_commit: 2816206ee45a01561c8c666e00ef05d6005fd6f0
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -319,7 +324,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 32-member series applied and the resolved
+      # pinned commit, with this exact 34-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -341,7 +346,10 @@ variants:
       # Revision 11 combines revision 9's ramoops reservation with the explicit
       # rfkill configuration, without 0052; neither revision 9's nor the retired
       # revision 10's bytes are reissued under this version.
-      package_version: 7.2.0-ceralive11
+      # Revision 12 is claimed by the unmerged fan-profile candidate and is not used.
+      # Revision 13 adds the mt76 USB transmit fixes, the MediaTek USB Wi-Fi drivers
+      # and the dummy network driver.
+      package_version: 7.2.0-ceralive13
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -400,6 +408,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive11+test1
+      package_version: 7.2.0-ceralive13+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip
