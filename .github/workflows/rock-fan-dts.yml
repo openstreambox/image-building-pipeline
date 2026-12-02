@@ -18,7 +18,7 @@ on:
       - tests/rock-5b-plus-fan.bats
       - tools/read-rock-5b-plus-fan.sh
   pull_request:
-    branches: [master, osb/review/next-image-base]
+    branches: [master, osb/review/next-image-base, osb/pr/mediatek-usb-kernel]
     paths:
       - .github/workflows/rock-fan-dts.yml
       - ci/check-rock-fan-dts.sh

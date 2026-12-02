@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 //
-// Select 1 only for a separately versioned image with a wired 4-pin S99.
-// The default 2-wire fan is supplied with steady DC or disconnected.
+// The selector changes the board's device tree, so each profile that is built
+// gets its own kernel package version. Never build two profiles under one version.
+// Profile 0 (2-wire fan on steady DC, or no fan): package version 7.2.0-ceralive14
+// Profile 1 (wired 4-pin S99): package version not assigned
+// To build profile 1, assign it a new version here and in
+// manifests/families/rk3588.yaml, then select it.
 #define ROCK_5B_PLUS_FAN_S99 0
 
 #if ROCK_5B_PLUS_FAN_S99

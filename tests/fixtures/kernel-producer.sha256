@@ -22,4 +22,4 @@ d6312a811331f8449a45b1464dea9e61ea01f9081ce51e7e56b7c1cac991a147  manifests/kern
 e372c7cc646a2ae08e7000890002c438aa72084296a4fe374cf8400f8a570835  lib/kernel/ramoops.sh
 902177e63f053c226e55fa81b9f1d0b1914878002540121b657d4370a45b157e  manifests/kernel/rk3588-ramoops.dtsi
 9c871c5675f6a2faec669727a6f263c2520d1f94f0f7bc9eecb91ef989592ddb  lib/kernel/rock-5b-plus-fan.sh
-eb47a51e0be19604c71394c6ba813d3e9b2ae881049e2e9c193c5d4f1f8eb49f  manifests/kernel/rock-5b-plus-fan.dtsi
+e02f14b7e7c93be96158c0b62aa499d84428e665996fa7f11796d86eb4982d43  manifests/kernel/rock-5b-plus-fan.dtsi

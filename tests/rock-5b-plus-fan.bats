@@ -86,6 +86,16 @@ symbol() {
   prop s /__symbols__ "$1"
 }
 
+@test "The selected Rock 5B+ fan profile has its own kernel package version" {
+  selected="$(sed -n 's/^#define ROCK_5B_PLUS_FAN_S99 \([01]\)$/\1/p' "$profile")"
+  [ -n "$selected" ]
+  listed="$(sed -n "s/^\/\/ Profile $selected (.*): package version //p" "$profile")"
+  pinned="$("$repo/lib/resolve.sh" rock-5b-plus --variant edge | sed -n "s/^KERNEL_SOURCE_PACKAGE_VERSION='\(.*\)'$/\1/p")"
+  [ "$listed" = "$pinned" ]
+  versions="$(sed -n 's/^\/\/ Profile [01] (.*): package version \([0-9].*\)$/\1/p' "$profile")"
+  [ -z "$(printf '%s\n' "$versions" | sort | uniq -d)" ]
+}
+
 @test "Rock 5B+ default fan switches its gate as GPIO at 55/50 C" {
   render "$profile"
   [ "$(prop s "$(symbol pwm1)" status)" = disabled ]

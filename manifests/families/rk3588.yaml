@@ -349,7 +349,9 @@ variants:
       # revision 10's bytes are reissued under this version.
       # Revision 12 was an unmerged fan-profile candidate and is not used.
       # Revision 13 adds the mt76 USB transmit fixes, the MediaTek USB Wi-Fi drivers
-      # and the dummy network driver. Revision 14 adds the Rock 5B+ case fan profiles.
+      # and the dummy network driver. Revision 14 adds the Rock 5B+ case fan profiles
+      # and is built with profile 0 only. Selecting the S99 profile changes the board's
+      # device tree, so it needs a new revision (manifests/kernel/rock-5b-plus-fan.dtsi).
       package_version: 7.2.0-ceralive14
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
