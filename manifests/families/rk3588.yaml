@@ -312,7 +312,7 @@ variants:
       # No MediaTek USB Wi-Fi driver is enabled without this pair. Five fan-related
       # patches (0053 to 0057) sit below them.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: 00674f129d1dc428107a5529ef0bea0d0e320156
+      patches_commit: e09c01a501a77bf58a645471e500dee60b477ef8
       patches_series: patches/series
 
       defconfig_base: defconfig

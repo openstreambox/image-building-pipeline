@@ -46,7 +46,7 @@ Two overlays exist, and both build from pinned source:
 ### Current pin — mt76 USB transmit fixes and fan patches on the Rock sink-first series
 
 `manifests/families/rk3588.yaml` pins `patches_commit`
-`00674f129d1dc428107a5529ef0bea0d0e320156` from
+`e09c01a501a77bf58a645471e500dee60b477ef8` from
 [openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches).
 Its 39-entry series is the 32-entry series below plus the five fan patches (slots
 0053 to 0057) and two upstream mt76 commits,
