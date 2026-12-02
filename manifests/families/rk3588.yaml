@@ -311,7 +311,7 @@ variants:
       # frees a skb twice when padding fails, so neither may be dropped singly.
       # No MediaTek USB Wi-Fi driver is enabled without this pair.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: dbb9ec42e0a42607bae5a716403ae57869fd73f3
+      patches_commit: 2816206ee45a01561c8c666e00ef05d6005fd6f0
       patches_series: patches/series
 
       defconfig_base: defconfig
