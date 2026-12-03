@@ -245,6 +245,8 @@ def hand_back():
     if not yielded().exists():
         return
     enabled = command('systemctl', 'is-enabled', FRONT_DOOR)
+    if not enabled:
+        return
     if (enabled in ('disabled', 'masked', 'masked-runtime', 'not-found')
             or command('systemctl', 'is-active', FRONT_DOOR) == 'active'):
         yielded().unlink(missing_ok=True)
@@ -255,7 +257,7 @@ def hand_back():
 def listener(items, *, stopping=False):
     # Provisioning holds this lock across the gaps before and after the portal
     # socket listens. Its process exit releases the lock, leaving the marker.
-    with PORT80_LOCK.open('a') as lock:
+    with open(PORT80_LOCK, 'a', opener=lambda path, flags: os.open(path, flags, 0o600)) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
