@@ -135,17 +135,17 @@ with tempfile.TemporaryDirectory() as tmp:
     a.PORT80_LOCK = a.INPUT / 'port80.lock'
     a.yielded().touch()
     a.listener([])
-    assert a.yielded().exists() and len(starts) == 1
+    assert a.yielded().exists() and not starts
     enablement = 'enabled'
     a.listener([])
-    assert a.yielded().exists() and len(starts) == 2
+    assert a.yielded().exists() and len(starts) == 1
     state[front] = 'active'
     a.listener([])
-    assert not a.yielded().exists() and len(starts) == 2
+    assert not a.yielded().exists() and len(starts) == 1
     for enablement in ('disabled', 'masked', 'masked-runtime', 'not-found'):
         a.yielded().touch()
         a.listener([])
-        assert not a.yielded().exists() and len(starts) == 2
+        assert not a.yielded().exists() and len(starts) == 1
 PYTEST
 }
 
@@ -190,6 +190,79 @@ with tempfile.TemporaryDirectory() as tmp:
     state = 'inactive'
     a.listener([])
     assert ('start', 'ceralive-button-ingress.service') in jobs
+PYTEST
+}
+
+@test "storage page: attention opens a private lock and preserves an existing private inode" {
+  python3 - "$ROOT" <<'PYTEST'
+import importlib.util
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('attention', Path(sys.argv[1]) / 'mkosi/runtime/ceralive-attention.py')
+a = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(a)
+a.command = lambda *args: 'inactive'
+seen = []
+
+def lock_at_open(file, flags):
+    seen.append(stat.S_IMODE(os.fstat(file.fileno()).st_mode))
+
+with tempfile.TemporaryDirectory() as tmp, patch.object(a.fcntl, 'flock', lock_at_open):
+    a.INPUT = Path(tmp)
+    a.PORT80_LOCK = a.INPUT / 'port80.lock'
+    previous = os.umask(0o022)
+    try:
+        a.listener([])
+        assert seen == [0o600]
+        a.PORT80_LOCK.unlink()
+        with os.fdopen(os.open(a.PORT80_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w'):
+            pass
+        inode = a.PORT80_LOCK.stat().st_ino
+        a.listener([])
+        assert a.PORT80_LOCK.stat().st_ino == inode
+        assert seen == [0o600, 0o600]
+    finally:
+        os.umask(previous)
+PYTEST
+}
+
+@test "storage page: an unanswered backend query leaves a fatal fallback alone" {
+  python3 - "$ROOT" <<'PYTEST'
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location('attention', Path(sys.argv[1]) / 'mkosi/runtime/ceralive-attention.py')
+a = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(a)
+backend = ''
+jobs = []
+
+def control(*args):
+    if args[1] == 'is-active':
+        return 'inactive' if args[-1] == 'ceralive-portal.socket' else backend
+    if args[1] == 'is-enabled':
+        return 'enabled'
+    jobs.append(args[-2:])
+    return ''
+
+a.command = control
+fatal = [{'id': 'data-readiness'}]
+with tempfile.TemporaryDirectory() as tmp:
+    a.INPUT = Path(tmp)
+    a.PORT80_LOCK = a.INPUT / 'port80.lock'
+    a.yielded().touch()
+    a.listener(fatal)
+    assert not jobs and a.yielded().exists()
+    backend = 'inactive'
+    a.listener(fatal)
+    assert jobs == [('start', 'ceralive-data-diagnostic.socket')]
 PYTEST
 }
 

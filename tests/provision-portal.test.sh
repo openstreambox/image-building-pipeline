@@ -454,6 +454,99 @@ ap80_owners() {
 }
 boot_units() { rm -rf "${UNITS}"; mkdir -p "${UNITS}"; : >"${UNITS}/ceralive.service"; : >"${UNITS}/ceralive-button-ingress.service"; }
 
+# Record provisioning's requested lock timeout and mode before flock acquires it.
+# For the contention cases, probe the real held lock without waiting 30 seconds.
+REAL_FLOCK="$(command -v flock)" || exit 1
+export REAL_FLOCK PORT80_TRACE="${SANDBOX}/port80-trace"
+cat >"${BIN}/flock" <<'STUB'
+#!/usr/bin/env bash
+if [[ ${STUB_PORT80_OBSERVE:-0} = 1 && $# = 4 && $2 = -w &&
+      "$(readlink "/proc/$$/fd/$4")" = "$CERALIVE_PORT80_LOCK" ]]; then
+  printf '%s %s\n' "$3" "$(stat -c %a "$CERALIVE_PORT80_LOCK")" >>"$PORT80_TRACE"
+  if [[ ${STUB_PORT80_CONTENDED:-0} = 1 ]]; then
+    exec "$REAL_FLOCK" -x -n "$4"
+  fi
+fi
+exec "$REAL_FLOCK" "$@"
+STUB
+chmod +x "${BIN}/flock"
+port80_provision() {
+  (umask 022; env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" \
+    STUB_PORT80_OBSERVE=1 "$@")
+}
+attention_port80() {
+  (umask 022; python3 - "${RUNTIME}/ceralive-attention.py" "${CERALIVE_PORT80_LOCK}" <<'PYTEST'
+import importlib.util
+from pathlib import Path
+import sys
+
+spec = importlib.util.spec_from_file_location('attention', sys.argv[1])
+attention = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(attention)
+attention.PORT80_LOCK = Path(sys.argv[2])
+attention.INPUT = attention.PORT80_LOCK.parent / 'attention-fixture'
+attention.command = lambda *args: 'inactive'
+attention.listener([])
+PYTEST
+  )
+}
+
+reset_state; boot_units; : >"$(state_file force-portal)"
+rm -f -- "${CERALIVE_PORT80_LOCK}"
+: >"${PORT80_TRACE}"
+port80_provision bash "${PROVISION}" start >/dev/null 2>&1
+[ $? -eq 0 ] && grep -Fxq '30 600' "${PORT80_TRACE}" \
+  && [ "$(stat -c %a "${CERALIVE_PORT80_LOCK}")" = 600 ] \
+  && pass "provisioning creates a 0600 lock before acquiring it" || fail "provisioning creates a 0600 lock before acquiring it"
+inode="$(stat -c %i "${CERALIVE_PORT80_LOCK}")"
+attention_port80 && [ "$(stat -c %i:%a "${CERALIVE_PORT80_LOCK}")" = "${inode}:600" ] \
+  && pass "attention preserves the private lock created by provisioning" || fail "attention preserves the private lock created by provisioning"
+reset_state; boot_units; : >"$(state_file force-portal)"
+rm -f -- "${CERALIVE_PORT80_LOCK}"
+attention_port80 || fail "attention creates the initial lock for provisioning"
+inode="$(stat -c %i "${CERALIVE_PORT80_LOCK}")"
+: >"${PORT80_TRACE}"
+port80_provision bash "${PROVISION}" start >/dev/null 2>&1
+[ $? -eq 0 ] && grep -Fxq '30 600' "${PORT80_TRACE}" \
+  && [ "$(stat -c %i:%a "${CERALIVE_PORT80_LOCK}")" = "${inode}:600" ] \
+  && pass "provisioning preserves a pre-existing 0600 lock inode" || fail "provisioning preserves a pre-existing 0600 lock inode"
+
+# The parent fixture owns the lock while a separate provisioning process runs.
+exec {held_port80}<"${CERALIVE_PORT80_LOCK}"
+flock -x "${held_port80}"
+for verb in start connect service-stop teardown; do
+  reset_state; boot_units; : >"$(state_file force-portal)"; : >"${PORT80_TRACE}"
+  budget=30; [ "${verb}" = service-stop ] && budget=3
+  (exec {held_port80}>&-; port80_provision STUB_PORT80_CONTENDED=1 bash "${PROVISION}" "${verb}" ceralive-wifi) >"${SANDBOX}/lock-error" 2>&1
+  rc=$?
+  [ "${rc}" -eq 1 ] && grep -Fxq "${budget} 600" "${PORT80_TRACE}" \
+    && grep -Fq 'could not lock the web listener' "${SANDBOX}/lock-error" \
+    && ! grep -Eq '^systemctl (start|stop|show|cat|--no-block)' "${CALL_LOG}" \
+    && [ ! -e "${CERALIVE_YIELD_MARKER}" ] \
+    && pass "port 80 contention: ${verb} uses ${budget}s and leaves units alone" \
+    || fail "port 80 contention: ${verb} uses ${budget}s and leaves units alone"
+done
+exec {held_port80}>&-
+
+reset_state; boot_units; : >"$(state_file force-portal)"
+: >"${STATE}/blocked-marker-parent"
+port80_provision CERALIVE_YIELD_MARKER="${STATE}/blocked-marker-parent/marker" \
+  bash "${PROVISION}" start >"${SANDBOX}/marker-error" 2>&1
+[ $? -eq 1 ] && grep -Fq 'could not write the web listener hand-back marker' "${SANDBOX}/marker-error" \
+  && ! grep -Fq 'could not lock the web listener' "${SANDBOX}/marker-error" \
+  && ! grep -Eq '^systemctl ' "${CALL_LOG}" \
+  && pass "marker write failure has its own diagnostic and leaves units alone" \
+  || fail "marker write failure has its own diagnostic and leaves units alone"
+
+reset_state; boot_units; : >"$(state_file force-portal)"
+: >"${UNITS}/ceralive-data-diagnostic.socket"
+port80_provision STUB_STOP_FAIL=ceralive-data-diagnostic.socket bash "${PROVISION}" start >"${SANDBOX}/stop-error" 2>&1
+[ $? -eq 1 ] && grep -Fq 'ceralive-data-diagnostic.socket did not stop' "${SANDBOX}/stop-error" \
+  && [ -e "${UNITS}/ceralive-data-diagnostic.socket" ] \
+  && ! grep -Eq '^nmcli connection (add|up)|^systemctl start ceralive-portal.socket' "${CALL_LOG}" \
+  && pass "a still-active fallback aborts setup before the AP" || fail "a still-active fallback aborts setup before the AP"
+
+
 reset_state; boot_units
 : >"${UNITS}/ceralive-data-diagnostic.socket"
 : >"$(state_file force-portal)"

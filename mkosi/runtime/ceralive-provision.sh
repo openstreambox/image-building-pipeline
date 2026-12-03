@@ -693,9 +693,11 @@ remove_dns_capture() { rm -f "${DNS_CAPTURE_FILE}"; }
 hold_port80() {
   [ -n "${PORT80_FD:-}" ] && return 0
   local marker="${CERALIVE_YIELD_MARKER:-/run/ceralive/attention/front-door-yielded}"
-  exec {PORT80_FD}>>"${CERALIVE_PORT80_LOCK:-/run/ceralive-port80.lock}" &&
-    flock -x -w 10 "${PORT80_FD}" &&
-    mkdir -p "${marker%/*}" && touch "${marker}"
+  local lock="${CERALIVE_PORT80_LOCK:-/run/ceralive-port80.lock}"
+  (umask 077; : >>"${lock}") && exec {PORT80_FD}<"${lock}" && flock -x -w "$1" "${PORT80_FD}" ||
+    die "could not lock the web listener for $2"
+  mkdir -p "${marker%/*}" && touch "${marker}" ||
+    die "could not write the web listener hand-back marker for $2"
 }
 
 # Stopping CeraUI and the ingress frees every :80 listener that could cover the
@@ -788,7 +790,7 @@ stop_portal_socket() {
 
 # --- AP bring-up (NetworkManager native AP mode) + portal -----------------------
 bring_up_ap() {
-  hold_port80 || die "could not lock the web listener for setup"
+  hold_port80 30 "setup"
   local ssid; ssid="$(ap_ssid)"
   log "starting provisioning AP '${ssid}' on ${AP_IFACE} (gateway ${AP_GW}/${AP_PREFIX}, WPA2)"
 
@@ -857,7 +859,7 @@ stop_ap() {
   if [[ "${shutdown}" == 1 ]]; then
     "${SYSTEMCTL}" --no-block stop "${PORTAL_SOCKET}" "${PORTAL_SERVICE_GLOB}" >/dev/null 2>&1 || true
   else
-    hold_port80 || die "could not lock the web listener for setup stop"
+    hold_port80 3 "setup stop"
     stop_portal_socket
   fi
   remove_dns_capture
@@ -893,7 +895,7 @@ stop_ap() {
 # joined client connection (the `connect` success path). Out-of-band teardown leaves
 # it 0 and releases the radio.
 teardown_ap() {
-  hold_port80 || die "could not lock the web listener for setup teardown"
+  hold_port80 30 "setup teardown"
   local keep_link="${1:-0}"
   log "tearing down provisioning AP (exit provisioning mode; keep_link=${keep_link})"
 
@@ -985,7 +987,7 @@ connect_target() {
   # radio release for the FAILURE path is handled by re-arming, and for out-of-band
   # exits by teardown_ap with keep_link=0. Checked and done under the join lock: once
   # the portal is stopped no newer save can arrive.
-  hold_port80 || die "could not lock the web listener for credential handoff"
+  hold_port80 30 "credential handoff"
   [ "${own}" = 1 ] && hold_if_current "${uuid}"
   stop_portal_socket
   down_setup_aps
