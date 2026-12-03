@@ -904,11 +904,12 @@ architecture, `package[amd64]=version` and `package[arm64]=version` override tha
 generic entry. Resolution remains exact: the selected version is matched against
 the GPG-verified architecture index before its `.deb` is downloaded. The
 exceptions are two arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
-`1.24.2-2~ceralive.3+osb2`, with the fm350gl `+CGCONTRDP` fix and the two-digit AcT
-`+CREG`/`+CGREG`/`+CEREG` fix
-([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb2--2026-11-25)),
-and the sender `srtla` `4.2.0+osb1`, with reloaded-uplink registration and fresh-link
-probation ([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb1-2026-11-25)).
+`1.24.2-2~ceralive.3+osb3`, with the fm350gl `+CGCONTRDP` fix, the two-digit AcT
+`+CREG`/`+CGREG`/`+CEREG` fix and the fm350gl radio cycle after `CME 5847`
+([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb3--2026-12-01)),
+and the sender `srtla` `4.2.0+osb2`, with reloaded-uplink registration, fresh-link
+probation, signal handlers installed before startup and reload lookups off the packet loop
+([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb2-2026-11-30)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
 Every package a build takes from `--first-party-local-debs` is pinned in the
@@ -1784,7 +1785,7 @@ alone (at most 3 accepted attempts per signal episode, at least 35 s apart). A
 healthy card is left alone: the watcher stops querying the receiver and re-reads
 PipeWire once a minute, re-opening an episode only if the card is parked again (for
 example after a WirePlumber restart). The service runs as root with no capabilities,
-a read-only system and write access only to `/run/ceralive`, which its tmpfiles.d entry creates at boot (0755 root, traversable for the attention status readers) so the sandbox can be set up. The helper sends
+a read-only system and write access only to `/run/ceralive`, which its tmpfiles.d entry creates at boot (0755 root) so the sandbox can be set up. Status readers do not depend on that mode: the attention status lives in `/run/ceralive-attention-status`. The helper sends
 a udev `remove` and then a `change`: `78-sound-card.rules` sets
 `SOUND_INITIALIZED` only on `change`, and PipeWire ignores a card without it, so an
 `add` would leave the card removed. The `pro-audio` floor that

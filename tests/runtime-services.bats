@@ -2545,6 +2545,421 @@ typec_rock_early_fixture() {
   [ ! -e "$root/iio/i2c-writes" ]
 }
 
+@test "typec policy: a host J11 partner with nothing enumerated gets one role wake, device then host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/wake-enumerates"
+
+  # First look only notes when the partner was seen without a USB device.
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/role-writes" ]
+  [ -e "$root/run/wake-since" ]
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ "$(cat "$role")" = host ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: usb-role-wake: port0 is source/host with a partner and no USB device "*"s since the recheck first saw it: role wake 1 (3 fast, 10 per boot), fc000000.usb-role-switch device then host"* ]]
+  [[ "$output" != *"<4>"* && "$output" != *"<3>"* ]]
+  # The Type-C side is never touched.
+  [ ! -e "$root/iio/writes" ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ "$(cat "$root/typec/port0/data_role")" = '[host] device' ]
+
+  # The device that enumerates is reported once; later ticks stay quiet.
+  run run_typec_rock
+  [[ "$output" == *"INFO: usb-role-wake: a USB device enumerated on port0 after role wake 1"* ]]
+  run run_typec_rock
+  [[ "$output" != *"usb-role-wake"* ]]
+  [ "$(wc -l <"$root/iio/role-writes")" -eq 2 ]
+}
+
+@test "typec policy: after three fast wakes an attach gets slow ones, up to the per-boot cap" {
+  local root="$BATS_TEST_TMPDIR/rock" n slow=0 limit=0
+  typec_rock_wake_fixture "$root"
+  for n in 1 2 3 4 5 6 7; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"one every 300s from now, up to 10 per boot"* ]] || slow=$((slow + 1))
+  done
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 3 ]
+  [ "$(grep -c '^host$' "$root/iio/role-writes")" -eq 3 ]
+  [ "$slow" -eq 1 ]
+
+  # Once the slow spacing has passed (zero here), wakes go on to the boot cap.
+  export CERALIVE_TYPEC_WAKE_SLOW_SPACING=0
+  for n in 1 2 3 4 5 6 7 8 9; do
+    run run_typec_rock
+    [[ "$output" != *"role wake limit of 10 per boot reached — none more this boot"* ]] || limit=$((limit + 1))
+  done
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 10 ]
+  [ "$limit" -eq 1 ]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+}
+
+@test "typec policy: a replug re-arms the role wakes up to the per-boot cap" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_MAX=2 CERALIVE_TYPEC_WAKE_BOOT_MAX=3
+  for n in 1 2 3 4; do run run_typec_rock; done
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 2 ]
+
+  rm -rf "$root/typec/port0-partner"      # unplugged: the next attach is new
+  run run_typec_rock
+  [ ! -e "$root/run/wake-count" ]
+  [ "$(cat "$root/run/wake-boot")" = 2 ]
+  mkdir -p "$root/typec/port0-partner"
+  run run_typec_rock                      # noted
+  run run_typec_rock                      # wake 3 of the boot
+  [[ "$output" == *"role wake 1 (2 fast, 3 per boot), fc000000.usb-role-switch device then host"* ]]
+  run run_typec_rock
+  [[ "$output" == *"INFO: usb-role-wake: role wake limit of 3 per boot reached — none more this boot"* ]]
+  run run_typec_rock
+  [[ "$output" != *"usb-role-wake"* ]]
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 3 ]
+}
+
+@test "typec policy: role wakes wait out the settle time and their spacing" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_SETTLE=300
+  for n in 1 2 3; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ ! -e "$root/iio/role-writes" ]
+
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_SPACING=300
+  for n in 1 2 3 4; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+}
+
+@test "typec policy: a USB device that leaves J11 gets the longer settle before any role wake" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_LOST_SETTLE=300
+  mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-1"
+  run run_typec_rock
+  [ -e "$root/run/wake-seen" ]
+  rm -rf "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-1"   # the modem restarts
+  for n in 1 2 3; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ ! -e "$root/iio/role-writes" ]
+
+  # With the longer settle spent, the wake says why it ran.
+  export CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
+  run run_typec_rock
+  [[ "$output" == *"no USB device "*"s since its USB device left: role wake 1 (3 fast, 10 per boot)"* ]]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+}
+
+@test "typec policy: role wakes need a partner at source/host, the role switch at host and nothing enumerated" {
+  local root="$BATS_TEST_TMPDIR/rock" n case
+  for case in enumerated sink-power device-data role-device role-none no-partner; do
+    typec_rock_wake_fixture "$root"
+    local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+    case "$case" in
+      enumerated) mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb4/4-1" ;;
+      sink-power) printf 'source [sink]\n' >"$root/typec/port0/power_role"; touch "$root/run/corrected" "$root/run/failed" ;;
+      device-data) printf 'host [device]\n' >"$root/typec/port0/data_role" ;;
+      role-device) printf 'device\n' >"$role" ;;
+      role-none) printf 'none\n' >"$role" ;;
+      no-partner) rm -rf "$root/typec/port0-partner" ;;
+    esac
+    for n in 1 2 3; do
+      run run_typec_rock
+      [ "$status" -eq 0 ]
+      [[ "$output" != *"usb-role-wake"* ]]
+    done
+    [ ! -e "$root/iio/role-writes" ] || { echo "case $case wrote the role" >&2; false; }
+  done
+}
+
+@test "typec policy: role wakes are recheck-only, Rock-only and need confirmed back power" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_MODE=normal
+  for n in 1 2 3; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ ! -e "$root/iio/role-writes" ]
+  export CERALIVE_TYPEC_MODE=recheck
+  typec_rock_wake_fixture "$root"
+  printf '3\n' >"$root/iio/iio:device7/in_voltage6_raw"
+  for n in 1 2 3; do run run_typec_rock; done
+  [ ! -e "$root/iio/role-writes" ]
+  typec_rock_wake_fixture "$root"
+  printf 'radxa,rock-5b\0rockchip,rk3588\0' >"$root/dt/compatible"
+  for n in 1 2 3; do run run_typec_rock; done
+  [ ! -e "$root/iio/role-writes" ]
+}
+
+@test "typec policy: a refused host write is retried once, logged at error and restored on a later tick" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/reject-role-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost\nhost' ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch refused host twice — J11 may stay in device role until a later tick restores it"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  # Still refused: the next tick tries host again, quietly, and never device.
+  run run_typec_rock
+  [[ "$output" != *"usb-role-wake"* ]]
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 1 ]
+
+  rm -f "$root/iio/reject-role-host"
+  run run_typec_rock
+  [[ "$output" == *"INFO: usb-role-wake: fc000000.usb-role-switch is host again"* ]]
+  [ "$(cat "$role")" = host ]
+  [ ! -e "$root/run/wake-restore" ]
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 1 ]
+}
+
+@test "typec policy: a role read-back that lags the host write is waited for, not reported" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_READBACK=5
+  printf '3\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ "$(cat "$root/iio/role-lag")" = 0 ]
+  [[ "$output" != *"<3>"* && "$output" != *"<4>"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+
+  # Without the wait the same lag would read as a failed host write.
+  typec_rock_wake_fixture "$root"
+  printf '3\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 0s after the host write"* ]]
+}
+
+@test "typec policy: a wake killed while the role is device is put back to host on the next tick" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/kill-in-gap"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 143 ]
+  [ "$(cat "$role")" = device ]
+  [ -e "$root/run/wake-restore" ]
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: usb-role-wake: fc000000.usb-role-switch is host again"* ]]
+  [ "$(cat "$role")" = host ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a missing role switch is reported once and never written" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  rm -rf "$root/otg/fc000000.usb/usb_role"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: usb-role-wake: port0 is source/host with no USB device, but fc000000.usb has no readable role switch — no role wake"* ]]
+  for n in 1 2 3; do
+    run run_typec_rock
+    [[ "$output" != *"usb-role-wake"* ]]
+  done
+  [ ! -e "$root/iio/role-writes" ]
+}
+
+@test "typec policy: role wake timings reject octal-looking values and a gap that outlasts the unit" {
+  local root="$BATS_TEST_TMPDIR/rock" bad
+  for bad in CERALIVE_TYPEC_WAKE_SETTLE=08 CERALIVE_TYPEC_WAKE_SPACING=-1 CERALIVE_TYPEC_WAKE_MAX=x \
+      CERALIVE_TYPEC_WAKE_SLOW_SPACING=09 CERALIVE_TYPEC_WAKE_GAP=60 CERALIVE_TYPEC_WAKE_GAP=01 \
+      CERALIVE_TYPEC_WAKE_READBACK=11 CERALIVE_TYPEC_WAKE_READBACK=00 \
+      CERALIVE_TYPEC_WAKE_SETTLE=1000000 CERALIVE_TYPEC_WAKE_BOOT_MAX=18446744073709551617; do
+    typec_rock_wake_fixture "$root"
+    export "${bad?}"
+    run run_typec_rock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"CERALIVE_TYPEC_WAKE_"* ]]
+    [ ! -e "$root/iio/role-writes" ]
+    unset "${bad%%=*}"
+  done
+}
+
+@test "typec policy: a Type-C role change or a new attach during the gap is never overwritten with host" {
+  local root="$BATS_TEST_TMPDIR/rock" flag
+  for flag in data-device-on-device reattach-on-device; do
+    typec_rock_wake_fixture "$root"
+    touch "$root/iio/$flag"
+    run run_typec_rock
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ "$(cat "$root/iio/role-writes")" = device ]
+    [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step"*"left to the Type-C driver"* ]]
+    [ ! -e "$root/run/wake-restore" ]
+  done
+}
+
+@test "typec policy: a Type-C change before the host retry stops the retry" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/reject-role-host" "$root/iio/data-device-on-host-reject"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed before the host retry — left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a kill after a queued device request still ends at host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/role-queued" "$root/iio/kill-after-device-queued"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 143 ]
+  [ "$(cat "$role")" = host ]                       # the device request is still queued
+  [ "$(cat "$root/iio/role-pending")" = device ]
+  [ -e "$root/run/wake-restore" ]
+
+  # Next tick: host still reads back (stale), yet the wake writes host, which
+  # replaces the queued device request (dwc3 applies the last one).
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ ! -e "$root/run/wake-restore" ]
+  [ "$(cat "$root/iio/role-pending")" = host ]
+  cp "$root/iio/role-pending" "$role"               # the worker runs
+  [ "$(cat "$role")" = host ]
+}
+
+@test "typec policy: a long settle poll never stretches the host read-back" {
+  local root="$BATS_TEST_TMPDIR/rock" start
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_READBACK=1 CERALIVE_TYPEC_POLL=60
+  printf '100\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  start=$SECONDS
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  (( SECONDS - start < 10 ))
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 1s after the host write"* ]]
+}
+
+@test "typec policy: a data-role swap published right after the host write gets the role back" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/data-device-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost\ndevice' ]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = device ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed right after the host write — role set to device, left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: no partner right after the host write writes nothing, so a replug in progress keeps host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/detach-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed right after the host write — nothing written, left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a marker left by a timed-out read-back hands the role back once Type-C swapped" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  printf '100\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 0s after the host write"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  # tcpm publishes a data-role swap; the queued host must not stay.
+  printf 'host [device]\n' >"$root/typec/port0/data_role"
+  rm -f "$root/iio/role-lag"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost\ndevice' ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed since the unfinished role wake — role set to device, left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: two refused host writes keep the restore marker even when host still reads back" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/role-queued" "$root/iio/reject-role-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-pending")" = device ]          # still queued
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch refused host twice"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  rm -f "$root/iio/reject-role-host"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-pending")" = host ]            # replaces the queued device
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a refused device write leaves the role at host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/reject-role-device"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = device ]
+  [[ "$output" == *"<4>ceralive-typec-policy: WARNING: usb-role-wake: fc000000.usb-role-switch device write was rejected — role left at host"* ]]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+}
+
+@test "typec policy: a partner leaving during the device step leaves the role to Type-C" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/detach-on-device"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = device ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step (partner new or gone, power_role=source, data_role=host, fc000000.usb-role-switch=device) — left to the Type-C driver"* ]]
+  # dwc3 reads none back as device; the wake must not write host over it.
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = device ]
+  # The detach starts a new attach on the next tick.
+  run run_typec_rock
+  [ ! -e "$root/run/wake-count" ]
+  [ "$(cat "$root/run/wake-boot")" = 1 ]
+}
+
+@test "typec policy: a cold boot's early rebind that finds the partner is followed by a role wake" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  touch "$root/iio/reprobe-attaches" "$root/iio/wake-enumerates"
+
+  run run_typec_rock                      # early rebind: partner found
+  [[ "$output" == *"early: partner found after rebinding 4-0022: power_role=source data_role=host"* ]]
+  [ ! -e "$root/iio/role-writes" ]
+  run run_typec_rock                      # host, nothing on the bus: noted
+  [ ! -e "$root/iio/role-writes" ]
+  run run_typec_rock                      # still nothing: one wake
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  run run_typec_rock
+  [[ "$output" == *"a USB device enumerated on port0 after role wake 1"* ]]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+  [ ! -e "$root/iio/writes" ]
+}
+
 @test "typec policy: script, unit and udev rules are installed and the boot unit is enabled" {
   local unit_dir="$BATS_TEST_TMPDIR/typec-units"
   local sbin_dir="$BATS_TEST_TMPDIR/typec-sbin"
@@ -2679,7 +3094,7 @@ SH
   local outside="$BATS_TEST_TMPDIR/outside-rock"
   grep -Fq 'rock_back_power_correction() {' "$script"
   awk '
-    /^rock_back_power_correction\(\) \{/ { inside=1 }
+    /^(rock_back_power_correction|rock_usb_role_wake|wake_hand_back)\(\) \{/ { inside=1 }
     !inside { print }
     inside && /^}/ { inside=0 }
   ' "$script" >"$outside"
@@ -2701,11 +3116,28 @@ SH
   # rebind) and the re-arm, which only the Rock correction calls.
   [ "$(grep -c 'rock_fusb302_reprobe "' "$script")" -eq 3 ]
   [ "$(grep -c 'rock_reprobe_rearm "' "$script")" -eq 1 ]
+  # Role-switch writes live only in the role wake and its hand-back, which only
+  # the wake and its yield call; the Rock correction calls the wake, only from
+  # the recheck.
+  awk '
+    /^(rock_usb_role_wake|wake_hand_back)\(\) \{/ { inside=1 }
+    !inside { print }
+    inside && /^}/ { inside=0 }
+  ' "$script" >"$outside"
+  run grep -E '>"\$\{USB_ROLE_FILE\}"' "$outside"
+  [ "$status" -ne 0 ]
+  [ "$(grep -c 'rock_usb_role_wake$' "$script")" -eq 1 ]
+  [ "$(grep -c 'wake_yield "' "$script")" -eq 2 ]
+  [ "$(grep -c 'wake_hand_back "' "$script")" -eq 2 ]
   body() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" { inside=1 } inside { print } inside && /^}/ { inside=0 }' "$script"; }
   body rock_back_power_correction | grep -Fxq '      rock_fusb302_reprobe "${last}" "${now}"'
   body rock_back_power_correction | grep -Fxq '    rock_fusb302_reprobe "${last}" "${now}" early'
   body rock_back_power_correction | grep -Fq 'rock_reprobe_rearm "${last}" "${now}"'
   body rock_reprobe_rearm | grep -Fq 'rock_fusb302_reprobe "${last}" "${now}" "$((count + 1))/${REARM_MAX}"'
+  body rock_back_power_correction | grep -Fxq '    [[ "${MODE}" != recheck ]] || rock_usb_role_wake'
+  [ "$(body rock_usb_role_wake | grep -c 'wake_yield "')" -eq 2 ]
+  body wake_yield | grep -Fq 'wake_hand_back "right after the host write"'
+  body rock_usb_role_wake | grep -Fq 'wake_hand_back "since the unfinished role wake"'
 }
 
 @test "typec policy: absent partner and unsettled role attributes are bounded clean no-ops" {
@@ -4126,10 +4558,8 @@ PW_RUNTIME_DIR() { printf '%s' "$PIPELINE_DIR/mkosi/runtime/pipewire"; }
   # no ExecStartPre tries (it would run after the failed namespace setup).
   local tmpf="$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf"
   grep -qx 'd /run/ceralive 0755 root root -' "$tmpf"
-  # The parent must stay traversable for unprivileged readers of the attention
-  # status that ceralive-attention publishes 0755 beneath it.
-  grep -qx 'RuntimeDirectory=ceralive/attention ceralive/attention-status' "$PIPELINE_DIR/mkosi/runtime/ceralive-attention.service"
-  grep -qx 'RuntimeDirectoryMode=0755' "$PIPELINE_DIR/mkosi/runtime/ceralive-attention.service"
+  # Boot creates it traversable. Unprivileged readers of the attention status
+  # still never depend on it: tests/attention.test.sh keeps that status outside.
   run grep -E '^d /run/ceralive 07[0-4][0-4] ' "$tmpf"
   [ "$status" -ne 0 ]
   grep -qx 'After=systemd-tmpfiles-setup.service' "$unit"

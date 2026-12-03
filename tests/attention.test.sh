@@ -117,7 +117,23 @@ import configparser
 unit=configparser.ConfigParser()
 unit.read('mkosi/runtime/ceralive-attention.service')
 assert not unit.has_option('Unit','RequiresMountsFor')
-assert unit['Service']['RuntimeDirectory']=='ceralive/attention ceralive/attention-status'
+assert unit['Service']['RuntimeDirectory']=='ceralive/attention ceralive-attention-status'
+assert unit['Service']['RuntimeDirectoryMode']=='0755'
+# Unprivileged readers (nginx workers, the DynamicUser diagnostic) reach the
+# published status without traversing /run/ceralive, which CeraUI makes 0700:
+# its own RuntimeDirectory= and its package-install spool both chmod it.
+import re
+output=re.search(r"^OUTPUT = Path\('([^']+)'\)$", Path('mkosi/runtime/ceralive-attention.py').read_text(), re.M).group(1)
+assert output=='/run/ceralive-attention-status', output
+assert not output.startswith('/run/ceralive/')
+assert '${CERALIVE_ATTENTION_OUTPUT:-'+output+'}' in Path('mkosi/runtime/ceralive-data-diagnostic.sh').read_text()
+nginx=Path('mkosi/runtime/ceralive-tls.nginx.conf').read_text()
+aliases=re.findall(r'alias (\S+);', nginx)
+assert aliases==[output+'/index.html', output+'/status.json'], aliases
+old='/run/ceralive/' + 'attention-status'
+stale=[str(p) for top in ('mkosi','docs','lib','tests','README.md') for p in ([Path(top)] if Path(top).is_file() else Path(top).rglob('*'))
+       if p.is_file() and p.suffix not in ('.deb','.gz','.xz','.raw','.png') and old in p.read_text(errors='ignore')]
+assert not stale, stale
 sock=configparser.ConfigParser()
 sock.read('mkosi/runtime/ceralive-data-diagnostic.socket')
 assert sock['Socket']['ListenStream']=='0.0.0.0:80'

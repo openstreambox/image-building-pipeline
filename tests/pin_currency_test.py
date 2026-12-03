@@ -248,6 +248,8 @@ class PinCurrencyTest(unittest.TestCase):
         self.assertEqual(compare("1.24.2-2~ceralive.3+osb2", "1.24.2-2~ceralive.3+osb1"), 1)
         self.assertEqual(compare("1.24.2-2~ceralive.3+osb10", "1.24.2-2~ceralive.3+osb2"), 1)
         self.assertEqual(compare("1.24.2-2~ceralive.3+osb2", "1.24.2-2~ceralive.4"), -1)
+        self.assertEqual(compare("1.24.2-2~ceralive.3+osb3", "1.24.2-2~ceralive.3+osb2"), 1)
+        self.assertEqual(compare("1.24.2-2~ceralive.3+osb3", "1.24.2-2~ceralive.4"), -1)
         for bad in ("1.24.2-2~ceralive.3+osb0", "1.24.2-2~ceralive.3+local1", "1.24.2-2+osb1"):
             with self.assertRaises(PinError, msg=bad):
                 release_version(bad)
@@ -255,7 +257,7 @@ class PinCurrencyTest(unittest.TestCase):
     def test_modem_downstream_rebuild_passes_and_newer_upstream_reads_stale(self) -> None:
         result = self.run_guard()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CURRENT modem-stack modemmanager[arm64]: pinned=1.24.2-2~ceralive.3+osb2", result.stdout)
+        self.assertIn("CURRENT modem-stack modemmanager[arm64]: pinned=1.24.2-2~ceralive.3+osb3", result.stdout)
         release = next(row for row in self.data["releases"] if row["component"] == "modem-stack")
         release["packages"] = {key: value.replace("1.24.2-2~ceralive.3", "1.24.2-2~ceralive.4")
                                for key, value in release["packages"].items()}
@@ -281,7 +283,7 @@ class PinCurrencyTest(unittest.TestCase):
     def test_sender_downstream_rebuild_passes_and_newer_release_reads_stale(self) -> None:
         result = self.run_guard()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CURRENT srtla srtla[arm64]: pinned=4.2.0+osb1", result.stdout)
+        self.assertIn("CURRENT srtla srtla[arm64]: pinned=4.2.0+osb2", result.stdout)
         release = next(row for row in self.data["releases"] if row["component"] == "srtla")
         release["tag"] = "v4.2.1"
         release["packages"] = {key: "4.2.1" for key in release["packages"]}
@@ -322,7 +324,7 @@ class PinCurrencyTest(unittest.TestCase):
 
     def test_sender_rebuild_must_name_the_registry_release(self) -> None:
         pins = self.root / "manifests/first-party-deb-versions.txt"
-        pins.write_text(pins.read_text().replace("srtla[arm64]=4.2.0+osb1", "srtla[arm64]=4.1.0+osb1"))
+        pins.write_text(pins.read_text().replace("srtla[arm64]=4.2.0+osb2", "srtla[arm64]=4.1.0+osb2"))
         result = self.run_guard()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("registry/package mismatch: srtla srtla[arm64]", result.stdout + result.stderr)

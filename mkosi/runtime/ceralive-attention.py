@@ -13,7 +13,9 @@ import time
 import textwrap
 
 INPUT = Path('/run/ceralive/attention')
-OUTPUT = Path('/run/ceralive/attention-status')
+# Outside /run/ceralive: unprivileged readers must reach it, and the backend
+# may make that directory private.
+OUTPUT = Path('/run/ceralive-attention-status')
 SEVERITY = {'info': 0, 'warn': 1, 'critical': 2, 'fatal': 3}
 IDENTIFIER = re.compile(r'[a-z][a-z0-9-]{0,63}\Z')
 LED = '/usr/local/sbin/ceralive-led-status'
