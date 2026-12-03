@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Volatile, public-only conditions shared by device packages."""
 import argparse
+import fcntl
 import html
 import json
 import math
@@ -21,6 +22,7 @@ IDENTIFIER = re.compile(r'[a-z][a-z0-9-]{0,63}\Z')
 LED = '/usr/local/sbin/ceralive-led-status'
 FALLBACK = 'ceralive-data-diagnostic.socket'
 FRONT_DOOR = 'ceralive-button-ingress.service'
+PORT80_LOCK = Path('/run/ceralive-port80.lock')
 
 
 def atomic(path, value):
@@ -237,34 +239,40 @@ def yielded():
     return INPUT / 'front-door-yielded'
 
 
-def hand_back(portal):
-    # Starting the front door stops the fallback socket (Conflicts=). Retry on
-    # each pass until it runs, so a refused start cannot leave port 80 empty.
-    # Provisioning stops and starts the front door itself. --job-mode=fail
-    # leaves a queued shutdown alone.
+def hand_back():
+    # Keep the marker until the ingress is active or explicitly out of service.
+    # An unanswered systemctl query must not strand port 80.
     if not yielded().exists():
         return
-    if (portal in ('active', 'activating') or command('systemctl', 'is-enabled', FRONT_DOOR) != 'enabled'
+    enabled = command('systemctl', 'is-enabled', FRONT_DOOR)
+    if (enabled in ('disabled', 'masked', 'masked-runtime', 'not-found')
             or command('systemctl', 'is-active', FRONT_DOOR) == 'active'):
         yielded().unlink(missing_ok=True)
     else:
         command('systemctl', '--no-block', '--job-mode=fail', 'start', FRONT_DOOR)
 
 
-def listener(items):
-    # Fallback only when the backend and provisioning are absent. Never
-    # stop a running application just to display an attention condition.
-    ui = command('systemctl', 'is-active', 'ceralive.service')
-    portal = command('systemctl', 'is-active', 'ceralive-portal.socket')
-    if any(i['id'] == 'data-readiness' for i in items) and ui in ('failed', 'inactive') and portal in ('inactive', 'failed'):
-        # The browser front door binds port 80 on every address, so the
-        # wildcard fallback cannot bind beside it, and with the backend down
-        # it has nothing to forward to. The socket's Conflicts= stops it first.
-        if not yielded().exists():
-            atomic(yielded(), '')
-        command('systemctl', '--no-block', 'start', FALLBACK)
-    else:
-        hand_back(portal)
+def listener(items, *, stopping=False):
+    # Provisioning holds this lock across the gaps before and after the portal
+    # socket listens. Its process exit releases the lock, leaving the marker.
+    with PORT80_LOCK.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        ui = command('systemctl', 'is-active', 'ceralive.service')
+        portal = command('systemctl', 'is-active', 'ceralive-portal.socket')
+        if portal not in ('inactive', 'failed'):
+            return
+        if not stopping and any(i['id'] == 'data-readiness' for i in items):
+            if ui in ('inactive', 'failed'):
+                if not yielded().exists():
+                    atomic(yielded(), '')
+                command('systemctl', '--no-block', 'start', FALLBACK)
+                return
+            if not ui:
+                return
+        hand_back()
         command('systemctl', '--no-block', 'stop', FALLBACK)
 
 
@@ -295,8 +303,7 @@ def watch():
     finally:
         console.release()
         command(LED, 'attention', 'clear')
-        hand_back(command('systemctl', 'is-active', 'ceralive-portal.socket'))
-        command('systemctl', '--no-block', 'stop', FALLBACK)
+        listener([], stopping=True)
 
 
 def main():

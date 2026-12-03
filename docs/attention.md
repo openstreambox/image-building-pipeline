@@ -51,9 +51,12 @@ systemd stops the front door before the bind, and the daemon records that it
 yielded. When the backend returns or the condition clears, the daemon starts
 the front door again, which stops the fallback, and retries on each pass until
 the front door runs (a start refused by systemd's start limit succeeds once the
-limit window passes). It skips this when the setup portal is active
-(provisioning stops and starts the front door itself) or the front door is not
-enabled. Stopping the daemon gives port 80 back the same way.
+limit window passes). An enabled front door can come back even if it or the
+backend was stopped manually, because starting the front door also pulls in
+the backend and the fallback can cancel a queued front-door start at boot.
+During provisioning, attention leaves the handoff marker in place and waits
+for setup to release port 80. Stopping the daemon makes one hand-back attempt
+when setup does not own the port.
 No extra port or IPv6 listener is opened; while the fallback runs, HTTPS and
 IPv6 connections are refused instead of reaching a front door with no backend. This fallback exposes `/`, `/attention/` and `/attention/status.json`, GET
 and HEAD, with no-store, a strict CSP, five-second connections and eight clients

@@ -50,6 +50,7 @@ HAND_BACK = ('systemctl', '--no-block', '--job-mode=fail', 'start', a.FRONT_DOOR
 def touched_front_door():
     return [c for c in calls if a.FRONT_DOOR in c]
 with tempfile.TemporaryDirectory() as tmp:
+    a.PORT80_LOCK = Path(tmp) / 'port80.lock'
     a.INPUT = Path(tmp) / 'input'
     a.INPUT.mkdir()
     # Normal operation never queries or starts the front door.
@@ -78,7 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
     a.listener(FATAL)
     active['ceralive-portal.socket'] = 'active'
     calls.clear(); a.listener(FATAL)
-    assert HAND_BACK not in calls and STOP_FALLBACK in calls and not a.yielded().exists()
+    assert not calls.count(HAND_BACK) and START_FALLBACK not in calls and a.yielded().exists()
     # A front door that is not enabled stays down.
     active['ceralive-portal.socket'] = 'inactive'
     a.listener(FATAL)
@@ -100,6 +101,96 @@ with tempfile.TemporaryDirectory() as tmp:
     calls.clear(); a.watch()
     assert calls.count(HAND_BACK) == 1 and calls[-1] == STOP_FALLBACK
 PY
+}
+
+@test "storage page: unanswered unit queries retain the marker and retry hand-back" {
+  python3 - "$ROOT" <<'PYTEST'
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location('attention', Path(sys.argv[1]) / 'mkosi/runtime/ceralive-attention.py')
+a = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(a)
+front = 'ceralive-button-ingress.service'
+portal = 'ceralive-portal.socket'
+backend = 'ceralive.service'
+state = {front: '', portal: 'inactive', backend: 'inactive'}
+enablement = ''
+starts = []
+
+def control(*args):
+    if args[1] == 'is-enabled':
+        return enablement
+    if args[1] == 'is-active':
+        return state[args[-1]]
+    if args[-2:] == ('start', front):
+        starts.append(args)
+    return ''
+
+a.command = control
+with tempfile.TemporaryDirectory() as tmp:
+    a.INPUT = Path(tmp)
+    a.PORT80_LOCK = a.INPUT / 'port80.lock'
+    a.yielded().touch()
+    a.listener([])
+    assert a.yielded().exists() and len(starts) == 1
+    enablement = 'enabled'
+    a.listener([])
+    assert a.yielded().exists() and len(starts) == 2
+    state[front] = 'active'
+    a.listener([])
+    assert not a.yielded().exists() and len(starts) == 2
+    for enablement in ('disabled', 'masked', 'masked-runtime', 'not-found'):
+        a.yielded().touch()
+        a.listener([])
+        assert not a.yielded().exists() and len(starts) == 2
+PYTEST
+}
+
+@test "storage page: attention leaves both handoffs alone while setup owns port 80" {
+  python3 - "$ROOT" <<'PYTEST'
+import fcntl
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location('attention', Path(sys.argv[1]) / 'mkosi/runtime/ceralive-attention.py')
+a = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(a)
+portal = 'ceralive-portal.socket'
+state = 'inactive'
+jobs = []
+
+def control(*args):
+    if args[1] == 'is-active':
+        return state if args[-1] == portal else 'inactive'
+    if args[1] == 'is-enabled':
+        return 'enabled'
+    jobs.append(args[-2:])
+    return ''
+
+a.command = control
+fatal = [{'id': 'data-readiness'}]
+with tempfile.TemporaryDirectory() as tmp:
+    a.INPUT = Path(tmp)
+    a.PORT80_LOCK = a.INPUT / 'port80.lock'
+    a.yielded().touch()
+    with a.PORT80_LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        a.listener(fatal)
+        a.listener([])
+        assert not jobs and a.yielded().exists()
+    for state in ('active', 'activating', ''):
+        a.listener(fatal)
+        a.listener([])
+        assert not jobs and a.yielded().exists()
+    state = 'inactive'
+    a.listener([])
+    assert ('start', 'ceralive-button-ingress.service') in jobs
+PYTEST
 }
 
 @test "storage page: a device-bound front door listener blocks the wildcard fallback (real kernel)" {

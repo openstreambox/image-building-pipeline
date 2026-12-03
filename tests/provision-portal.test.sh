@@ -194,6 +194,7 @@ export SYSTEMD_RUN="${BIN}/systemd-run" TIMEOUT_BIN="${BIN}/timeout"
 export CERALIVE_BUSCTL="${BIN}/busctl" CERALIVE_TIMEOUT="${BIN}/timeout"
 export CERALIVE_MACHINE_ID_FILE="${MACHINE_ID}"
 export CERALIVE_PROVISION_STATE_DIR="${STATE}"
+export CERALIVE_PORT80_LOCK="${SANDBOX}/port80.lock" CERALIVE_YIELD_MARKER="${STATE}/front-door-yielded"
 export CERALIVE_DNSMASQ_SHARED_DIR="${DNSDIR}"
 export CERALIVE_PROVISION_BIN="${PROVISION}"
 export CERALIVE_HOSTNAME_FILE="${HOSTNAME_FILE}"
@@ -433,6 +434,9 @@ case "$verb" in
       fi
       echo "Failed to listen on 192.168.42.1:80: Address already in use" >&2; exit 1
     fi
+    if [ "$unit" = ceralive-portal.socket ] && [ -e "$UNITS/ceralive-data-diagnostic.socket" ]; then
+      echo "Fallback still owns port 80" >&2; exit 1
+    fi
     if [ "$unit" = ceralive-portal.socket ] && [ -e "$UNITS/ceralive-button-ingress.service" ] && ap_up; then
       echo "Failed to listen on 192.168.42.1:80: Address already in use" >&2; exit 1
     fi
@@ -449,6 +453,22 @@ ap80_owners() {
   return 0
 }
 boot_units() { rm -rf "${UNITS}"; mkdir -p "${UNITS}"; : >"${UNITS}/ceralive.service"; : >"${UNITS}/ceralive-button-ingress.service"; }
+
+reset_state; boot_units
+: >"${UNITS}/ceralive-data-diagnostic.socket"
+: >"$(state_file force-portal)"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" bash "${PROVISION}" start >/dev/null 2>&1
+[ $? -eq 0 ] && [ -e "${UNITS}/ceralive-portal.socket" ] && [ ! -e "${UNITS}/ceralive-data-diagnostic.socket" ] \
+  && pass "storage fallback vacates port 80 before setup binds" || fail "storage fallback vacates port 80 before setup binds"
+reset_state; boot_units
+: >"$(state_file force-portal)"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" bash "${PROVISION}" start >/dev/null 2>&1
+[ $? -eq 0 ] && [ -e "${UNITS}/ceralive-portal.socket" ] || fail "failed-restore fixture starts with an active portal"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_START_FAIL=ceralive-button-ingress.service \
+  bash "${PROVISION}" teardown >/dev/null 2>&1
+[ $? -ne 0 ] && [ ! -e "${UNITS}/ceralive-portal.socket" ] && [ -e "${CERALIVE_YIELD_MARKER}" ] \
+  && flock -n "${CERALIVE_PORT80_LOCK}" true \
+  && pass "failed setup exit leaves an unlocked hand-back marker" || fail "failed setup exit leaves an unlocked hand-back marker"
 
 reset_state; boot_units
 : >"$(state_file force-portal)"
