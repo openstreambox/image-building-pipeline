@@ -628,7 +628,7 @@ YAML
   # A regression pin on the actual value: the fork series commit the hardware
   # candidates are built from — currently PR #28's 32 patches (island v2026.9.5
   # and the Rock sink-first default without the retired Try.SRC preference) plus
-  # the two upstream mt76 USB transmit fixes. A
+  # five fan patches and the two upstream mt76 USB transmit fixes. A
   # silent bump here would change what the kernel contains with no other signal,
   # and would detach the hardware evidence from the series it claims to attest.
   #
@@ -637,7 +637,7 @@ YAML
   # SHA — a fresh clone cannot reach the latter.
   run bash -c "'$RESOLVE_SH' rock-5b-plus --variant edge 2>/dev/null"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"KERNEL_SOURCE_PATCHES_COMMIT='2816206ee45a01561c8c666e00ef05d6005fd6f0'"* ]]
+  [[ "$output" == *"KERNEL_SOURCE_PATCHES_COMMIT='e09c01a501a77bf58a645471e500dee60b477ef8'"* ]]
   [[ "$output" == *"KERNEL_SOURCE_PATCHES_GIT_URL='https://github.com/openstreambox/rk3588-kernel-patches.git'"* ]]
   [[ "$output" == *"KERNEL_SOURCE_TAG='v7.2'"* ]]
   [[ "$output" == *"KERNEL_SOURCE_COMMIT='8d3ae59288f1e7d58d76558a6ee96d533bc5019f'"* ]]
@@ -1032,7 +1032,7 @@ YAML
   [ "$status" -eq 0 ]
   [[ "$output" == *"git clone --branch v7.2"* ]]
   [[ "$output" == *"git rev-parse HEAD == 8d3ae59288f1e7d58d76558a6ee96d533bc5019f"* ]]
-  [[ "$output" == *"2816206ee45a01561c8c666e00ef05d6005fd6f0"* ]]
+  [[ "$output" == *"e09c01a501a77bf58a645471e500dee60b477ef8"* ]]
   [[ "$output" == *"BASE_IMAGE=debian:trixie-20260623-slim@sha256:"* ]]
   [[ "$output" == *"bindeb-pkg"* ]]
   [[ "$output" == *"linux-headers-*/linux-libc-dev discarded"* ]]
