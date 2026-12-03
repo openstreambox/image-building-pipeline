@@ -14,6 +14,7 @@ spec.loader.exec_module(a)
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     a.INPUT = root / 'input'
+    a.PORT80_LOCK = root / 'port80.lock'
     a.INPUT.mkdir()
     out = root / 'output'
     receipt = root / 'receipt'
