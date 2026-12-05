@@ -240,11 +240,12 @@ if ! unshare -rm --map-root-user true 2>/dev/null; then
   exit 0
 fi
 
-REPRO="$(mktemp)"
-trap 'rm -f "${REPRO}"' EXIT
+# Keep both fixtures under the existing EXIT handler.
+REPRO="${ownership_repro}/dedupe.sh"
 AWK_BIN="$(readlink -f "$(command -v awk)")"
 cat >"${REPRO}" <<REPRO_EOF
 set -euo pipefail
+scratch_dir="\$1"
 # Scratch chroot filesystem: tmpfs over /etc so the host is never touched.
 mount -t tmpfs none /etc
 mkdir -p /etc/apt/sources.list.d /etc/apt/apt.conf.d
@@ -277,9 +278,9 @@ configure_minimal_apt
 n="\$(grep -rl 'deb.debian.org/debian' /etc/apt/sources.list.d/ 2>/dev/null | wc -l)"
 [ "\$n" -eq 1 ] || { echo "FAIL: expected exactly ONE Debian source, found \$n"; ls -1 /etc/apt/sources.list.d/; exit 1; }
 
-mkdir -p /tmp/apt-runtime
-cp /etc/apt/apt.conf.d/99ceralive /tmp/apt-runtime/99ceralive
-cp /etc/apt/sources.list.d/debian.sources /tmp/apt-runtime/debian.sources
+mkdir "\${scratch_dir}/apt-runtime"
+cp /etc/apt/apt.conf.d/99ceralive "\${scratch_dir}/apt-runtime/99ceralive"
+cp /etc/apt/sources.list.d/debian.sources "\${scratch_dir}/apt-runtime/debian.sources"
 
 # The customize module has broader setup context, so compare only the generated
 # payloads rather than function text. Its suite resolver is the production contract.
@@ -293,12 +294,12 @@ log_info() { :; }
 eval "\$("${AWK_BIN}" '/^configure_minimal_apt\(\) \{/,/^}/' "${MODULE}")"
 configure_minimal_apt
 
-cmp -s /tmp/apt-runtime/99ceralive /etc/apt/apt.conf.d/99ceralive \
+cmp -s "\${scratch_dir}/apt-runtime/99ceralive" /etc/apt/apt.conf.d/99ceralive \
   || { echo "FAIL: runtime and customize configure_minimal_apt payloads differ for 99ceralive"; exit 1; }
-cmp -s /tmp/apt-runtime/debian.sources /etc/apt/sources.list.d/debian.sources \
+cmp -s "\${scratch_dir}/apt-runtime/debian.sources" /etc/apt/sources.list.d/debian.sources \
   || { echo "FAIL: runtime and customize configure_minimal_apt payloads differ for debian.sources"; exit 1; }
 
-cat >/tmp/expected-debian.sources <<EXPECTED_SOURCES
+cat >"\${scratch_dir}/expected-debian.sources" <<EXPECTED_SOURCES
 Types: deb
 URIs: https://deb.debian.org/debian
 Suites: \${APT_SUITE}
@@ -317,7 +318,7 @@ Suites: \${APT_SUITE_UPDATES}
 Components: main non-free-firmware
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 EXPECTED_SOURCES
-cmp -s /tmp/expected-debian.sources /etc/apt/sources.list.d/debian.sources \
+cmp -s "\${scratch_dir}/expected-debian.sources" /etc/apt/sources.list.d/debian.sources \
   || { echo "FAIL: configure_minimal_apt changed one of the three Debian sources"; exit 1; }
 
 grep -Fqx 'APT::Install-Recommends "false";' /etc/apt/apt.conf.d/99ceralive \
@@ -326,7 +327,7 @@ grep -Fqx 'DPkg::Options { "--force-confdef"; "--force-confold"; };' /etc/apt/ap
   || { echo "FAIL: configure_minimal_apt changed DPkg::Options"; exit 1; }
 REPRO_EOF
 
-if unshare -rm --map-root-user bash "${REPRO}"; then
+if unshare -rm --map-root-user bash "${REPRO}" "${ownership_repro}"; then
   echo "apt-mtls-and-dedupe: Part B runtime OK (both configure_minimal_apt twins agree on apt payloads and preserve the three Debian sources)"
 else
   fail "the real configure_minimal_apt() did not dedupe to a single Debian source"
