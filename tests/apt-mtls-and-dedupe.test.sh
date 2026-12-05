@@ -240,8 +240,8 @@ if ! unshare -rm --map-root-user true 2>/dev/null; then
   exit 0
 fi
 
-REPRO="$(mktemp)"
-trap 'rm -f "${REPRO}"' EXIT
+# Keep both fixtures under the existing EXIT handler.
+REPRO="${ownership_repro}/dedupe.sh"
 AWK_BIN="$(readlink -f "$(command -v awk)")"
 cat >"${REPRO}" <<REPRO_EOF
 set -euo pipefail

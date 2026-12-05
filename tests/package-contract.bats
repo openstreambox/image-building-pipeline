@@ -1268,11 +1268,20 @@ CONTROL
 # dedupe to exactly ONE Debian source (else "configured multiple times" warnings),
 # and write an arch-qualified apt.ceralive.tv URI (else the Release file 404s).
 @test "apt ceralive (T2.6): the build path makes client.key _apt-readable and dedupes Debian sources" {
-  run bash "$TESTS_DIR/apt-mtls-and-dedupe.test.sh"
+  local scratch="$BATS_TEST_TMPDIR/apt-contract" leftover
+  mkdir "$scratch"
+  run env TMPDIR="$scratch" bash "$TESTS_DIR/apt-mtls-and-dedupe.test.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"Part A static contract OK"* ]]
   [[ "$output" == *"regression: PASS"* ]]
   printf '%s\n' "$output"
+
+  # Check before Bats cleans up, without descending into a privileged fixture.
+  leftover="$(find "$scratch" -mindepth 1 -maxdepth 1 -print -quit)"
+  if [[ -n "$leftover" ]]; then
+    printf 'APT contract left scratch behind: %s\n' "$leftover" >&2
+    return 1
+  fi
 }
 
 # The build path must normalize the armored CI secret before the runtime executor
