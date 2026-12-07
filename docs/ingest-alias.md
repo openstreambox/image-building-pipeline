@@ -124,8 +124,10 @@ gst-launch-1.0 -q srtsrc "uri=srt://127.0.0.1:4001?streamid=read:<path>&latency=
 ```
 
 Both connections ask for an SRT latency of 20 ms instead of the elements'
-default of 125 ms. On loopback there is no loss for that buffer to cover, and
-the default costs about 130 ms on this route (see Limits).
+default of 125 ms, which takes about 130 ms off this route (see Limits). SRT
+settles on the larger of both ends' values and the gateway keeps its own
+120 ms, so the SRT buffers and their loss recovery stay about as they were.
+The gain is in the relay's own pipeline.
 
 MediaMTX hands out MPEG-TS there whatever the publisher sent, so the copy does
 not parse or re-encode anything and works for H.264 and H.265 alike. It uses
@@ -155,7 +157,7 @@ rewritten.
 
 | Command | When | Effect |
 |---|---|---|
-| `apply` | unit start and reload | validate, check the zone addresses, `nft -c -f`, refresh the gateway config, `nft -f`; any failure withdraws the alias and fails |
+| `apply` | unit start and reload | validate, check the zone addresses, `nft -c -f`, refresh the gateway config, `nft -f`, refresh the gateway config again (a gateway that started before the table was loaded wrote the plain one); any failure withdraws the alias and fails |
 | `render-gateway` | gateway `ExecStartPre` | write the gateway config; the saved paths are added only while the alias table is loaded. A desired state `apply` would refuse (an invalid line, a zone without its address) or did not load falls back to the plain config and never blocks the gateway |
 | `teardown` | unit stop | delete the table, restore the plain gateway config |
 | `relay` | MediaMTX `runOnReady` | copy `$MTX_PATH` into `publish/live` |
@@ -199,7 +201,9 @@ writes the file again.
   figure was about 400 ms (380 to 437 ms over six runs, RTMP and SRT
   publishers alike), which is why the relay sets `latency=20` on both. A
   latency of 0 gave 255 and 274 ms, so the rest is not the relay's setting.
-  Where it comes from has not been taken apart. The 20 ms runs had the encoder
+  It fits the gateway's side of the two connections: SRT uses the larger of
+  both ends' latencies, and the gateway's is 120 ms. That part has not been
+  measured on its own. The 20 ms runs lasted 40 s each and had the encoder
   idle. A direct publish to `publish/live` is unaffected.
 - The first relay start after boot pays a GStreamer plugin registry scan:
   3.2 s from the publish being accepted to the copy arriving on
@@ -209,8 +213,10 @@ writes the file again.
 - The saved path usually contains the stream key. The rendered config sits in
   the gateway's runtime directory (mode 0750) and this tool never logs a path.
   MediaMTX names the path in its own journal lines, and the relay's command
-  line carries it while it runs. CeraUI masks saved paths in the logs it shows
-  and exports; `journalctl` on the device shows them as they are.
+  line carries it while it runs. CeraUI masks saved paths of two segments or
+  more (`live/<key>`) in the logs it shows and exports. A path of a single
+  segment is treated as a name and is not masked, so a key saved that way
+  shows. `journalctl` on the device shows every path as it is.
 
 ## Tests
 

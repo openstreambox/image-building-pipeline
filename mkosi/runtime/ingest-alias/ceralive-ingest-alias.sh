@@ -86,12 +86,14 @@ GATEWAY_RTMP_PORT=1935
 GATEWAY_SRT_PORT=4001
 GATEWAY_PATH="publish/live"
 
-# SRT latency of the relay's two loopback connections, in milliseconds. The
-# GStreamer elements default to 125 ms, and each connection then holds the
-# stream for about that long. Loopback has no loss to recover, so the buffer
-# buys nothing there. Measured on a Rock 5B+: about 400 ms from the saved path
-# to the contract path at the default, about 270 ms at 20, and no further gain
-# at 0 (docs/ingest-alias.md).
+# SRT latency the relay asks for on its two loopback connections, in
+# milliseconds. The GStreamer elements default to 125 ms. Measured on a Rock
+# 5B+: about 400 ms from the saved path to the contract path at the default,
+# about 270 ms at 20, and no further gain at 0 (docs/ingest-alias.md).
+#
+# SRT settles on the larger of both ends' values and the gateway keeps its own
+# (120 ms), so the SRT buffers on these two connections stay about as they
+# were, loss recovery included. What gets shorter is the relay's own share.
 RELAY_SRT_LATENCY_MS=20
 
 # The two places the plain gateway config lets this script add to. They are
@@ -491,6 +493,14 @@ cmd_apply() {
     rm -f -- "${temp}"
     withdraw
     die "could not load the ruleset"
+  fi
+  # Once more now that the table is loaded. A gateway that started between the
+  # two steps above saw no table and wrote the plain config over the one with
+  # the saved paths (`render-gateway`). Unchanged content is left alone, so
+  # this costs nothing in the usual case.
+  if ! publish_gateway "${with_paths}"; then
+    withdraw
+    die "could not render the gateway config (markers missing in ${GATEWAY_BASE}?)"
   fi
   log "alias active: ${#EP_PROTOS[@]} endpoint(s) on ${#ZONE_IFNAMES[@]} zone(s)"
 }

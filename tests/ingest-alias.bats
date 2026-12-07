@@ -44,11 +44,13 @@ setup() {
   : >"$NFT_LOG"
 
   # nft stand-in: one line per call. NFT_FAIL names the first argument that
-  # fails (`-c` = the dry run, `-f` = the load).
+  # fails (`-c` = the dry run, `-f` = the load). NFT_ON_LOAD is a command run
+  # at the load, for what happens on the device at that moment.
   cat >"$WORK/bin/nft" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >>"$NFT_LOG"
 [[ -n "${NFT_FAIL:-}" && "$1" == "${NFT_FAIL}" ]] && exit 1
+if [[ -n "${NFT_ON_LOAD:-}" && "$1" == "-f" ]]; then eval "${NFT_ON_LOAD}"; fi
 exit 0
 EOF
   # ip stand-in: `ip -4 -o addr show dev <if>` from IP_ADDRS ("if=addr/len ...").
@@ -638,6 +640,18 @@ EOF
   [ "$status" -eq 0 ]
   [ "$(cat "$RULESET")" = "$first" ]
   [ "$(stat -c %i "$RENDERED")" = "$inode" ]
+}
+
+@test "apply: a gateway that starts before the table is loaded does not leave the plain config behind" {
+  # The gateway's ExecStartPre renders the plain config while the alias table
+  # is not loaded. If that lands between apply's config step and its load, the
+  # saved path would be gone while the carrier reports the alias as active.
+  phone_conf
+  run env NFT_ON_LOAD="cp '$GATEWAY_YML' '$RENDERED'" "$TOOL" apply
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"alias active"* ]]
+  grep -qF "'live/stream-key':" "$RENDERED"
+  grep -qF "runOnReady:" "$RENDERED"
 }
 
 @test "apply: with the gateway not running only the ruleset is loaded" {
