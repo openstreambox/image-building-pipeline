@@ -51,6 +51,11 @@ ConditionPathExists=/etc/ssh
 Type=oneshot
 ExecStart=/usr/local/sbin/ceralive-ssh-firstboot
 RemainAfterExit=yes
+# A oneshot has no start timeout by default, and the backend is ordered after
+# this unit. A hung step (host-key generation, a stuck file system) would hold
+# the backend back for good. On a timeout this unit fails: sshd stays down for
+# that boot (RequiredBy= below) and the backend starts.
+TimeoutStartSec=90
 
 [Install]
 WantedBy=multi-user.target

@@ -211,7 +211,12 @@ PY' _ "$T/lo.nft"
   awk '/<<.CONF.$/ { copying = 1; next } /^CONF$/ { copying = 0 } copying' "$guard" >"$T/sshd/sshd_config.d/99-ceralive-hardening.conf"
   grep -qx 'PermitRootLogin prohibit-password' "$T/sshd/sshd_config.d/99-ceralive-hardening.conf"
   run "$sshd" -T -f "$T/sshd/sshd_config" -o PidFile=none
-  [ "$status" -eq 0 ] || skip "sshd -T needs privileges here: $output"
+  if [ "$status" -ne 0 ]; then
+    # Only a missing privilege separation directory is a host limit; any other
+    # error is a config this case must not accept.
+    [[ "$output" == *"rivilege separation"* ]] || { echo "$output"; false; }
+    skip "sshd -T needs its privilege separation directory here: $output"
+  fi
   [[ "$output" == *"passwordauthentication yes"* ]]
   # sshd prints the same setting under either name, depending on its version
   [[ "$output" =~ permitrootlogin\ (without-password|prohibit-password) ]]

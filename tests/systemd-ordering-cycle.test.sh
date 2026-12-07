@@ -472,6 +472,10 @@ for link in "${ssh_wants[@]}"; do
 done
 probe_orders_after ceralive.service ceralive-ssh-firstboot.service \
   || fail 'with sshd off, ceralive.service can start before the SSH guard has expired the default password'
+# The backend now waits for the guard, and a oneshot has no start timeout by
+# default: without one a hung guard would keep the backend from ever starting.
+grep -Eq '^TimeoutStartSec=[1-9][0-9]*(s|sec|min)?$' "${FIRSTBOOT}" \
+  || fail 'ceralive-ssh-firstboot.service has no start timeout, so a hung guard would hold ceralive.service back for good'
 for link in "${ssh_wants[@]}"; do
   kept="${TMP}/ssh-wants/$(basename "$(dirname "${link}")").$(basename "${link}")"
   [[ -L "${kept}" ]] && mv "${kept}" "${link}"
