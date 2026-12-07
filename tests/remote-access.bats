@@ -190,6 +190,35 @@ PY' _ "$T/lo.nft"
   [[ "$output" == *"kbdinteractiveauthentication no"* ]]
 }
 
+@test "seeded keys without key-only sshd install no sshd drop-in" {
+  module CERALIVE_SSH_ROOT_KEYS_B64="$(base64 -w0 <"$T/support.pub")"
+  [ "$status" -eq 0 ]
+  cmp "$T/support.pub" "$T/root/usr/share/ceralive/ssh/root_authorized_keys.seed"
+  [[ "$output" == *"ENABLE ceralive-ssh-key-seed.service"* ]]
+  [ ! -e "$T/root/etc/ssh/sshd_config.d/05-ceralive-key-only.conf" ]
+  [ ! -d "$T/root/etc/ssh" ] || [ -z "$(find "$T/root/etc/ssh" -type f)" ]
+}
+
+@test "without the key-only drop-in sshd takes passwords, but not for root and not empty ones" {
+  command -v sshd >/dev/null || command -v /usr/sbin/sshd >/dev/null || skip "no sshd on this host"
+  local sshd guard; sshd="$(command -v sshd || echo /usr/sbin/sshd)"
+  guard="$PIPELINE_DIR/mkosi/runtime/ceralive-ssh-firstboot.sh"
+  mkdir -p "$T/sshd/sshd_config.d"
+  ssh-keygen -q -t ed25519 -N '' -f "$T/sshd/host" >/dev/null
+  # Debian's sshd_config sets these two; everything else is sshd's default.
+  printf 'Include %s/sshd_config.d/*.conf\nHostKey %s/host\nKbdInteractiveAuthentication no\nUsePAM yes\n' "$T/sshd" "$T/sshd" >"$T/sshd/sshd_config"
+  # The one drop-in such an image has: the file the SSH guard writes at every boot.
+  awk '/<<.CONF.$/ { copying = 1; next } /^CONF$/ { copying = 0 } copying' "$guard" >"$T/sshd/sshd_config.d/99-ceralive-hardening.conf"
+  grep -qx 'PermitRootLogin prohibit-password' "$T/sshd/sshd_config.d/99-ceralive-hardening.conf"
+  run "$sshd" -T -f "$T/sshd/sshd_config" -o PidFile=none
+  [ "$status" -eq 0 ] || skip "sshd -T needs privileges here: $output"
+  [[ "$output" == *"passwordauthentication yes"* ]]
+  # sshd prints the same setting under either name, depending on its version
+  [[ "$output" =~ permitrootlogin\ (without-password|prohibit-password) ]]
+  [[ "$output" == *"permitemptypasswords no"* ]]
+  [[ "$output" == *"kbdinteractiveauthentication no"* ]]
+}
+
 # --- BOOT key-file and writer enrollment ------------------------------------------
 KEY=tskey-auth-kAbC123-XyZ987654321
 enroll_env() {
