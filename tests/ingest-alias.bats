@@ -76,6 +76,7 @@ EOF
   export CERALIVE_INGEST_ALIAS_RULESET="$RULESET"
   export CERALIVE_INGEST_ALIAS_GATEWAY_BASE="$GATEWAY_YML"
   export CERALIVE_INGEST_ALIAS_GATEWAY_CONFIG="$RENDERED"
+  export CERALIVE_INGEST_ALIAS_STAGE="$WORK/stage"
   export CERALIVE_INGEST_ALIAS_NFT="$WORK/bin/nft"
   export CERALIVE_INGEST_ALIAS_IP="$WORK/bin/ip"
   export CERALIVE_INGEST_ALIAS_GST="$WORK/bin/gst"
@@ -252,8 +253,62 @@ EOF
   run "$TOOL" render-gateway
   [ "$status" -eq 0 ]
   [ "$(stat -c %i "$RENDERED")" != "$before" ]
-  run find "$WORK/gateway" -name '*.tmp'
-  [ -z "$output" ]
+  # Nothing is left behind, in the gateway's directory or in the staging one.
+  [ "$(ls -A "$WORK/gateway")" = "mediamtx.yml" ]
+  [ -z "$(ls -A "$WORK/stage")" ]
+}
+
+@test "gateway config: nothing is written inside the gateway's directory, a link there is replaced" {
+  # The directory belongs to the gateway's unprivileged user and the tool runs
+  # as root. A link the gateway planted at the config's name must be replaced,
+  # not written through, and the rendered file must arrive by one rename from
+  # the root-only staging directory.
+  local victim="$WORK/victim" real_mv
+  printf 'untouched\n' >"$victim"
+  chmod 0600 "$victim"
+  ln -s "$victim" "$RENDERED"
+  real_mv="$(command -v mv)"
+  mkdir -p "$WORK/shim"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$WORK/mv.log" "$real_mv" >"$WORK/shim/mv"
+  chmod 0755 "$WORK/shim/mv"
+  phone_conf
+  run env PATH="$WORK/shim:$PATH" "$TOOL" apply
+  [ "$status" -eq 0 ]
+  [ "$(cat "$victim")" = "untouched" ]
+  [ "$(stat -c %a "$victim")" = "600" ]
+  [ ! -L "$RENDERED" ]
+  grep -q "^  'live/stream-key':" "$RENDERED"
+  # The one rename into the gateway's directory starts in the staging directory.
+  run grep -F -- "$RENDERED" "$WORK/mv.log"
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  [[ "${lines[0]}" == "-f -T -- $WORK/stage/ingest-alias-gateway."*" $RENDERED" ]]
+  [ "$(ls -A "$WORK/gateway")" = "mediamtx.yml" ]
+  # A directory planted at the name is not entered either: the rename fails and
+  # the alias is withdrawn instead of a file landing inside it.
+  rm -f "$RENDERED"
+  mkdir "$RENDERED"
+  run "$TOOL" apply
+  [ "$status" -ne 0 ]
+  [ -z "$(ls -A "$RENDERED")" ]
+  [ -z "$(ls -A "$WORK/stage")" ]
+}
+
+@test "gateway config: a desired state apply would refuse is not rendered at a gateway start" {
+  # A zone that no longer holds its recorded address: apply refuses and
+  # withdraws, and a later gateway restart must not bring the saved path back.
+  phone_conf
+  run env IP_ADDRS="ap0=10.42.9.1/24" "$TOOL" apply
+  [ "$status" -ne 0 ]
+  cmp "$GATEWAY_YML" "$RENDERED"
+  run env IP_ADDRS="ap0=10.42.9.1/24" "$TOOL" render-gateway
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ignoring"* ]]
+  cmp "$GATEWAY_YML" "$RENDERED"
+  # With the address back the same start renders the saved path.
+  run "$TOOL" render-gateway
+  [ "$status" -eq 0 ]
+  grep -q "^  'live/stream-key':" "$RENDERED"
 }
 
 # --- (c) ruleset --------------------------------------------------------------
@@ -269,9 +324,14 @@ EOF
     'delete table ip ceralive_ingest_alias' \
     '' \
     'table ip ceralive_ingest_alias {' \
+    $'\tchain unowned {' \
+    $'\t\ttype filter hook prerouting priority mangle + 1; policy accept;' \
+    $'\t\tiifname "ap0" ip daddr 172.20.10.1 tcp dport 1935 ct mark set ct mark and 0x000000ff' \
+    $'\t}' \
+    '' \
     $'\tchain prerouting {' \
     $'\t\ttype nat hook prerouting priority dstnat; policy accept;' \
-    $'\t\tiifname "ap0" ip daddr 172.20.10.1 tcp dport 1935 ct mark set ct mark and 0x000000ff counter dnat to 10.42.0.1:1935' \
+    $'\t\tiifname "ap0" ip daddr 172.20.10.1 tcp dport 1935 counter dnat to 10.42.0.1:1935' \
     $'\t}' \
     '' \
     $'\tchain forward {' \
@@ -291,7 +351,7 @@ EOF
   run "$TOOL" apply
   [ "$status" -eq 0 ]
   # A rule without an input interface would match a modem or an uplink.
-  run grep -E 'dnat|drop' "$RULESET"
+  run grep -E 'dnat|drop|ct mark' "$RULESET"
   [ "$status" -eq 0 ]
   while IFS= read -r line; do
     [[ "$line" == *'iifname "ap0" '* || "$line" == *'iifname "br-lan" '* ]]
@@ -303,6 +363,7 @@ EOF
   grep -q 'iifname "br-lan" ip daddr 10.70.0.1 udp dport 9000 .* dnat to 10.60.0.1:4001' "$RULESET"
   grep -q 'iifname "ap0" ip daddr 10.70.0.1 udp dport 9000 .* dnat to 10.42.0.1:4001' "$RULESET"
   [ "$(grep -c 'dnat to' "$RULESET")" -eq 4 ]
+  [ "$(grep -c 'ct mark set' "$RULESET")" -eq 4 ]
   [ "$(grep -c 'counter drop' "$RULESET")" -eq 4 ]
 }
 
@@ -337,12 +398,27 @@ EOF
 @test "ruleset: a redirected flow leaves uplink sharing's ownership bits behind" {
   # Sharing deletes conntrack entries by uplink mark when an uplink drops out;
   # the redirect's entry carries the address rewrite and must not go with them.
-  phone_conf
+  # Sharing marks in the mangle hook, again for every packet of a flow that has
+  # no reply yet, and the NAT chain only sees a flow's first packet. So the bits
+  # are cleared in a chain of their own right after sharing's, with one rule for
+  # every rewrite and the same match.
+  conf "zone ap0 10.42.0.1" \
+    "endpoint rtmp 172.20.10.1 1935 live/stream-key" \
+    "endpoint srt 10.70.0.1 9000 live/stream-key"
   run "$TOOL" apply
   [ "$status" -eq 0 ]
+  local unowned
+  unowned="$(sed -n '/^\tchain unowned {$/,/^\t}$/p' "$RULESET")"
+  [[ "$unowned" == *"type filter hook prerouting priority mangle + 1; policy accept;"* ]]
+  local line match count=0
   while IFS= read -r line; do
-    [[ "$line" == *"ct mark set ct mark and 0x000000ff "*"dnat to"* ]]
+    match="${line%% counter dnat to *}"
+    [[ "$unowned" == *"${match} ct mark set ct mark and 0x000000ff"* ]]
+    [[ "$line" != *"ct mark"* ]]
+    count=$((count + 1))
   done < <(grep 'dnat to' "$RULESET")
+  [ "$count" -eq 2 ]
+  [ "$(grep -c 'ct mark set' <<<"$unowned")" -eq 2 ]
 }
 
 @test "ruleset: the tool's ports and uplink classes are the ingest firewall's" {
@@ -459,6 +535,11 @@ EOF
     "endpoint rtmp 172.20.10.1 1935"
     "endpoint rtmp 172.20.10.1 1935 /live/k"
     "endpoint rtmp 172.20.10.1 1935 live//k"
+    "endpoint rtmp 172.20.10.1 1935 live/../k"
+    "endpoint rtmp 172.20.10.1 1935 live/./k"
+    "endpoint rtmp 172.20.10.1 1935 ../k"
+    "endpoint rtmp 172.20.10.1 1935 live/.."
+    "endpoint rtmp 172.20.10.1 1935 ."
     "endpoint rtmp 172.20.10.1 1935 ~^live"
     "endpoint rtmp 172.20.10.1 1935 live/k'x"
     "endpoint rtmp 172.20.10.1 1935 live/k:x"
@@ -476,6 +557,20 @@ EOF
     [ "$output" = "0" ]
     cmp "$GATEWAY_YML" "$RENDERED"
   done
+}
+
+@test "apply: a dot inside a segment is a name, only whole dot segments are refused" {
+  # MediaMTX refuses a config with a `.` or `..` path segment and exits; names
+  # that merely contain dots load (checked against the pinned binary by
+  # tests/ingest-alias-netns.sh).
+  conf "zone ap0 10.42.0.1" \
+    "endpoint rtmp 172.20.10.1 1935 .hidden/k" \
+    "endpoint rtmp 172.20.10.1 1935 live/a..b" \
+    "endpoint rtmp 172.20.10.1 1935 live/k." \
+    "endpoint rtmp 172.20.10.1 1935 live/..."
+  run "$TOOL" apply
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'runOnReady:' "$RENDERED")" -eq 4 ]
 }
 
 @test "apply: duplicates and too many records are rejected" {
@@ -612,6 +707,8 @@ EOF
   local code
   code="$(executable_lines "$GATEWAY_UNIT")"
   grep -qx 'RuntimeDirectory=ceralive-rtmp-gateway' <<<"$code"
+  # The copy can name a saved path; other local users do not get to read it.
+  grep -qx 'RuntimeDirectoryMode=0750' <<<"$code"
   grep -qx 'ExecStartPre=+/usr/local/sbin/ceralive-ingest-alias render-gateway' <<<"$code"
   grep -qx 'ExecStart=/usr/local/bin/mediamtx /run/ceralive-rtmp-gateway/mediamtx.yml' <<<"$code"
   # The tool's default target is the file the unit starts MediaMTX with, and its
@@ -619,13 +716,20 @@ EOF
   grep -q 'CERALIVE_INGEST_ALIAS_GATEWAY_CONFIG:-/run/ceralive-rtmp-gateway/mediamtx.yml}' "$TOOL"
   grep -q 'CERALIVE_INGEST_ALIAS_GATEWAY_BASE:-/etc/mediamtx.yml}' "$TOOL"
   grep -q '/etc/mediamtx.yml' "$PIPELINE_DIR/mkosi/customize/postinst.d/services.sh"
-  # The hardening the relay was qualified under is unchanged.
+  # The hardening the relay was qualified under is unchanged, every directive
+  # of it, and nothing in the section widens it again.
   local directive
-  for directive in DynamicUser=yes NoNewPrivileges=yes ProtectSystem=strict PrivateTmp=yes \
-    MemoryDenyWriteExecute=yes 'RestrictAddressFamilies=AF_INET AF_INET6' \
-    'SystemCallFilter=@system-service'; do
+  for directive in DynamicUser=yes NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes \
+    PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes ProtectKernelModules=yes \
+    ProtectControlGroups=yes 'RestrictAddressFamilies=AF_INET AF_INET6' RestrictNamespaces=yes \
+    LockPersonality=yes MemoryDenyWriteExecute=yes 'SystemCallFilter=@system-service' \
+    SystemCallErrorNumber=EPERM; do
     grep -qx "$directive" <<<"$code"
   done
+  run grep -E '^(User|Group|SupplementaryGroups|AmbientCapabilities|CapabilityBoundingSet|ReadWritePaths|BindPaths)=' <<<"$code"
+  [ "$status" -ne 0 ]
+  # Root runs the render step only; the gateway itself stays unprivileged.
+  [ "$(grep -c '^Exec[A-Za-z]*=+' <<<"$code")" -eq 1 ]
 }
 
 # --- (g) what the image must carry -----------------------------------------------

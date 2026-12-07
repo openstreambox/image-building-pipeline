@@ -24,7 +24,10 @@ Type=exec
 # source and the file CeraUI's topology probe parses. `+` runs the render as root:
 # it reads /run/ceralive, which the gateway's dynamic user cannot. It always
 # leaves a config behind; an unusable alias falls back to the plain file.
+# The copy can name a saved path, which usually holds a stream key, so only the
+# gateway's own user (and root) may enter the directory.
 RuntimeDirectory=ceralive-rtmp-gateway
+RuntimeDirectoryMode=0750
 ExecStartPre=+/usr/local/sbin/ceralive-ingest-alias render-gateway
 ExecStart=/usr/local/bin/mediamtx /run/ceralive-rtmp-gateway/mediamtx.yml
 # Keep the ingest path alive: a crashed relay drops the operator's feed, so bring

@@ -33,7 +33,20 @@ PIPELINE_DIR="$(cd "${HERE}/.." && pwd)"
 if [[ "${INGEST_ALIAS_NETNS_INNER:-}" != "1" ]]; then
   [[ "$(id -u)" -eq 0 ]] || { echo "ingest-alias-netns: needs root (it only works inside its own namespaces)" >&2; exit 2; }
   exec unshare --pid --fork --mount-proc --net --mount \
-    env INGEST_ALIAS_NETNS_INNER=1 bash "${BASH_SOURCE[0]}" "$@"
+    env INGEST_ALIAS_NETNS_INNER=1 INGEST_ALIAS_NETNS_OUTER="$(readlink /proc/self/ns/net)" \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
+# Everything below changes addresses, routes and nftables tables, so it must be
+# in the namespace the lines above made. The marker variable alone does not
+# prove that (a caller's environment can carry it): the network namespace has
+# to differ from the one the outer run recorded, and it has to be a new one,
+# which holds a loopback interface and nothing else.
+OUTER_NS="${INGEST_ALIAS_NETNS_OUTER:-}"
+INNER_NS="$(readlink /proc/self/ns/net)"
+LINKS="$(ip -o link show | wc -l)"
+if [[ -z "${OUTER_NS}" || "${INNER_NS}" == "${OUTER_NS}" || "${LINKS}" -ne 1 ]]; then
+  echo "ingest-alias-netns: not in a network namespace of its own, refusing to run" >&2
+  exit 2
 fi
 
 MEDIAMTX="${INGEST_ALIAS_TEST_MEDIAMTX:-/usr/local/bin/mediamtx}"
@@ -52,6 +65,7 @@ export CERALIVE_INGEST_ALIAS_CONF="${WORK}/run/ingest-alias.conf"
 export CERALIVE_INGEST_ALIAS_RULESET="${WORK}/run/ingest-alias.nft"
 export CERALIVE_INGEST_ALIAS_GATEWAY_BASE="${GATEWAY_BASE}"
 export CERALIVE_INGEST_ALIAS_GATEWAY_CONFIG="${WORK}/gw/mediamtx.yml"
+export CERALIVE_INGEST_ALIAS_STAGE="${WORK}/stage"
 export CERALIVE_INGEST_ALIAS_SELF="${ALIAS}"
 
 KEY="s3cr3tKey"
@@ -283,6 +297,37 @@ check "an SRT publisher with the saved address and stream id is read on the fixe
   has_video_and_audio "$(streams "${FIXED_SRT}")"
 wait "${SRT_PUB}"
 
+echo "== 5a. a flow with no reply yet, and two publishers at once"
+# Sharing marks a flow again on every packet until a reply is seen. Two
+# datagrams from one socket to the saved SRT endpoint, which the gateway does
+# not answer, stay such a flow.
+in_ns "${CAM}" python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", 40123))
+for _ in range(2):
+    s.sendto(b"not an srt handshake", (sys.argv[1], 4001)); time.sleep(0.4)
+' "${SAVED}"
+FLOW="$(conntrack -L -p udp --orig-dst "${SAVED}" --orig-port-dst 4001 --orig-port-src 40123 2>/dev/null)"
+note "conntrack: ${FLOW}"
+case "${FLOW}" in *"[UNREPLIED]"*"dst=10.42.0.50 sport=4001"*) pass "the second packet of an unanswered flow went through the rewrite" ;; *) fail "the second packet of an unanswered flow went through the rewrite" ;; esac
+case "${FLOW}" in *"mark=0 "*) pass "and the flow still carries no sharing mark" ;; *) fail "and the flow still carries no sharing mark" ;; esac
+# The gateway has one input and gives it to the newest publisher. A saved-path
+# publisher that starts while a direct one is live takes it, as a second direct
+# publisher would.
+publish_rtmp "${CAM}" "rtmp://10.42.0.1:1935/publish/live" 30 "${WORK}/pub-first.log" &
+FIRST="$!"; fixed_path_live; sleep 1
+publish_rtmp "${CAM}" "rtmp://${SAVED}:1935/live/${KEY}" 10 "${WORK}/pub-second.log" &
+SECOND="$!"
+sleep 5
+check "the saved-path publisher that came second is publishing" kill -0 "${SECOND}"
+check "the direct publisher that was first lost the input" bash -c "! kill -0 ${FIRST} 2>/dev/null"
+check "the fixed path carries a feed" has_video_and_audio "$(streams "${FIXED_SRT}")"
+wait "${FIRST}" 2>/dev/null
+wait "${SECOND}"; check "the saved-path publisher ended normally" test "$?" -eq 0
+sleep 2
+check "its relay is gone again" test -z "$(pgrep -f 'gst-launch-1.0.*streamid=read:' || true)"
+
 echo "== 5b. a changed list: the device's own address with another path, another address with the fixed path"
 sleep 1
 cat >"${CERALIVE_INGEST_ALIAS_CONF}" <<EOF
@@ -309,6 +354,41 @@ check "another address with the fixed path needs the address rewrite only" \
 wait "${ELSE_PUB}"; check "that publisher ended normally" test "$?" -eq 0
 check "no relay ran for it" test -z "$(pgrep -f 'gst-launch-1.0.*streamid=read:' || true)"
 
+echo "== 5c. every path shape the tool accepts loads in the gateway"
+# MediaMTX exits on a config it refuses, so a path the tool lets through must be
+# one this MediaMTX takes. Names with dots that are not dot segments, and the
+# longest name.
+LONGEST="$(printf 'k%.0s' $(seq 1 123))"
+cat >"${CERALIVE_INGEST_ALIAS_CONF}" <<EOF
+zone ap0 10.42.0.1
+endpoint rtmp ${SAVED} 1935 .hidden/a..b
+endpoint rtmp ${SAVED} 1935 live/k.
+endpoint rtmp ${SAVED} 1935 live/...
+endpoint rtmp ${SAVED} 1935 live/${LONGEST}
+EOF
+check "the list of edge names applies" "${ALIAS}" apply
+sleep 2
+check "the gateway took the reload and still runs" kill -0 "${MTX_PID}"
+REFUSED="$(grep -c 'invalid path name' "${WORK}/mediamtx.log" || true)"
+check "the gateway refused none of the names" test "${REFUSED}" -eq 0
+publish_rtmp "${CAM}" "rtmp://${SAVED}:1935/live/k." 8 "${WORK}/pub-edge.log" &
+EDGE_PUB="$!"; fixed_path_live; sleep 1
+check "a name ending in a dot is published and relayed" has_video_and_audio "$(streams "${FIXED_SRT}")"
+wait "${EDGE_PUB}"
+for bad in "live/../${KEY}" "live/./${KEY}"; do
+  printf 'zone ap0 10.42.0.1\nendpoint rtmp %s 1935 %s\n' "${SAVED}" "${bad}" >"${CERALIVE_INGEST_ALIAS_CONF}"
+  "${ALIAS}" apply >"${WORK}/apply-dots.log" 2>&1
+  check "a dot segment (${bad}) is refused before it reaches the gateway" test "$?" -ne 0
+done
+sleep 2
+check "the gateway is still up after the refused lists" kill -0 "${MTX_PID}"
+cat >"${CERALIVE_INGEST_ALIAS_CONF}" <<EOF
+zone ap0 10.42.0.1
+endpoint rtmp ${SAVED} 1935 live/${KEY}
+EOF
+check "the reference list applies again" "${ALIAS}" apply
+sleep 1
+
 echo "== 6. the modem side gains nothing"
 BEFORE="$(nft list table ip ceralive_ingest_alias)"
 check "a modem-side host sent to the saved address is not redirected" \
@@ -328,6 +408,8 @@ case "${DROPS}" in *'tcp dport 1935 counter packets 0 '*) fail "the forward guar
 "${ALIAS}" apply >"${WORK}/apply-stale.log" 2>&1
 check "apply refuses a zone address the interface no longer holds" test "$?" -ne 0
 check "and withdraws the table" bash -c '! nft list table ip ceralive_ingest_alias >/dev/null 2>&1'
+"${ALIAS}" render-gateway >"${WORK}/render-stale.log" 2>&1
+check "a gateway start in that state renders the committed config" cmp -s "${GATEWAY_BASE}" "${WORK}/gw/mediamtx.yml"
 ip addr del 10.42.0.2/24 dev ap0; ip addr add 10.42.0.1/24 dev ap0
 in_ns "${CAM}" ip route replace default via 10.42.0.1
 check "apply works again once the address is back" "${ALIAS}" apply

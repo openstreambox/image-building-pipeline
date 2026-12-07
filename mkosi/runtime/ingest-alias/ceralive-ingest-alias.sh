@@ -45,7 +45,8 @@
 #   render-gateway  refresh only the gateway config; the gateway unit's
 #                   ExecStartPre. Never fails on a bad ALIAS_CONF: it falls back
 #                   to the plain gateway config, because the regular ingest must
-#                   come up whatever state the alias is in
+#                   come up whatever state the alias is in. A state `apply`
+#                   would refuse is ignored here too
 #   teardown        delete the table, restore the plain gateway config
 #   relay           the MediaMTX runOnReady hook (reads MTX_PATH)
 #
@@ -58,6 +59,7 @@
 #   CERALIVE_INGEST_ALIAS_RULESET        rendered rules  (/run/ceralive/ingest-alias.nft)
 #   CERALIVE_INGEST_ALIAS_GATEWAY_BASE   plain config    (/etc/mediamtx.yml)
 #   CERALIVE_INGEST_ALIAS_GATEWAY_CONFIG rendered config (/run/ceralive-rtmp-gateway/mediamtx.yml)
+#   CERALIVE_INGEST_ALIAS_STAGE          root-only staging directory (/run/ceralive)
 #   CERALIVE_INGEST_ALIAS_SELF           hook path written into the config
 #   CERALIVE_INGEST_ALIAS_NFT / _IP / _GST  binaries
 
@@ -67,6 +69,7 @@ ALIAS_CONF="${CERALIVE_INGEST_ALIAS_CONF:-/run/ceralive/ingest-alias.conf}"
 ALIAS_RULESET="${CERALIVE_INGEST_ALIAS_RULESET:-/run/ceralive/ingest-alias.nft}"
 GATEWAY_BASE="${CERALIVE_INGEST_ALIAS_GATEWAY_BASE:-/etc/mediamtx.yml}"
 GATEWAY_CONFIG="${CERALIVE_INGEST_ALIAS_GATEWAY_CONFIG:-/run/ceralive-rtmp-gateway/mediamtx.yml}"
+STAGE_DIR="${CERALIVE_INGEST_ALIAS_STAGE:-/run/ceralive}"
 SELF_PATH="${CERALIVE_INGEST_ALIAS_SELF:-/usr/local/sbin/ceralive-ingest-alias}"
 NFT_BIN="${CERALIVE_INGEST_ALIAS_NFT:-/usr/sbin/nft}"
 IP_BIN="${CERALIVE_INGEST_ALIAS_IP:-ip}"
@@ -94,7 +97,10 @@ MARK_PATHS="# @ceralive-ingest-alias:paths@"
 # uplink drops out. A redirected publish is not an internet flow: its entry
 # carries the address rewrite, and losing it mid-stream would break the
 # publisher's connection. Keeping only the unowned low byte takes the flow out
-# of that bookkeeping.
+# of that bookkeeping. Sharing marks in the mangle hook and does so again for
+# every packet of a flow that has no reply yet, so the bits are cleared in a
+# chain right after that hook, for every packet, not once in the NAT rule
+# (which only ever sees a flow's first packet).
 UNOWNED_MARK_MASK="0x000000ff"
 
 MAX_ZONES=4
@@ -144,10 +150,18 @@ valid_port() {
 # A MediaMTX path name: slash-separated segments of a conservative character
 # set. No leading `~` (that would be a MediaMTX regular-expression path), no
 # quote, colon or whitespace, so the value is safe inside single-quoted YAML, an
-# nft comment-free rule and an SRT stream id alike.
+# nft comment-free rule and an SRT stream id alike. No `.` or `..` segment:
+# MediaMTX refuses a config that names one and exits, which would take the
+# regular ingest down with it.
 valid_path() {
+  local segment
+  local -a segments
   [[ "${#1}" -le 128 ]] || return 1
   [[ "$1" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ ]] || return 1
+  IFS=/ read -r -a segments <<<"$1"
+  for segment in "${segments[@]}"; do
+    [[ "${segment}" != "." && "${segment}" != ".." ]] || return 1
+  done
   return 0
 }
 
@@ -234,23 +248,18 @@ paths_wanted() {
 
 # --- ruleset ----------------------------------------------------------------
 
-# render_ruleset: the complete desired table on stdout. The leading
-# create/delete pair makes the load an atomic replace of OUR table only.
-#
-# `dnat to <device address>` rather than `redirect`: the image kernel builds
-# NFT_NAT but not NFT_REDIR. The device address comes from the zone record, and
-# the forward chain below is what keeps that honest. If the zone's address has
-# changed since the record was written, the rewritten packets are no longer for
-# this device and the kernel would route them onward, possibly out an uplink.
-# A packet that came in from a zone, addressed to that zone's own device
-# address, and is being FORWARDED can only be that case, so it is dropped.
-render_ruleset() {
-  local zi ei proto l4 target seen prior
-  printf 'table %s %s\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
-  printf 'delete table %s %s\n\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
-  printf 'table %s %s {\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
-  printf '\tchain prerouting {\n'
-  printf '\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
+# render_matches <unowned|prerouting>: one chain with one rule per zone and
+# distinct saved address, port and transport. Both chains match the packet as
+# the publisher sent it: the mangle-side chain runs before the rewrite, and the
+# NAT chain is the rewrite.
+render_matches() {
+  local chain="$1" zi ei proto l4 target seen prior
+  printf '\tchain %s {\n' "${chain}"
+  if [[ "${chain}" == "unowned" ]]; then
+    printf '\t\ttype filter hook prerouting priority mangle + 1; policy accept;\n'
+  else
+    printf '\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
+  fi
   for zi in "${!ZONE_IFNAMES[@]}"; do
     for ei in "${!EP_PROTOS[@]}"; do
       proto="${EP_PROTOS[ei]}"
@@ -267,12 +276,35 @@ render_ruleset() {
       else
         l4="udp"; target="${GATEWAY_SRT_PORT}"
       fi
-      printf '\t\tiifname "%s" ip daddr %s %s dport %s ct mark set ct mark and %s counter dnat to %s:%s\n' \
-        "${ZONE_IFNAMES[zi]}" "${EP_ADDRS[ei]}" "${l4}" "${EP_PORTS[ei]}" \
-        "${UNOWNED_MARK_MASK}" "${ZONE_ADDRS[zi]}" "${target}"
+      printf '\t\tiifname "%s" ip daddr %s %s dport %s ' \
+        "${ZONE_IFNAMES[zi]}" "${EP_ADDRS[ei]}" "${l4}" "${EP_PORTS[ei]}"
+      if [[ "${chain}" == "unowned" ]]; then
+        printf 'ct mark set ct mark and %s\n' "${UNOWNED_MARK_MASK}"
+      else
+        printf 'counter dnat to %s:%s\n' "${ZONE_ADDRS[zi]}" "${target}"
+      fi
     done
   done
   printf '\t}\n\n'
+}
+
+# render_ruleset: the complete desired table on stdout. The leading
+# create/delete pair makes the load an atomic replace of OUR table only.
+#
+# `dnat to <device address>` rather than `redirect`: the image kernel builds
+# NFT_NAT but not NFT_REDIR. The device address comes from the zone record, and
+# the forward chain below is what keeps that honest. If the zone's address has
+# changed since the record was written, the rewritten packets are no longer for
+# this device and the kernel would route them onward, possibly out an uplink.
+# A packet that came in from a zone, addressed to that zone's own device
+# address, and is being FORWARDED can only be that case, so it is dropped.
+render_ruleset() {
+  local zi
+  printf 'table %s %s\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
+  printf 'delete table %s %s\n\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
+  printf 'table %s %s {\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
+  render_matches unowned
+  render_matches prerouting
   printf '\tchain forward {\n'
   printf '\t\ttype filter hook forward priority filter; policy accept;\n'
   for zi in "${!ZONE_IFNAMES[@]}"; do
@@ -338,10 +370,18 @@ render_gateway() {
   [[ "${permissions}" -eq 1 && "${paths}" -eq 1 ]]
 }
 
-# publish_gateway <with-alias>: write the rendered config next to its final
-# name and rename it into place, so MediaMTX (which watches the file) never
-# reads a partial one. A missing target directory means the gateway is not
-# running; it renders its own copy when it next starts.
+# publish_gateway <with-alias>: render the config and rename it into place, so
+# MediaMTX (which watches the file) never reads a partial one. A missing target
+# directory means the gateway is not running; it renders its own copy when it
+# next starts.
+#
+# The target directory is the gateway's runtime directory and belongs to its
+# unprivileged user, while this runs as root. Nothing is therefore created or
+# opened for writing in there: the file is rendered in STAGE_DIR, which only
+# root can write, under a name `mktemp` picks, and the one step that touches
+# the gateway's directory is a rename. A rename replaces whatever is at the
+# target name itself (`-T` keeps a planted directory from being entered) and
+# never writes through a link.
 publish_gateway() {
   local with_alias="$1" dir temp
   dir="$(dirname -- "${GATEWAY_CONFIG}")"
@@ -349,19 +389,20 @@ publish_gateway() {
     log "gateway config directory ${dir} absent (gateway not running): nothing to refresh"
     return 0
   fi
-  temp="${GATEWAY_CONFIG}.$$.tmp"
+  mkdir -p -- "${STAGE_DIR}" || return 1
+  temp="$(mktemp -- "${STAGE_DIR}/ingest-alias-gateway.XXXXXXXX")" || return 1
   if ! render_gateway "${with_alias}" >"${temp}"; then
     rm -f -- "${temp}"
     return 1
   fi
   chmod 0644 "${temp}" || { rm -f -- "${temp}"; return 1; }
   # Unchanged content is left alone: a rename would make MediaMTX reload for
-  # nothing on every reapply.
-  if [[ -f "${GATEWAY_CONFIG}" ]] && cmp -s -- "${temp}" "${GATEWAY_CONFIG}"; then
+  # nothing on every reapply. A link at the target name is always replaced.
+  if [[ -f "${GATEWAY_CONFIG}" && ! -L "${GATEWAY_CONFIG}" ]] && cmp -s -- "${temp}" "${GATEWAY_CONFIG}"; then
     rm -f -- "${temp}"
     return 0
   fi
-  mv -f -- "${temp}" "${GATEWAY_CONFIG}" || { rm -f -- "${temp}"; return 1; }
+  mv -f -T -- "${temp}" "${GATEWAY_CONFIG}" || { rm -f -- "${temp}"; return 1; }
   log "gateway config refreshed (${GATEWAY_CONFIG})"
 }
 
@@ -439,10 +480,18 @@ cmd_apply() {
 
 cmd_render_gateway() {
   local with_alias=0
-  if parse_conf; then
-    paths_wanted && with_alias=1
-  else
+  # The same gate as `apply`: the gateway only learns a saved path while the
+  # desired state is one `apply` would load. A state it refused (an invalid
+  # line, a zone that does not hold its address) must not come back through a
+  # gateway restart.
+  if ! parse_conf; then
     warn "ignoring ${ALIAS_CONF}: ${PARSE_ERROR}"
+  elif paths_wanted; then
+    if zone_addresses_present; then
+      with_alias=1
+    else
+      warn "ignoring ${ALIAS_CONF}: ${PARSE_ERROR}"
+    fi
   fi
   if ! publish_gateway "${with_alias}"; then
     [[ "${with_alias}" -eq 1 ]] || die "could not render the gateway config from ${GATEWAY_BASE}"

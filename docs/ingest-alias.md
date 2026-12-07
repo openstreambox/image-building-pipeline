@@ -32,9 +32,17 @@ At most four zones and four endpoints. One invalid line rejects the whole
 file: the alias is withdrawn and the unit fails. A zone may not be `lo` or a
 WAN-class interface (`usb*`, `enx*`, `ww*`, `ppp*`, the classes the ingest
 firewall drops). Addresses are unicast IPv4 literals, no host names. A path is
-slash-separated segments of `A-Z a-z 0-9 _ . -`, at most 128 characters. A
+slash-separated segments of `A-Z a-z 0-9 _ . -`, at most 128 characters, and
+no segment may be `.` or `..` (MediaMTX refuses such a config and exits). A
 saved path of `publish/live` is allowed and means "address and port only": the
 rule is loaded and the gateway config is left alone.
+
+A zone is whatever CeraUI's uplink sharing treats as a client zone: a hotspot
+or a wired port set to share. The tool checks the name class and that the
+interface holds the recorded address, nothing more. A redirect on a zone opens
+nothing the gateway does not already offer on that interface, because the
+ingest firewall lets the gateway's two ports in on every interface that can be
+a zone.
 
 ## Address and port
 
@@ -45,9 +53,14 @@ gateway's own listener:
 
 ```
 table ip ceralive_ingest_alias {
+	chain unowned {
+		type filter hook prerouting priority mangle + 1; policy accept;
+		iifname "wlan0" ip daddr 172.20.10.1 tcp dport 1935 ct mark set ct mark and 0x000000ff
+	}
+
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
-		iifname "wlan0" ip daddr 172.20.10.1 tcp dport 1935 ct mark set ct mark and 0x000000ff counter dnat to 10.42.0.1:1935
+		iifname "wlan0" ip daddr 172.20.10.1 tcp dport 1935 counter dnat to 10.42.0.1:1935
 	}
 
 	chain forward {
@@ -69,10 +82,14 @@ table ip ceralive_ingest_alias {
   packet from a zone, addressed to that zone's own recorded address and being
   forwarded, can only be a stale rewrite, so it is dropped instead of being
   routed out an uplink.
-- `ct mark and 0x000000ff` takes the flow out of uplink sharing's bookkeeping.
+- The `unowned` chain takes the flow out of uplink sharing's bookkeeping.
   Sharing marks each new client flow with the uplink it picked and deletes
   conntrack entries by that mark when an uplink drops out. The redirect's entry
   carries the address rewrite, and losing it would break a running publish.
+  Sharing marks in the mangle hook and repeats that for every packet of a flow
+  that has no reply yet, while a NAT chain only sees a flow's first packet. So
+  the bits are cleared in a chain of their own, right after sharing's hook,
+  with the same match as the rewrite.
 - The table is `ip ceralive_ingest_alias`, disjoint from `inet
   ceralive_ingest_fw` and `inet ceralive_share`. The ingest firewall still
   drops both ingest ports on WAN-class interfaces; a zone cannot be one.
@@ -102,9 +119,21 @@ gst-launch-1.0 -q srtsrc uri=srt://127.0.0.1:4001?streamid=read:<path> \
 
 MediaMTX hands out MPEG-TS there whatever the publisher sent, so the copy does
 not parse or re-encode anything and works for H.264 and H.265 alike. It uses
-`gst-launch-1.0` and the SRT elements already on the image. There is still one
-input slot: a direct publish to `publish/live` and a saved-path publish compete
-for it exactly as two direct publishers do.
+`gst-launch-1.0` and the SRT elements already on the image.
+
+There is still one input slot, and MediaMTX gives it to the newest publisher
+(its default, unchanged here). A saved-path publish that starts while a direct
+publish to `publish/live` is running takes the input from it, as a second
+direct publisher would. The relay is restarted while its publisher stays, so a
+saved-path publisher that loses the input takes it back after MediaMTX's
+restart pause. Two publishers that both keep reconnecting keep taking it from
+each other, with or without a saved path. Use one at a time.
+
+The rendered file is staged in `/run/ceralive`, which only root can write, and
+renamed into the gateway's runtime directory. That directory belongs to the
+gateway's unprivileged user, so the tool creates and opens nothing in it; a
+link or directory planted at the config's name is replaced or refused, never
+written through. The directory is mode 0750: the copy can name a saved path.
 
 The additions go after two marker comments in `mediamtx.yml`
 (`# @ceralive-ingest-alias:permissions@` and `# @ceralive-ingest-alias:paths@`).
@@ -117,7 +146,7 @@ rewritten.
 | Command | When | Effect |
 |---|---|---|
 | `apply` | unit start and reload | validate, check the zone addresses, `nft -c -f`, refresh the gateway config, `nft -f`; any failure withdraws the alias and fails |
-| `render-gateway` | gateway `ExecStartPre` | write the gateway config; an unusable desired state falls back to the plain config and never blocks the gateway |
+| `render-gateway` | gateway `ExecStartPre` | write the gateway config; a desired state `apply` would refuse (an invalid line, a zone without its address) falls back to the plain config and never blocks the gateway |
 | `teardown` | unit stop | delete the table, restore the plain gateway config |
 | `relay` | MediaMTX `runOnReady` | copy `$MTX_PATH` into `publish/live` |
 
@@ -138,6 +167,19 @@ writes the file again.
   routing one.
 - SRT works when the saved stream id has the MediaMTX form
   `publish:<path>`. Other stream id conventions are not translated.
+- The relay carries what MPEG-TS carries: H.264, H.265, AAC, Opus, MP3, AC-3.
+  A track MediaMTX cannot put into MPEG-TS (AV1 or VP9 over enhanced RTMP) is
+  left out on the saved-path route.
+- Permissions in MediaMTX are per path, not per protocol or address. A saved
+  path can therefore also be published over the other protocol and on the
+  device's own address, by anyone who can reach the gateway and knows the
+  path, as `publish/live` can.
+- Removing an endpoint (or switching its protocol off in CeraUI) stops new
+  redirected connections. A publish that is already running keeps its
+  connection until it ends, as a direct publish does when its protocol is
+  switched off while the other one keeps the gateway running.
+- `publish/live` keeps the read permission it has in the committed config. The
+  loopback-only read rule applies to the saved path, not to the fixed one.
 - The copy adds two loopback SRT hops to the saved-path route, so two SRT
   receive buffers of about 120 ms each at the defaults. That figure is from
   the defaults, not a measurement. A direct publish to `publish/live` is
@@ -146,9 +188,10 @@ writes the file again.
   (a few seconds); later starts reuse the registry in the unit's private
   `/tmp`.
 - The saved path usually contains the stream key. The rendered config sits in
-  the gateway's private runtime directory and this tool never logs a path, but
-  MediaMTX names the path in its own journal lines, as it does for
-  `publish/live`.
+  the gateway's runtime directory (mode 0750) and this tool never logs a path.
+  MediaMTX names the path in its own journal lines, and the relay's command
+  line carries it while it runs. CeraUI masks saved paths in the logs it shows
+  and exports; `journalctl` on the device shows them as they are.
 
 ## Tests
 
@@ -161,8 +204,10 @@ writes the file again.
   saved URL and reads the fixed loopback path, and checks that the device's own
   traffic to the saved address still reaches the phone, that a running direct
   publish survives the config reload, that the flow survives a sharing mark
-  flush, that a changed hotspot address fails closed and that teardown restores
-  the plain state.
+  flush and an unanswered flow is not marked again, that the newest of two
+  publishers gets the input, that every name shape the tool accepts loads in
+  MediaMTX and a dot segment never reaches it, that a changed hotspot address
+  fails closed and that teardown restores the plain state.
 
 ```
 sudo INGEST_ALIAS_TEST_MEDIAMTX=/path/to/mediamtx tests/ingest-alias-netns.sh
