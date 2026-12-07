@@ -119,9 +119,13 @@ by the unit's `ExecStartPre` and refreshed by `apply`), each saved path gets:
 The relay copies the stream unchanged over the gateway's loopback SRT side:
 
 ```
-gst-launch-1.0 -q srtsrc uri=srt://127.0.0.1:4001?streamid=read:<path> \
-  ! srtsink uri=srt://127.0.0.1:4001?streamid=publish:publish/live wait-for-connection=false
+gst-launch-1.0 -q srtsrc "uri=srt://127.0.0.1:4001?streamid=read:<path>&latency=20" \
+  ! srtsink "uri=srt://127.0.0.1:4001?streamid=publish:publish/live&latency=20" wait-for-connection=false
 ```
+
+Both connections ask for an SRT latency of 20 ms instead of the elements'
+default of 125 ms. On loopback there is no loss for that buffer to cover, and
+the default costs about 130 ms on this route (see Limits).
 
 MediaMTX hands out MPEG-TS there whatever the publisher sent, so the copy does
 not parse or re-encode anything and works for H.264 and H.265 alike. It uses
@@ -186,13 +190,22 @@ writes the file again.
   switched off while the other one keeps the gateway running.
 - `publish/live` keeps the read permission it has in the committed config. The
   loopback-only read rule applies to the saved path, not to the fixed one.
-- The copy adds two loopback SRT hops to the saved-path route, so two SRT
-  receive buffers of about 120 ms each at the defaults. That figure is from
-  the defaults, not a measurement. A direct publish to `publish/live` is
-  unaffected.
-- The first relay start after boot pays a GStreamer plugin registry scan
-  (a few seconds); later starts reuse the registry in the unit's private
-  `/tmp`.
+- The copy adds two loopback SRT hops to the saved-path route, and they cost
+  about 270 ms. Measured on a Rock 5B+ with a Wi-Fi client on the hotspot
+  publishing H.264 720p30 to the saved URL and a frame number stamped into
+  the picture: the stream is on `publish/live` 268, 268 and 300 ms (median of
+  each 40 s run, about 1000 frames, none lost) after it is on the saved path.
+  With GStreamer's default SRT latency of 125 ms on both connections the same
+  figure was about 400 ms (380 to 437 ms over six runs, RTMP and SRT
+  publishers alike), which is why the relay sets `latency=20` on both. A
+  latency of 0 gave 255 and 274 ms, so the rest is not the relay's setting.
+  Where it comes from has not been taken apart. The 20 ms runs had the encoder
+  idle. A direct publish to `publish/live` is unaffected.
+- The first relay start after boot pays a GStreamer plugin registry scan:
+  3.2 s from the publish being accepted to the copy arriving on
+  `publish/live`, against about 0.45 s for a later start and about 1 s for
+  the first one after a gateway restart. Later starts reuse the registry in
+  the unit's private `/tmp`.
 - The saved path usually contains the stream key. The rendered config sits in
   the gateway's runtime directory (mode 0750) and this tool never logs a path.
   MediaMTX names the path in its own journal lines, and the relay's command
@@ -216,6 +229,11 @@ writes the file again.
   publishers gets the input, that every name shape the tool accepts loads in
   MediaMTX and a dot segment never reaches it, that a changed hotspot address
   fails closed and that teardown restores the plain state.
+- On a device (Rock 5B+, image kernel, the image's arm64 GStreamer and
+  MediaMTX): the namespace proof passes as written, and a Wi-Fi client with a
+  lease from the hotspot published RTMP, RTMP on a remapped port and SRT to
+  the saved URL with the encoder taking each. That run also gave the delay
+  figures above.
 
 ```
 sudo INGEST_ALIAS_TEST_MEDIAMTX=/path/to/mediamtx tests/ingest-alias-netns.sh

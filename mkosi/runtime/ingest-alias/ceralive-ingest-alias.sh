@@ -86,6 +86,14 @@ GATEWAY_RTMP_PORT=1935
 GATEWAY_SRT_PORT=4001
 GATEWAY_PATH="publish/live"
 
+# SRT latency of the relay's two loopback connections, in milliseconds. The
+# GStreamer elements default to 125 ms, and each connection then holds the
+# stream for about that long. Loopback has no loss to recover, so the buffer
+# buys nothing there. Measured on a Rock 5B+: about 400 ms from the saved path
+# to the contract path at the default, about 270 ms at 20, and no further gain
+# at 0 (docs/ingest-alias.md).
+RELAY_SRT_LATENCY_MS=20
+
 # The two places the plain gateway config lets this script add to. They are
 # ordinary YAML comments there, so the plain file works unchanged without us.
 MARK_PERMISSIONS="# @ceralive-ingest-alias:permissions@"
@@ -534,8 +542,8 @@ cmd_relay() {
   export HOME="${TMPDIR:-/tmp}"
   export GST_REGISTRY="${HOME}/ceralive-ingest-alias-gst-registry.bin"
   exec "${GST_BIN}" -q \
-    srtsrc "uri=srt://127.0.0.1:${GATEWAY_SRT_PORT}?streamid=read:${path}" \
-    ! srtsink "uri=srt://127.0.0.1:${GATEWAY_SRT_PORT}?streamid=publish:${GATEWAY_PATH}" wait-for-connection=false
+    srtsrc "uri=srt://127.0.0.1:${GATEWAY_SRT_PORT}?streamid=read:${path}&latency=${RELAY_SRT_LATENCY_MS}" \
+    ! srtsink "uri=srt://127.0.0.1:${GATEWAY_SRT_PORT}?streamid=publish:${GATEWAY_PATH}&latency=${RELAY_SRT_LATENCY_MS}" wait-for-connection=false
 }
 
 case "${1:-}" in

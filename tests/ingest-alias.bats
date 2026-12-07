@@ -669,7 +669,7 @@ EOF
 
 # --- (e) relay ------------------------------------------------------------------
 
-@test "relay: copies the saved path into publish/live over loopback SRT, nothing else" {
+@test "relay: copies the saved path into publish/live over loopback SRT with a 20 ms latency, nothing else" {
   run env MTX_PATH="live/stream-key" TMPDIR="$WORK" "$TOOL" relay
   [ "$status" -eq 0 ]
   local expected
@@ -678,10 +678,10 @@ EOF
     "GST_REGISTRY=$WORK/ceralive-ingest-alias-gst-registry.bin" \
     'arg=-q' \
     'arg=srtsrc' \
-    'arg=uri=srt://127.0.0.1:4001?streamid=read:live/stream-key' \
+    'arg=uri=srt://127.0.0.1:4001?streamid=read:live/stream-key&latency=20' \
     'arg=!' \
     'arg=srtsink' \
-    'arg=uri=srt://127.0.0.1:4001?streamid=publish:publish/live' \
+    'arg=uri=srt://127.0.0.1:4001?streamid=publish:publish/live&latency=20' \
     'arg=wait-for-connection=false')"
   [ "$output" = "$expected" ]
 }
