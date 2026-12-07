@@ -82,6 +82,7 @@ tests/kernel-config-fragment.bats	bats	unit	default-bats	Kconfig fragment surviv
 tests/kernel-build-resilience.bats	bats	unit	default-bats	pinned-fetch retry, pin-mismatch never retried, memory-derived make -j
 tests/build-cache-overhaul.bats	bats	unit	default-bats	BuildKit apt cache mounts, kernel-source mirror wiring, mkosi cache privilege domains and the opt-in apt proxy
 tests/uplink-sharing-carrier.bats	bats	unit	default-bats	sharing packages, qdisc matrix, ip_forward posture, ceralive-share.service REQ-USB-020..026 and the firewall-backend pin
+tests/ingest-alias.bats	bats	unit	default-bats	saved ingest address: validation, rendered DNAT table and gateway config, carrier and gateway unit contract, installer wiring
 tests/dtb-prune-contract.bats	bats	unit	default-bats	board-only DTB trim in both locations on both kernel paths
 tests/x86-raucb-bundle.bats	bats	integration	default-bats	signed x86 RAUC bundle assembly
 tests/packaging-hygiene.bats	bats	unit	default-bats	absence guards for removed seeds, wants, legacy references and the retired cls-fw kernel-extension mechanism
@@ -298,6 +299,7 @@ tests/modem-slot-uid-grouping.py	helper	support	invoked-by-suite	Slot Dell udev 
 tests/cellular-clat.bats	bats	unit	default-bats	RFC 7050, link lifecycle and image-owned service packaging
 tests/clat-test.py	helper	unit	invoked-by-suite	CLAT discovery and state regression tests
 tests/clat-netns.py	helper	privileged	opt-in	two synthetic cellular links, hotspot and real SRTLA through tayga
+tests/ingest-alias-netns.sh	helper	privileged	opt-in	saved ingest address in network namespaces: pinned MediaMTX, a phone uplink that owns the saved address, RTMP and SRT publishers
 tests/clat-nm-fixture.py	helper	privileged	invoked-by-suite	private NetworkManager D-Bus fixture for the CLAT network test
 tests/modem-usbspeed.bats	bats	unit	default-bats	RM520N USB 2 quirk: udev rule, oneshot template, install wiring
 tests/modem-port-hints.bats	bats	unit	default-bats	ModemManager port hints: rule content, install wiring, udevadm match against recorded modem compositions

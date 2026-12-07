@@ -378,6 +378,47 @@ setup_uplink_sharing_carrier() {
 }
 
 # ---------------------------------------------------------------------------
+# Saved-ingest-address CARRIER: lets a publisher that still has another
+# network's ingest URL saved (an address the board does not own, and a path
+# other than publish/live) reach the LAN ingest gateway unchanged. CeraUI is
+# the DECIDER, it writes /run/ceralive/ingest-alias.conf, and this pair is the
+# CARRIER, the same split as setup_uplink_sharing_carrier above.
+#
+# TWO artifacts:
+#   1. ceralive-ingest-alias           the tool: validates the file, loads the
+#                                      DNAT table, renders the gateway's config
+#                                      copy, and is the relay the gateway runs
+#   2. ceralive-ingest-alias.service   the oneshot CeraUI starts/reloads/stops
+#
+# The tool is ALSO what ceralive-rtmp-gateway.service runs as ExecStartPre, so
+# setup_rtmp_gateway's unit does not start without it; the tool-in-place check
+# lives in tests/ingest-alias.bats.
+#
+# NOT ENABLED, and no [Install] section, for the reason given above for
+# ceralive-share.service: the desired state lives on /run and is written at
+# runtime, so at boot there is nothing to apply.
+#
+# CERALIVE_RUNTIME_SRC must point at the runtime/ source dir. Test seams:
+#   INGEST_ALIAS_UNIT_DIR    systemd unit dir   (default /etc/systemd/system)
+#   INGEST_ALIAS_SBIN_DIR    tool install dir   (default /usr/local/sbin)
+# ---------------------------------------------------------------------------
+setup_ingest_alias() {
+  log "installing saved-ingest-address carrier (ceralive-ingest-alias.service: DNAT + gateway path for a saved ingest URL; NOT enabled, CeraUI drives it)"
+  local src="${CERALIVE_RUNTIME_SRC:-}/ingest-alias"
+  [[ -n "${CERALIVE_RUNTIME_SRC:-}" && -f "${src}/ceralive-ingest-alias.sh" ]] \
+    || die "ingest-alias tool not found: ${src}/ceralive-ingest-alias.sh (is \$SRCDIR/runtime mounted?)"
+  [[ -f "${src}/ceralive-ingest-alias.service" ]] \
+    || die "ingest-alias unit not found: ${src}/ceralive-ingest-alias.service"
+
+  local unit_dir="${INGEST_ALIAS_UNIT_DIR:-/etc/systemd/system}"
+  local sbin_dir="${INGEST_ALIAS_SBIN_DIR:-/usr/local/sbin}"
+
+  mkdir -p "${unit_dir}" "${sbin_dir}"
+  install -m 0755 "${src}/ceralive-ingest-alias.sh" "${sbin_dir}/ceralive-ingest-alias"
+  install -m 0644 "${src}/ceralive-ingest-alias.service" "${unit_dir}/ceralive-ingest-alias.service"
+}
+
+# ---------------------------------------------------------------------------
 # Router-dongle netns RETIREMENT (phase-C todo 39). This image installs no part
 # of that layer — no manager, no template unit, no udev claim rule, no NM
 # unmanaged-devices snippet — and a classified router dongle bonds through its
