@@ -82,6 +82,10 @@ authInternalUsers:
         path: publish/live
       - action: read
         path: publish/live
+# Saved-address aliases (ceralive-ingest-alias) are added below this marker in
+# the copy the gateway runs; the marker line itself is an ordinary comment. Keep
+# it EXACT, at column 0, directly after the last permission above.
+# @ceralive-ingest-alias:permissions@
 
 ###############################################
 # Paths — exactly one: publish/live (the cerastream contract path).
@@ -97,3 +101,6 @@ authInternalUsers:
 # still lints clean). Verified live on pinned v1.19.2 by a host publish->ffprobe-pull.
 paths:
   'publish/live':
+# Saved-address alias paths are added below this marker (see above). Keep it
+# EXACT, at column 0, as the LAST line of the paths map.
+# @ceralive-ingest-alias:paths@
