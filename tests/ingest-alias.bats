@@ -311,6 +311,24 @@ EOF
   grep -q "^  'live/stream-key':" "$RENDERED"
 }
 
+@test "gateway config: a gateway start renders the alias only while its table is loaded" {
+  # The kernel refused the ruleset, or apply has not run yet: the desired state
+  # is valid and the zone holds its address, but nothing rewrites the saved
+  # address. A gateway start then must not add the saved path on its own.
+  phone_conf
+  run env NFT_FAIL=-f "$TOOL" apply
+  [ "$status" -ne 0 ]
+  cmp "$GATEWAY_YML" "$RENDERED"
+  : >"$NFT_LOG"
+  run env NFT_FAIL=list "$TOOL" render-gateway
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not applied"* ]]
+  cmp "$GATEWAY_YML" "$RENDERED"
+  grep -qx 'list table ip ceralive_ingest_alias' "$NFT_LOG"
+  # It only looks: a gateway start never loads or deletes a table.
+  [ "$(wc -l <"$NFT_LOG")" -eq 1 ]
+}
+
 # --- (c) ruleset --------------------------------------------------------------
 
 @test "ruleset: the reference case renders exactly this table" {
@@ -324,14 +342,14 @@ EOF
     'delete table ip ceralive_ingest_alias' \
     '' \
     'table ip ceralive_ingest_alias {' \
-    $'\tchain unowned {' \
-    $'\t\ttype filter hook prerouting priority mangle + 1; policy accept;' \
-    $'\t\tiifname "ap0" ip daddr 172.20.10.1 tcp dport 1935 ct mark set ct mark and 0x000000ff' \
-    $'\t}' \
-    '' \
     $'\tchain prerouting {' \
     $'\t\ttype nat hook prerouting priority dstnat; policy accept;' \
     $'\t\tiifname "ap0" ip daddr 172.20.10.1 tcp dport 1935 counter dnat to 10.42.0.1:1935' \
+    $'\t}' \
+    '' \
+    $'\tchain unowned {' \
+    $'\t\ttype filter hook prerouting priority dstnat + 1; policy accept;' \
+    $'\t\tiifname "ap0" ct status dnat ct original ip daddr 172.20.10.1 meta l4proto tcp ct original proto-dst 1935 ct mark set ct mark and 0x000000ff' \
     $'\t}' \
     '' \
     $'\tchain forward {' \
@@ -400,8 +418,11 @@ EOF
   # the redirect's entry carries the address rewrite and must not go with them.
   # Sharing marks in the mangle hook, again for every packet of a flow that has
   # no reply yet, and the NAT chain only sees a flow's first packet. So the bits
-  # are cleared in a chain of their own right after sharing's, with one rule for
-  # every rewrite and the same match.
+  # are cleared in a chain of their own right after the rewrite, with one rule
+  # for every rewrite. Each matches by the connection: rewritten by this table
+  # (`ct status dnat`), and the zone, address, transport and port it had before.
+  # A flow to the same address that was being forwarded before the alias came
+  # up was never rewritten and keeps its mark.
   conf "zone ap0 10.42.0.1" \
     "endpoint rtmp 172.20.10.1 1935 live/stream-key" \
     "endpoint srt 10.70.0.1 9000 live/stream-key"
@@ -409,16 +430,21 @@ EOF
   [ "$status" -eq 0 ]
   local unowned
   unowned="$(sed -n '/^\tchain unowned {$/,/^\t}$/p' "$RULESET")"
-  [[ "$unowned" == *"type filter hook prerouting priority mangle + 1; policy accept;"* ]]
-  local line match count=0
+  [[ "$unowned" == *"type filter hook prerouting priority dstnat + 1; policy accept;"* ]]
+  local line zone addr l4 port count=0
   while IFS= read -r line; do
-    match="${line%% counter dnat to *}"
-    [[ "$unowned" == *"${match} ct mark set ct mark and 0x000000ff"* ]]
+    read -r _ zone _ _ addr l4 _ port _ <<<"$line"
+    [[ "$unowned" == *"iifname ${zone} ct status dnat ct original ip daddr ${addr} meta l4proto ${l4} ct original proto-dst ${port} ct mark set ct mark and 0x000000ff"* ]]
     [[ "$line" != *"ct mark"* ]]
     count=$((count + 1))
   done < <(grep 'dnat to' "$RULESET")
   [ "$count" -eq 2 ]
   [ "$(grep -c 'ct mark set' <<<"$unowned")" -eq 2 ]
+  # Never by the packet alone: that would also strip a forwarded flow.
+  [ "$(grep -c 'ct status dnat' <<<"$unowned")" -eq 2 ]
+  ! grep -q 'ip daddr .* dport .* ct mark set' "$RULESET"
+  # The rewrite comes first, so the status is set when the clear runs.
+  [ "$(grep -n 'chain prerouting' "$RULESET" | cut -d: -f1)" -lt "$(grep -n 'chain unowned' "$RULESET" | cut -d: -f1)" ]
 }
 
 @test "ruleset: the tool's ports and uplink classes are the ingest firewall's" {

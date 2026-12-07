@@ -147,21 +147,62 @@ ip rule add priority 110 fwmark "${SHARE_MARK}/0xffffff00" lookup 30001
 ip route add default via 172.20.10.1 dev up0 table 30001
 
 # The phone answers on the saved port itself, so "who got the connection" is
-# visible from the first bytes.
+# visible from the first bytes. It hangs up on anything a publisher sends, as
+# a phone without an ingest does; only a client that asks with "hold" stays
+# connected and gets every later line acknowledged.
 in_ns "${PHONE}" python3 -c '
 import selectors, socket
 sel = selectors.DefaultSelector()
 for port in (1935, 8080):
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", port)); s.listen(16); sel.register(s, selectors.EVENT_READ)
+listeners = set(sel.get_map().keys())
+held = set()
 while True:
     for key, _ in sel.select():
-        c, _ = key.fileobj.accept()
-        try: c.sendall(b"PHONE\n")
-        except OSError: pass
-        c.close()
+        if key.fd in listeners:
+            c, _ = key.fileobj.accept()
+            try: c.sendall(b"PHONE\n")
+            except OSError: c.close(); continue
+            sel.register(c, selectors.EVENT_READ)
+            continue
+        c = key.fileobj
+        try: data = c.recv(64)
+        except OSError: data = b""
+        if data and c in held:
+            try: c.sendall(b"ACK " + data)
+            except OSError: data = b""
+        elif data == b"hold\n":
+            held.add(c)
+        else:
+            data = b""
+        if not data:
+            held.discard(c); sel.unregister(c); c.close()
 ' &
 PIDS+=("$!")
+
+# A client connection to the phone on the saved address and port that is opened
+# before the alias exists and stays open: hold_open sends one line whenever
+# <dir>/send appears and writes the answer to <dir>/answer.
+hold_open() { # hold_open <ns> <host> <port> <source-port> <dir>
+  in_ns "$1" python3 -c '
+import os, socket, sys, time
+host, port, sport, d = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+s = socket.socket(); s.bind(("0.0.0.0", sport)); s.settimeout(3)
+s.connect((host, port)); first = s.recv(16); s.sendall(b"hold\n")
+open(os.path.join(d, "first"), "wb").write(first)
+while True:
+    if os.path.exists(os.path.join(d, "send")):
+        os.unlink(os.path.join(d, "send"))
+        try:
+            s.sendall(b"still here\n"); answer = s.recv(64)
+        except OSError:
+            answer = b"NONE"
+        open(os.path.join(d, "answer"), "wb").write(answer)
+    time.sleep(0.1)
+' "$2" "$3" "$4" "$5" &
+  PIDS+=("$!")
+}
 
 who_answers() { # who_answers <ns-pid|self> <host> <port> -> PHONE, OTHER or NONE
   local where="$1" code
@@ -226,6 +267,12 @@ check "camera reaches the phone on the saved address" \
   test "$(who_answers "${CAM}" "${SAVED}" 1935)" = "PHONE"
 publish_rtmp "${CAM}" "rtmp://${SAVED}:1935/live/${KEY}" 2 "${WORK}/pub-before.log"
 check "nothing arrives on the fixed path" test -z "$(streams "${FIXED_RTMP}")"
+# A camera connection to the phone that is still open when the alias comes up.
+mkdir -p "${WORK}/held"
+hold_open "${CAM}" "${SAVED}" 1935 40124 "${WORK}/held"
+sleep 1
+check "a held camera connection to the phone is open before the alias" \
+  test "$(cat "${WORK}/held/first" 2>/dev/null)" = "PHONE"
 
 echo "== 2. apply while a direct publisher is live"
 publish_rtmp "${CAM}" "rtmp://10.42.0.1:1935/publish/live" 12 "${WORK}/pub-direct.log" &
@@ -255,6 +302,16 @@ check "the camera now gets the gateway on the saved address" \
   test "$(who_answers "${CAM}" "${SAVED}" 1935)" = "OTHER"
 check "other ports of the saved address still go to the phone" \
   test "$(who_answers "${CAM}" "${SAVED}" 8080)" = "PHONE"
+# The connection that was open before the alias was never rewritten. It is
+# sharing's flow: it keeps its mark, and with it its route out the uplink.
+: >"${WORK}/held/send"
+sleep 1
+check "the connection opened before the alias still reaches the phone" \
+  test "$(cat "${WORK}/held/answer" 2>/dev/null)" = "ACK still here"
+FLOW="$(conntrack -L -p tcp --orig-dst "${SAVED}" --orig-port-dst 1935 --orig-port-src 40124 2>/dev/null)"
+note "conntrack: ${FLOW}"
+case "${FLOW}" in *"src=${SAVED} dst=172.20.10.2 sport=1935"*) pass "it is still forwarded to the phone, not rewritten" ;; *) fail "it is still forwarded to the phone, not rewritten" ;; esac
+case "${FLOW}" in *"mark=$((SHARE_MARK)) "*) pass "and it keeps its sharing mark" ;; *) fail "and it keeps its sharing mark" ;; esac
 
 echo "== 4. RTMP with the saved URL, read on the fixed loopback path"
 publish_rtmp "${CAM}" "rtmp://${SAVED}:1935/live/${KEY}" 45 "${WORK}/pub-alias.log" &

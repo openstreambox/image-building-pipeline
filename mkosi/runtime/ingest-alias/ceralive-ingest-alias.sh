@@ -98,9 +98,10 @@ MARK_PATHS="# @ceralive-ingest-alias:paths@"
 # carries the address rewrite, and losing it mid-stream would break the
 # publisher's connection. Keeping only the unowned low byte takes the flow out
 # of that bookkeeping. Sharing marks in the mangle hook and does so again for
-# every packet of a flow that has no reply yet, so the bits are cleared in a
-# chain right after that hook, for every packet, not once in the NAT rule
-# (which only ever sees a flow's first packet).
+# every packet of a flow that has no reply yet, so the bits are cleared for
+# every packet, in a chain right after the rewrite, not once in the NAT rule
+# (which only ever sees a flow's first packet). Only flows this table rewrote
+# are touched; see render_matches.
 UNOWNED_MARK_MASK="0x000000ff"
 
 MAX_ZONES=4
@@ -248,15 +249,18 @@ paths_wanted() {
 
 # --- ruleset ----------------------------------------------------------------
 
-# render_matches <unowned|prerouting>: one chain with one rule per zone and
-# distinct saved address, port and transport. Both chains match the packet as
-# the publisher sent it: the mangle-side chain runs before the rewrite, and the
-# NAT chain is the rewrite.
+# render_matches <prerouting|unowned>: one chain with one rule per zone and
+# distinct saved address, port and transport. The NAT chain matches the packet
+# as the publisher sent it and is the rewrite. The filter chain runs right
+# after it and matches by the connection: only a flow this table rewrote
+# (`ct status dnat`), by the destination it had before the rewrite. A flow to
+# the same address and port that was already being forwarded when the alias
+# came up was never rewritten, so it keeps its mark and its uplink.
 render_matches() {
   local chain="$1" zi ei proto l4 target seen prior
   printf '\tchain %s {\n' "${chain}"
   if [[ "${chain}" == "unowned" ]]; then
-    printf '\t\ttype filter hook prerouting priority mangle + 1; policy accept;\n'
+    printf '\t\ttype filter hook prerouting priority dstnat + 1; policy accept;\n'
   else
     printf '\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
   fi
@@ -276,12 +280,12 @@ render_matches() {
       else
         l4="udp"; target="${GATEWAY_SRT_PORT}"
       fi
-      printf '\t\tiifname "%s" ip daddr %s %s dport %s ' \
-        "${ZONE_IFNAMES[zi]}" "${EP_ADDRS[ei]}" "${l4}" "${EP_PORTS[ei]}"
       if [[ "${chain}" == "unowned" ]]; then
-        printf 'ct mark set ct mark and %s\n' "${UNOWNED_MARK_MASK}"
+        printf '\t\tiifname "%s" ct status dnat ct original ip daddr %s meta l4proto %s ct original proto-dst %s ct mark set ct mark and %s\n' \
+          "${ZONE_IFNAMES[zi]}" "${EP_ADDRS[ei]}" "${l4}" "${EP_PORTS[ei]}" "${UNOWNED_MARK_MASK}"
       else
-        printf 'counter dnat to %s:%s\n' "${ZONE_ADDRS[zi]}" "${target}"
+        printf '\t\tiifname "%s" ip daddr %s %s dport %s counter dnat to %s:%s\n' \
+          "${ZONE_IFNAMES[zi]}" "${EP_ADDRS[ei]}" "${l4}" "${EP_PORTS[ei]}" "${ZONE_ADDRS[zi]}" "${target}"
       fi
     done
   done
@@ -303,8 +307,8 @@ render_ruleset() {
   printf 'table %s %s\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
   printf 'delete table %s %s\n\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
   printf 'table %s %s {\n' "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}"
-  render_matches unowned
   render_matches prerouting
+  render_matches unowned
   printf '\tchain forward {\n'
   printf '\t\ttype filter hook forward priority filter; policy accept;\n'
   for zi in "${!ZONE_IFNAMES[@]}"; do
@@ -315,6 +319,11 @@ render_ruleset() {
   done
   printf '\t}\n'
   printf '}\n'
+}
+
+# Whether the kernel holds our table: the address half of the alias is live.
+table_loaded() {
+  "${NFT_BIN}" list table "${ALIAS_TABLE_FAMILY}" "${ALIAS_TABLE_NAME}" >/dev/null 2>&1
 }
 
 delete_table() {
@@ -480,17 +489,21 @@ cmd_apply() {
 
 cmd_render_gateway() {
   local with_alias=0
-  # The same gate as `apply`: the gateway only learns a saved path while the
-  # desired state is one `apply` would load. A state it refused (an invalid
-  # line, a zone that does not hold its address) must not come back through a
-  # gateway restart.
+  # The same gate as `apply`, and only while its table is loaded: the gateway
+  # learns a saved path while the alias is actually applied. A state `apply`
+  # refused (an invalid line, a zone that does not hold its address, a ruleset
+  # the kernel would not load) must not come back through a gateway restart.
+  # A gateway that starts before the first `apply` gets the plain config, and
+  # `apply` then renders the paths itself.
   if ! parse_conf; then
     warn "ignoring ${ALIAS_CONF}: ${PARSE_ERROR}"
   elif paths_wanted; then
-    if zone_addresses_present; then
-      with_alias=1
-    else
+    if ! zone_addresses_present; then
       warn "ignoring ${ALIAS_CONF}: ${PARSE_ERROR}"
+    elif ! table_loaded; then
+      log "the alias is not applied: starting with the plain config"
+    else
+      with_alias=1
     fi
   fi
   if ! publish_gateway "${with_alias}"; then

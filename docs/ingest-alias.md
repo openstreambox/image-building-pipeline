@@ -38,8 +38,9 @@ saved path of `publish/live` is allowed and means "address and port only": the
 rule is loaded and the gateway config is left alone.
 
 A zone is whatever CeraUI's uplink sharing treats as a client zone: a hotspot
-or a wired port set to share. The tool checks the name class and that the
-interface holds the recorded address, nothing more. A redirect on a zone opens
+or a wired port set to share. A wired port counts from the moment its shared
+role is saved, as it does for uplink sharing. The tool checks the name class
+and that the interface holds the recorded address, nothing more. A redirect on a zone opens
 nothing the gateway does not already offer on that interface, because the
 ingest firewall lets the gateway's two ports in on every interface that can be
 a zone.
@@ -53,14 +54,14 @@ gateway's own listener:
 
 ```
 table ip ceralive_ingest_alias {
-	chain unowned {
-		type filter hook prerouting priority mangle + 1; policy accept;
-		iifname "wlan0" ip daddr 172.20.10.1 tcp dport 1935 ct mark set ct mark and 0x000000ff
-	}
-
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		iifname "wlan0" ip daddr 172.20.10.1 tcp dport 1935 counter dnat to 10.42.0.1:1935
+	}
+
+	chain unowned {
+		type filter hook prerouting priority dstnat + 1; policy accept;
+		iifname "wlan0" ct status dnat ct original ip daddr 172.20.10.1 meta l4proto tcp ct original proto-dst 1935 ct mark set ct mark and 0x000000ff
 	}
 
 	chain forward {
@@ -82,14 +83,19 @@ table ip ceralive_ingest_alias {
   packet from a zone, addressed to that zone's own recorded address and being
   forwarded, can only be a stale rewrite, so it is dropped instead of being
   routed out an uplink.
-- The `unowned` chain takes the flow out of uplink sharing's bookkeeping.
-  Sharing marks each new client flow with the uplink it picked and deletes
-  conntrack entries by that mark when an uplink drops out. The redirect's entry
-  carries the address rewrite, and losing it would break a running publish.
-  Sharing marks in the mangle hook and repeats that for every packet of a flow
-  that has no reply yet, while a NAT chain only sees a flow's first packet. So
-  the bits are cleared in a chain of their own, right after sharing's hook,
-  with the same match as the rewrite.
+- The `unowned` chain takes a rewritten flow out of uplink sharing's
+  bookkeeping. Sharing marks each new client flow with the uplink it picked and
+  deletes conntrack entries by that mark when an uplink drops out. The
+  redirect's entry carries the address rewrite, and losing it would break a
+  running publish. Sharing marks in the mangle hook and repeats that for every
+  packet of a flow that has no reply yet, while a NAT chain only sees a flow's
+  first packet. So the bits are cleared in a filter chain of their own, right
+  after the rewrite.
+- That chain matches the connection, not the packet: `ct status dnat` and the
+  original destination. A connection to the saved address that was open before
+  the alias came up was never rewritten. It is still forwarded to the phone,
+  it is sharing's flow, and it keeps its mark and with it its route out the
+  uplink.
 - The table is `ip ceralive_ingest_alias`, disjoint from `inet
   ceralive_ingest_fw` and `inet ceralive_share`. The ingest firewall still
   drops both ingest ports on WAN-class interfaces; a zone cannot be one.
@@ -146,7 +152,7 @@ rewritten.
 | Command | When | Effect |
 |---|---|---|
 | `apply` | unit start and reload | validate, check the zone addresses, `nft -c -f`, refresh the gateway config, `nft -f`; any failure withdraws the alias and fails |
-| `render-gateway` | gateway `ExecStartPre` | write the gateway config; a desired state `apply` would refuse (an invalid line, a zone without its address) falls back to the plain config and never blocks the gateway |
+| `render-gateway` | gateway `ExecStartPre` | write the gateway config; the saved paths are added only while the alias table is loaded. A desired state `apply` would refuse (an invalid line, a zone without its address) or did not load falls back to the plain config and never blocks the gateway |
 | `teardown` | unit stop | delete the table, restore the plain gateway config |
 | `relay` | MediaMTX `runOnReady` | copy `$MTX_PATH` into `publish/live` |
 
@@ -204,7 +210,9 @@ writes the file again.
   saved URL and reads the fixed loopback path, and checks that the device's own
   traffic to the saved address still reaches the phone, that a running direct
   publish survives the config reload, that the flow survives a sharing mark
-  flush and an unanswered flow is not marked again, that the newest of two
+  flush and an unanswered flow is not marked again, that a connection to the
+  phone opened before the alias stays forwarded and keeps its mark, that the
+  newest of two
   publishers gets the input, that every name shape the tool accepts loads in
   MediaMTX and a dot segment never reaches it, that a changed hotspot address
   fails closed and that teardown restores the plain state.
