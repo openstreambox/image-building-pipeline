@@ -163,8 +163,11 @@ import json, os, re, resource, stat, subprocess, sys
 
 SETTLED, NO_PASSWORD, NOT_PUT, CANNOT_TELL = 0, 10, 11, 12
 # What passwd writes for yescrypt: parameters as crypt_gensalt makes them for
-# every cost factor, a 22-character salt, a 43-character hash. ASCII only.
-ENTRY = re.compile(r"\$y\$j[5-9A-F]T\$[./A-Za-z0-9]{22}\$[./A-Za-z0-9]{43}", re.ASCII)
+# its eleven cost factors (j75 and j85 for 1 and 2, j7T to jFT for 3 to 11; 5,
+# j9T, is the default), a 22-character salt, a 43-character hash. ASCII only.
+ENTRY = re.compile(
+    r"\$y\$j(?:[78]5|[7-9A-F]T)\$[./A-Za-z0-9]{22}\$[./A-Za-z0-9]{43}", re.ASCII
+)
 ENTRY_MAX = 73
 SETTINGS_MAX = 8 * 1024 * 1024  # the backend's own bound for this file
 config, user = sys.argv[1], sys.argv[2]

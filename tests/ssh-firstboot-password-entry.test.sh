@@ -514,7 +514,9 @@ settings_with "${NOW}"; iconv -f UTF-8 -t UTF-16 "${CONFIG}" >"${CONFIG}.wide"; 
                                                                         no_password_case "settings that are not UTF-8"
 # An entry that is not exactly one yescrypt entry is not put on.
 with_entry "\"${NOW/j9T/j9U}\"";                                        no_password_case "yescrypt entry with parameters passwd never writes"
-with_entry "\"${NOW/j9T/jGT}\"";                                        no_password_case "yescrypt entry with a cost passwd never writes"
+for never in jGT j6T j5T j95 j65 j7U; do
+  with_entry "\"${NOW/j9T/${never}}\"";                                 no_password_case "yescrypt entry with a cost passwd never writes (${never})"
+done
 with_entry "\"${NOW/Test./Test}\"";                                     no_password_case "yescrypt entry with a short salt"
 with_entry "\"${NOW/Test./Test..}\"";                                   no_password_case "yescrypt entry with a long salt"
 with_entry "\"${NOW/j9T/j\u0669T}\"";                                   no_password_case "entry with a digit that is not ASCII"
@@ -545,8 +547,11 @@ with_password_case() { # label
 }
 settings_with "${NOW}";                                                 with_password_case "settings as the backend writes them"
 settings "{ \"max_br\": 5000, \"ssh_pass_hash\": \"${NOW}\", \"ssh_pass\": \"${PASSWORD}\" }"; with_password_case "settings with spaces and the other order"
-with_entry "\"${NOW/j9T/jBT}\""; set_slot A "${OLD}"; boot A data guard
-is "entry made with another cost factor: not put onto the slot" "$(calls "${PUT_CALL}")" 1
+# Every cost factor passwd can be set to (1 to 11) is an entry of this image.
+for cost in j75 j85 j7T j8T jAT jBT jCT jDT jET jFT; do
+  with_entry "\"${NOW/j9T/${cost}}\""; set_slot A "${OLD}"; boot A data guard
+  is "entry made with another cost factor (${cost}): not put onto the slot" "$(calls "${PUT_CALL}")" 1
+done
 settings_with "${NOW}"
 
 # --- 10: settings nobody can vouch for ---------------------------------------------

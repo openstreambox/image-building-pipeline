@@ -127,10 +127,11 @@ without a password, so the script takes no entry from such a file either.
 
 **Which entry is put on.** Only one that is exactly what this image's `passwd`
 writes: yescrypt, 73 characters, `$y$`, the cost parameters (`j9T` as shipped;
-`j5T` to `jFT` are the other costs `passwd` can be set to), a salt of 22
-characters and a hash of 43, in the characters `./0-9A-Za-z`. Nothing stands in
-front of the `$y$` (so never a lock mark `!` or `*`) and nothing behind the
-hash, and the entry counts only together with a non-empty `ssh_pass`.
+`j75`, `j85`, `j7T`, `j8T` and `jAT` to `jFT` for the ten other cost factors
+`passwd` can be set to), a salt of 22 characters and a hash of 43, in the
+characters `./0-9A-Za-z`. Nothing stands in front of the `$y$` (so never a lock
+mark `!` or `*`) and nothing behind the hash, and the entry counts only
+together with a non-empty `ssh_pass`.
 
 Two checks in the last layer of the image build, after every package is
 installed, keep image and script together. `assert_ssh_password_scheme` stops
