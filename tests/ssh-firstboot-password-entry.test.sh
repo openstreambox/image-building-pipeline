@@ -28,19 +28,23 @@
 #           both get the settings' entry before sshd;
 #        4. a password that was set and not saved does not survive a boot;
 #        5. a second guard run in one boot never touches the account again;
-#        6. no data partition: the slot's entry stays, password login is off,
-#           and the guard fails if sshd would still take passwords;
+#        6. no data partition, whatever /etc/fstab says: the slot's entry stays,
+#           password login is off, and the guard fails if sshd would still take
+#           passwords;
 #        7. a step that fails: locked; if the lock fails too, password login off;
 #        8. a lab debug image keeps its injected password;
 #        9. the settings decide: every shape without a non-empty `ssh_pass` and
-#           a well-formed `ssh_pass_hash` means "no password until the backend
-#           sets one";
-#       10. settings nobody can vouch for (a link, group- or world-writable, not
-#           a plain file, no python): the slot's entry stays, password login is off;
-#       11. the password-expired mark is never put on a password the backend set;
+#           a well-formed `ssh_pass_hash`, and every file the backend itself
+#           would refuse, means "no password until the backend sets one";
+#       10. settings nobody can vouch for (a link, another owner, group- or
+#           world-writable, not a plain file, no python): the slot's entry
+#           stays, password login is off;
+#       11. the password-expired mark is only ever put on a locked account;
 #       12. started with tracing on, the guard traces nothing after its first line;
 #       13. no entry and no password appears in anything the guard prints.
 #   The entries and the password below are made up for this test. None is real.
+#   CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT=required (CI) turns the skip of
+#   Part B on a host without rootless namespaces into a failure.
 #
 # shellcheck disable=SC2016
 
@@ -90,29 +94,70 @@ grep -Eq '^Include /run/ceralive-ssh/sshd_config\.d/\*\.conf$' "${INCLUDE_CONF}"
 grep -Fq '"${src}/ceralive-sshd-runtime.conf" /etc/ssh/sshd_config.d/00-ceralive-runtime.conf' "${POSTINST}" \
   || fail "the image no longer installs the /run include as sshd's FIRST drop-in (00-): a later file could switch password login back on"
 
-# The image's own passwd must write the one scheme the guard accepts.
-grep -Eq '^[[:space:]]*assert_ssh_password_scheme[[:space:]]*$' "${POSTINST}" \
-  || fail "the image build no longer checks that passwd writes the scheme the guard accepts"
-scheme_check() { bash -c 'set -euo pipefail; source "$1"; assert_ssh_password_scheme "$2"' _ "${POSTINST}" "$1" >/dev/null 2>&1; }
-printf 'password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt\npassword\trequisite\tpam_deny.so\n' >"${TMP}/pam-yescrypt"
-printf 'password\t[success=1 default=ignore]\tpam_unix.so obscure sha512\n' >"${TMP}/pam-sha512"
-printf '# password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt\npassword\t[success=1 default=ignore]\tpam_unix.so obscure\n' >"${TMP}/pam-comment"
-scheme_check "${TMP}/pam-yescrypt" || fail "build check: a password stack that writes yescrypt was refused"
-scheme_check "${TMP}/pam-sha512" && fail "build check: a password stack that writes sha512 passed, and the guard would lock that image's account at every boot"
-scheme_check "${TMP}/pam-comment" && fail "build check: a commented-out yescrypt line passed"
-scheme_check "${TMP}/pam-missing" && fail "build check: a missing PAM file passed"
+# One read: the settings path is handed to python once, and python opens it once.
+[[ "$(grep -c 'BACKEND_CONFIG' "${FIRSTBOOT_SH}")" == 2 ]] \
+  || fail "ceralive-ssh-firstboot.sh uses the settings path in more than one place: both fields must come from one read"
+py_config_lines="$(awk "/<<'PY'/ { py = 1; next } /^PY\$/ { py = 0 } py" "${FIRSTBOOT_SH}" | grep -cw 'config' || true)"
+[[ "${py_config_lines}" == 2 ]] \
+  || fail "the guard's python names the settings path on ${py_config_lines} lines, not on its argument line and its one open"
+grep -Fq 'resource.setrlimit(resource.RLIMIT_CORE, (0, 0))' "${FIRSTBOOT_SH}" \
+  || fail "the process that holds the entry may leave a core file"
+grep -qx 'LimitCORE=0' "${RUNTIME}/ceralive-ssh-firstboot.service" \
+  || fail "ceralive-ssh-firstboot.service may leave a core file of the guard"
 
-# The packaged backend must still name both fields the guard reads. The fixtures
-# are in the form the compiled backend carries its settings schema.
-grep -Eq '^[[:space:]]*assert_backend_ssh_settings[[:space:]]*$' "${APP_POSTINST}" \
+# The runs in Part B are the only place the unmodified guard is exercised. CI
+# must not be able to skip them quietly.
+CI_WORKFLOW="${PIPELINE_DIR}/.github/workflows/v2-ci.yml"
+grep -qsE '^[[:space:]]*CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT=required([[:space:]]|\\|$)' "${CI_WORKFLOW}" \
+  || fail "CI no longer requires the guard's namespace runs (CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT=required in v2-ci.yml)"
+
+# Both build checks run in the image's last layer. They are called from where the
+# backend is installed and from the layer's main, and each stops the build.
+in_function() { # function, line pattern
+  awk -v fn="$1" '$0 ~ "^" fn "\\(\\) *\\{" { on = 1; next } on && /^}/ { on = 0 } on' "${APP_POSTINST}" | grep -Eq "$2"
+}
+in_function main '^[[:space:]]*assert_ssh_password_scheme[[:space:]]*$' \
+  || fail "the image build no longer checks that passwd writes the scheme the guard accepts"
+in_function install_first_party_apps '^[[:space:]]*assert_backend_ssh_settings[[:space:]]*$' \
   || fail "the image build no longer checks the packaged backend for the two settings fields the guard reads"
-names_check() { bash -c 'set -euo pipefail; source "$1"; backend_names_ssh_settings "$2"' _ "${APP_POSTINST}" "$1" >/dev/null 2>&1; }
-printf '\0\1x({password_hash:b().optional(),ssh_pass:b().optional(),ssh_pass_hash:b().optional(),ssh_persistent:U().optional()})\0' >"${TMP}/backend-ok"
-printf '\0\1x({password_hash:b().optional(),ssh_pass:b().optional(),ssh_pass_entry:b().optional()})\0' >"${TMP}/backend-no-hash"
-printf '\0\1x({password_hash:b().optional(),ssh_password:b().optional(),ssh_pass_hash:b().optional()})\0' >"${TMP}/backend-no-pass"
-names_check "${TMP}/backend-ok" || fail "build check: a backend that names ssh_pass and ssh_pass_hash was refused"
-names_check "${TMP}/backend-no-hash" && fail "build check: a backend without ssh_pass_hash passed"
-names_check "${TMP}/backend-no-pass" && fail "build check: a backend without ssh_pass passed"
+app_check() { bash -c 'set -euo pipefail; source "$1"; shift; "$@"' _ "${APP_POSTINST}" "$@" >/dev/null 2>&1; }
+
+# The image's own passwd must write the one scheme the guard accepts.
+pam_line() { printf 'password\t[success=1 default=ignore]\tpam_unix.so %s\n' "$1"; }
+{ printf '# The "yescrypt" option enables hashed passwords using yescrypt\n'; pam_line 'obscure use_authtok try_first_pass yescrypt'; printf 'password\trequisite\tpam_deny.so\n'; } >"${TMP}/pam-yescrypt"
+pam_line 'obscure sha512' >"${TMP}/pam-sha512"
+{ printf '# '; pam_line 'obscure yescrypt'; pam_line 'obscure'; } >"${TMP}/pam-commented-out"
+pam_line 'obscure sha512 # was: yescrypt' >"${TMP}/pam-trailing-comment"
+pam_line 'obscure # yescrypt' >"${TMP}/pam-comment-only"
+{ pam_line 'obscure yescrypt yescrypt'; pam_line 'obscure'; } >"${TMP}/pam-named-twice"
+pam_line 'obscure yescrypt sha512' >"${TMP}/pam-two-schemes"
+{ pam_line 'obscure yescrypt'; pam_line 'obscure'; } >"${TMP}/pam-second-line"
+printf 'password\trequired\tpam_permit.so yescrypt\n' >"${TMP}/pam-other-module"
+app_check assert_ssh_password_scheme "${TMP}/pam-yescrypt" || fail "build check: a password stack that writes yescrypt was refused"
+for bad in sha512 commented-out trailing-comment comment-only named-twice two-schemes second-line other-module missing; do
+  app_check assert_ssh_password_scheme "${TMP}/pam-${bad}" \
+    && fail "build check: a password stack that does not only write yescrypt passed (${bad}), and the guard would lock that image's account at every boot"
+done
+
+# The packaged backend must still hold both fields in its settings schema. The
+# fixtures are in the form the compiled backend carries that schema, and the
+# check is run as the build runs it, against a root with the backend in place.
+backend_root() { # name, content
+  mkdir -p "${TMP}/backend-$1/usr/local/bin"
+  printf '\0\1%s\0' "$2" >"${TMP}/backend-$1/usr/local/bin/ceralive"
+}
+LABELS='let{password_hash:n,ssh_pass_hash:t,ssh_pass:r}=e;const k=["ssh_pass","ssh_pass_hash","password_hash"];'
+backend_root ok "${LABELS}x({password_hash:b().optional(),ssh_pass:b().optional(),ssh_pass_hash:b().optional(),ssh_persistent:U().optional()})"
+backend_root hash-renamed "${LABELS}x({password_hash:b().optional(),ssh_pass:b().optional(),ssh_pass_entry:b().optional()})"
+backend_root pass-renamed "${LABELS}x({password_hash:b().optional(),ssh_password:b().optional(),ssh_pass_hash:b().optional()})"
+backend_root hash-nested "${LABELS}x({ssh_pass:b().optional(),ssh:y({ssh_pass_hash:b().optional()})})"
+backend_root labels-only "${LABELS}"
+mkdir -p "${TMP}/backend-absent"
+app_check assert_backend_ssh_settings "${TMP}/backend-ok" || fail "build check: a backend whose settings hold ssh_pass and ssh_pass_hash was refused"
+for bad in hash-renamed pass-renamed hash-nested labels-only absent; do
+  app_check assert_backend_ssh_settings "${TMP}/backend-${bad}" \
+    && fail "build check: a backend whose settings do not hold both fields passed (${bad})"
+done
 # With CERAUI_DIR set, also read both names in the backend's source.
 if [[ -n "${CERAUI_DIR:-}" ]]; then
   for field in ssh_pass ssh_pass_hash; do
@@ -124,12 +169,14 @@ if [[ -n "${CERAUI_DIR:-}" ]]; then
   echo "ssh-firstboot-password-entry: settings contract also checked against CERAUI_DIR"
 fi
 
-echo "ssh-firstboot-password-entry: Part A static contract OK (password step at line ${step_line}, before the /etc writes at line ${dropin_line}; both build checks)"
+echo "ssh-firstboot-password-entry: Part A static contract OK (password step at line ${step_line}, before the /etc writes at line ${dropin_line}; one read; both build checks)"
 
 # ---------------------------------------------------------------------------
 # Part B: the real script in a rootless user+mount namespace (best effort)
 # ---------------------------------------------------------------------------
 if ! unshare -rm --map-root-user true 2>/dev/null; then
+  [[ "${CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT:-skip}" != required ]] \
+    || fail "rootless user+mount namespaces are unavailable and CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT=required: the guard was not run"
   echo "ssh-firstboot-password-entry: rootless user+mount namespaces unavailable, skipping Part B (static contract enforced)"
   echo "ssh-firstboot-password-entry regression: PASS (static only)"
   exit 0
@@ -145,7 +192,7 @@ mkdir -p "${BIN}" "${TMP}/home" "${TMP}/root-home" "${TMP}/etc-keep" "${TMP}/dat
 # Made-up entries in the form the image's passwd writes (yescrypt). OLD is what a
 # stale slot holds, NOW is the entry in the backend's settings, NEXT is one set
 # later in a boot. PASSWORD stands for the password the backend shows.
-entry() { printf '$y$j9T$MadeUpSaltForThisTest$%s' "$(printf '%-43s' "$1" | tr ' ' 'x')"; }
+entry() { printf '$y$j9T$MadeUpSaltForThisTest.$%s' "$(printf '%-43s' "$1" | tr ' ' 'x')"; }
 OLD="$(entry EntryForThisTestOnlyOLD)"
 NOW="$(entry EntryForThisTestOnlyNOW)"
 NEXT="$(entry EntryForThisTestOnlyNEXT)"
@@ -167,6 +214,7 @@ cat >"${BIN}/chpasswd" <<STUB
 printf 'chpasswd %s\n' "\$*" >>"${CALLS}"
 { ${OFF_NOTE}; } >>"${CALLS}"
 [ -z "\${STUB_FAIL_CHPASSWD:-}" ] || exit 1
+[ -z "\${STUB_HANG_CHPASSWD:-}" ] || exec sleep 1000
 IFS=: read -r user entry
 [ -n "\${STUB_CHPASSWD_NO_CHANGE:-}" ] || printf '%s\n' "\$entry" | set-entry "\$user"
 STUB
@@ -371,11 +419,20 @@ else
   STUB_SSHD_KBD_ON=1 boot A nodata guard
   [[ "$(guard_rc)" != 0 ]] \
     || fail "password login must be off but sshd would still ask for one keyboard-interactively, and the guard did not fail"
-  # An image that never had a data partition is left as it was before this change.
+  # The same when /etc/fstab does not name the partition (emptied, edited): every
+  # image has one, and without it the backend's settings are out of reach.
   boot A nofstab guard
-  is "image without a data partition: the guard failed" "$(guard_rc)" 0
-  is "image without a data partition: the account was changed" "$(slot_entry A)" "${OLD}"
-  is "image without a data partition: password login over SSH was switched off" "$(password_login)" on
+  is "no data partition and no fstab line: the guard failed" "$(guard_rc)" 0
+  is "no data partition and no fstab line: the account was changed" "$(slot_entry A)" "${OLD}"
+  is "no data partition and no fstab line: the account was touched" "$(calls '^(usermod|chpasswd|chage) ')" 0
+  is "no data partition and no fstab line: password login over SSH stayed on with an entry nobody can vouch for" "$(password_login)" off
+  # A locked account on such a boot gets no mark either: the once-per-card flag
+  # is out of reach with the partition.
+  set_slot A '!'
+  boot A nodata guard
+  is "no data partition, locked account: the guard failed" "$(guard_rc)" 0
+  is "no data partition, locked account: the account was touched" "$(calls '^(usermod|chpasswd|chage) ')" 0
+  is "no data partition, locked account: password login over SSH stayed on" "$(password_login)" off
 fi
 
 # --- 7: the step itself fails ----------------------------------------------------
@@ -391,6 +448,11 @@ is "failing chpasswd: password login over SSH was not off while the step ran" "$
 set_slot B "${OLD}"
 STUB_CHPASSWD_NO_CHANGE=1 boot B data guard
 is "chpasswd without effect: the slot's older entry was left in place" "$(slot_entry B)" '!'
+# chpasswd does not come back: the guard gives it 30 s, then locks.
+set_slot B "${OLD}"
+STUB_HANG_CHPASSWD=1 boot B data guard-traced
+is "chpasswd that does not come back: the guard failed too" "$(guard_rc)" 0
+is "chpasswd that does not come back: the slot's older entry was left in place" "$(slot_entry B)" '!'
 # The lock fails too: the slot's older entry is still there, so password login
 # over SSH is off for the boot.
 set_slot B "${OLD}"
@@ -441,7 +503,21 @@ settings "{\"relay\":{\"ssh_pass\":\"${PASSWORD}\",\"ssh_pass_hash\":\"${NOW}\"}
 settings "{\"ssh_pass\":\"${PASSWORD}\",\"ssh_pass_hash\":\"${NOW}\"";  no_password_case "settings file cut short"
 settings "[\"ssh_pass\",\"${PASSWORD}\",\"ssh_pass_hash\",\"${NOW}\"]"; no_password_case "settings file that is not an object"
 : >"${CONFIG}"; chmod 0600 "${CONFIG}";                                 no_password_case "empty settings file"
+# A file the backend itself refuses (it starts over without it) holds no password.
+settings "{\"ssh_pass\":\"${PASSWORD}\",\"ssh_pass_hash\":\"${OLD}\",\"ssh_pass_hash\":\"${NOW}\"}"; no_password_case "entry named twice"
+settings "{\"ssh_pass\":\"\",\"ssh_pass\":\"${PASSWORD}\",\"ssh_pass_hash\":\"${NOW}\"}"; no_password_case "password named twice"
+settings "{\"relay\":{\"id\":1,\"id\":2},\"ssh_pass\":\"${PASSWORD}\",\"ssh_pass_hash\":\"${NOW}\"}"; no_password_case "a member named twice elsewhere"
+settings "{\"max_br\":NaN,\"ssh_pass\":\"${PASSWORD}\",\"ssh_pass_hash\":\"${NOW}\"}"; no_password_case "a value JSON does not have"
+settings_with "${NOW}"; printf '\357\273\277%s' "$(cat "${CONFIG}")" >"${CONFIG}.bom"; mv "${CONFIG}.bom" "${CONFIG}"; chmod 0600 "${CONFIG}"
+                                                                        no_password_case "settings with a byte-order mark"
+settings_with "${NOW}"; iconv -f UTF-8 -t UTF-16 "${CONFIG}" >"${CONFIG}.wide"; mv "${CONFIG}.wide" "${CONFIG}"; chmod 0600 "${CONFIG}"
+                                                                        no_password_case "settings that are not UTF-8"
 # An entry that is not exactly one yescrypt entry is not put on.
+with_entry "\"${NOW/j9T/j9U}\"";                                        no_password_case "yescrypt entry with parameters passwd never writes"
+with_entry "\"${NOW/j9T/jGT}\"";                                        no_password_case "yescrypt entry with a cost passwd never writes"
+with_entry "\"${NOW/Test./Test}\"";                                     no_password_case "yescrypt entry with a short salt"
+with_entry "\"${NOW/Test./Test..}\"";                                   no_password_case "yescrypt entry with a long salt"
+with_entry "\"${NOW/j9T/j\u0669T}\"";                                   no_password_case "entry with a digit that is not ASCII"
 with_entry '""';                                                        no_password_case "empty entry"
 with_entry 'null';                                                      no_password_case "entry that is not a string"
 with_entry '12345';                                                     no_password_case "entry that is a number"
@@ -469,6 +545,8 @@ with_password_case() { # label
 }
 settings_with "${NOW}";                                                 with_password_case "settings as the backend writes them"
 settings "{ \"max_br\": 5000, \"ssh_pass_hash\": \"${NOW}\", \"ssh_pass\": \"${PASSWORD}\" }"; with_password_case "settings with spaces and the other order"
+with_entry "\"${NOW/j9T/jBT}\""; set_slot A "${OLD}"; boot A data guard
+is "entry made with another cost factor: not put onto the slot" "$(calls "${PUT_CALL}")" 1
 settings_with "${NOW}"
 
 # --- 10: settings nobody can vouch for ---------------------------------------------
@@ -499,6 +577,22 @@ settings_with "${NOW}"; chmod 0602 "${CONFIG}"; set_slot A "${OLD}"
 boot A data guard;                    cannot_tell_case "world-writable settings"
 settings_with "${NOW}"; set_slot A "${OLD}"
 STUB_NO_PYTHON=1 boot A data guard;   cannot_tell_case "python does not start"
+# A file that is not root's. In the namespace the user who runs this test is
+# root, and every other owner is a foreign one. As root, a well-formed settings
+# file is handed to another user; otherwise a system file stands in (it is no
+# settings file, so a guard that used it would lock the account, not leave it).
+foreign=""
+if [[ "$(id -u)" == 0 ]]; then
+  cp "${CONFIG}" "${TMP}/foreign-settings.json"; chmod 0644 "${TMP}/foreign-settings.json"
+  chown 65534 "${TMP}/foreign-settings.json" && foreign="${TMP}/foreign-settings.json"
+else
+  for f in /usr/lib/os-release /usr/bin/env /bin/sh; do
+    if [[ -f "${f}" && ! -L "${f}" && -r "${f}" && "$(stat -c %u "${f}")" != "$(id -u)" && "$(stat -c %A "${f}")" != ?????w* && "$(stat -c %A "${f}")" != ????????w? ]]; then foreign="${f}"; break; fi
+  done
+fi
+[[ -n "${foreign}" ]] || fail "found no file of another owner to stand in for foreign settings"
+set_slot A "${OLD}"
+CERALIVE_BACKEND_CONFIG="${foreign}" boot A data guard; cannot_tell_case "settings of another owner"
 # Readable by others is not writable by others: a 0644 file of root's is used.
 settings_with "${NOW}"; chmod 0644 "${CONFIG}"; with_password_case "settings readable by others"
 settings_with "${NOW}"
@@ -514,16 +608,35 @@ is "second run after a failure: the password the backend set was expired" "$(cal
 is "second run after a failure: the backend's entry changed" "$(slot_entry A)" "${NOW}"
 boot A data guard
 is "boot after that: the once-per-card forced change ran after all, on a password the backend set" "$(calls '^chage ')" 0
+# The same without the backend's step in between: the second run still sets no
+# mark, since it cannot know that the backend is not setting the password now.
+fresh_data; set_slot A '!'
+boot A data guard-keyfail guard
+grep -qx guard-failed "${TMP}/events" || fail "second run after a failure, account still locked: the first run did not fail, so this case proves nothing"
+is "second run after a failure, account still locked: the guard failed again" "$(guard_rc)" 0
+is "second run after a failure, account still locked: the mark was set by a run that did not do the password step" "$(calls '^chage ')" 0
 # This card's SSH state is gone (its once-per-card flag with it) and the settings
 # are not. The backend finds its entry in place and would never clear the mark.
 fresh_data; settings_with "${NOW}"; set_slot A "${OLD}"
 boot A data guard
 is "SSH state removed, settings kept: the settings' entry was not put onto the slot" "$(slot_entry A)" "${NOW}"
 is "SSH state removed, settings kept: the password the backend shows was expired" "$(calls '^chage ')" 0
+# The same card state, and nobody can vouch for the settings: the slot's entry
+# stays, and it may well be the backend's.
+fresh_data; settings_with "${NOW}"; chmod 0660 "${CONFIG}"; set_slot A "${OLD}"
+boot A data guard
+is "SSH state removed, settings nobody can vouch for: the slot's password was expired" "$(calls '^chage ')" 0
+is "SSH state removed, settings nobody can vouch for: the slot's entry was changed" "$(slot_entry A)" "${OLD}"
+# And with a lock that fails: the slot's entry stays there too.
+fresh_data; set_slot A "${OLD}"
+STUB_FAIL_USERMOD=1 boot A data guard
+is "SSH state removed, failing lock: the slot's password was expired" "$(calls '^chage ')" 0
+fresh_data; settings_with "${NOW}"
 
 # --- 12: tracing --------------------------------------------------------------------
 # Started with `bash -x`, the guard must not trace an entry on any path that
-# handles one: putting it on, finding it in place, locking, and leaving it.
+# handles one: putting it on (also when chpasswd fails or does not come back),
+# finding it in place, locking (also when the lock fails), and leaving it.
 set_slot A "${OLD}"
 boot A data guard-traced
 is "traced run, put: the guard failed" "$(guard_rc)" 0
@@ -539,6 +652,15 @@ is "traced run, cannot tell: password login over SSH stayed on" "$(password_logi
 settings_with "${NOW}"; set_slot B "${OLD}"
 STUB_FAIL_CHPASSWD=1 boot B data guard-traced
 is "traced run, failing chpasswd: the slot's older entry was left in place" "$(slot_entry B)" '!'
+
+set_slot B "${OLD}"
+STUB_FAIL_CHPASSWD=1 STUB_FAIL_USERMOD=1 boot B data guard-traced
+is "traced run, failing chpasswd and lock: password login over SSH stayed on" "$(password_login)" off
+if ! mountpoint -q /data 2>/dev/null; then
+  set_slot A "${OLD}"
+  boot A nodata guard-traced
+  is "traced run, no data partition: password login over SSH stayed on" "$(password_login)" off
+fi
 
 # --- 13: nothing the guard printed holds an entry or the password -------------------
 grep -q '^+ ' "${OUT}" || fail "the traced runs left no trace, so the checks below prove nothing about tracing"

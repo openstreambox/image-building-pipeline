@@ -58,6 +58,8 @@ RemainAfterExit=yes
 # the backend back for good. On a timeout this unit fails: sshd stays down for
 # that boot (RequiredBy= below) and the backend starts.
 TimeoutStartSec=90
+# The script handles a password entry: no core file of it or of its children.
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

@@ -16,8 +16,9 @@
 #      keeps ONE stable, unique identity across reboots and A/B OTA slot swaps.
 #   2. Root password login disabled (PermitRootLogin prohibit-password) via a
 #      sshd_config.d drop-in. Key-based root is retained for recovery.
-#   3. Default user (ceralive) forced to set a NEW password at first login
-#      (chage -d 0), applied EXACTLY once via a first-boot flag.
+#   3. Default user (ceralive) marked password-expired (chage -d 0) on a card's
+#      first boot, while the account has no password yet. The backend's first
+#      password clears the mark. Applied at most once via a first-boot flag.
 #   4. Root and default-user authorized_keys stores live on /data so key access
 #      survives A/B slot changes. The image contains no key; first boot creates
 #      empty persistent files and links both slot-local home directories. CI keys
@@ -85,8 +86,6 @@ RUNTIME_DIR="/run/ceralive-ssh"
 PASSWORD_STEP_FLAG="${RUNTIME_DIR}/password-step.done"
 # 1 once this very run did the password step (and not an earlier run this boot).
 PASSWORD_STEP_THIS_RUN=0
-# 1 once this run found or put the settings' entry on the slot.
-PASSWORD_FROM_SETTINGS=0
 # Read by sshd through /etc/ssh/sshd_config.d/00-ceralive-runtime.conf, its
 # first drop-in. sshd keeps the first value it reads, so this file wins.
 PASSWORD_OFF_DROPIN="${RUNTIME_DIR}/sshd_config.d/10-no-password-login.conf"
@@ -139,38 +138,52 @@ ensure_host_keys() {
 }
 
 # --- (5) The default user's password entry -----------------------------------
-# The image's fstab mounts the data partition `nofail`, so a boot goes on
-# without it. An image with no such line never had one.
-data_partition_expected() {
-    awk '$1 !~ /^#/ && $2 == "/data" { found = 1 } END { exit !found }' /etc/fstab 2>/dev/null
-}
-
 # Puts the entry from the backend's settings onto this slot. One python process
 # reads the settings file once, takes both fields from that one read, compares
 # the entry with the slot's and hands it to `chpasswd -e` on a pipe. The entry is
 # never in a shell variable, an argument, the environment or a file of ours, and
 # python prints nothing. Only the exit status comes back:
 #   0      the slot has the settings' entry (it had it already, or has it now)
-#   10     the settings hold no password to put back: no file, not JSON, no
-#          non-empty `ssh_pass`, or no well-formed `ssh_pass_hash`
+#   10     the settings hold no password to put back: no file, not JSON as the
+#          backend itself reads it (UTF-8, no member named twice), no non-empty
+#          `ssh_pass`, or no well-formed `ssh_pass_hash`
 #   11     the settings hold one and it could not be put onto the slot
 #   other  nobody can tell: the file is there and is not a plain file of root's
 #          that only root can write (a link, another owner, group- or
 #          world-writable), reading it or /etc/shadow failed, or python did not
 #          run
-# A well-formed entry is one line in the form this image's passwd writes
-# (yescrypt, `$y$<settings>$<salt>$<hash>`; the build checks that this is the
-# image's scheme): nothing before the `$y$`, so never a lock mark, and no `:`,
-# blank or control character. The settings file is opened for reading only.
+# A well-formed entry is exactly what this image's passwd writes (yescrypt,
+# `$y$<parameters>$<salt>$<hash>`, 73 characters; the build checks that this is
+# the image's scheme): nothing before the `$y$`, so never a lock mark, and no
+# `:`, blank or control character. The settings file is opened once, for
+# reading only.
 put_settings_entry() {
     python3 -I - "${BACKEND_CONFIG}" "${DEFAULT_USER}" <<'PY' >/dev/null 2>&1
-import json, os, re, stat, subprocess, sys
+import json, os, re, resource, stat, subprocess, sys
 
 SETTLED, NO_PASSWORD, NOT_PUT, CANNOT_TELL = 0, 10, 11, 12
-ENTRY = re.compile(r"\$y\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{1,86}\$[./A-Za-z0-9]{43}")
-ENTRY_MAX = 160
-SETTINGS_MAX = 8 * 1024 * 1024
+# What passwd writes for yescrypt: parameters as crypt_gensalt makes them for
+# every cost factor, a 22-character salt, a 43-character hash. ASCII only.
+ENTRY = re.compile(r"\$y\$j[5-9A-F]T\$[./A-Za-z0-9]{22}\$[./A-Za-z0-9]{43}", re.ASCII)
+ENTRY_MAX = 73
+SETTINGS_MAX = 8 * 1024 * 1024  # the backend's own bound for this file
 config, user = sys.argv[1], sys.argv[2]
+# This process holds the entry: it must not leave a core file.
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+# The backend refuses a settings file that is not UTF-8, starts with a
+# byte-order mark, names a member twice or holds a value JSON does not have,
+# and starts over without it. Such a file holds no password for us either.
+def members(pairs):
+    names = [name for name, _ in pairs]
+    if len(names) != len(set(names)):
+        raise ValueError("member named twice")
+    return dict(pairs)
+
+
+def not_json(name):
+    raise ValueError(name)
 
 
 def slot_entry():
@@ -199,7 +212,7 @@ except OSError:
 if len(raw) > SETTINGS_MAX:
     sys.exit(CANNOT_TELL)
 try:
-    settings = json.loads(raw)
+    settings = json.loads(raw.decode("utf-8"), object_pairs_hook=members, parse_constant=not_json)
 except (ValueError, RecursionError):
     sys.exit(NO_PASSWORD)
 if not isinstance(settings, dict):
@@ -256,7 +269,9 @@ settle_password_entry() {
     id -u "${DEFAULT_USER}" >/dev/null 2>&1 || return 0
 
     if [ "${ON_DATA}" != 1 ]; then
-        data_partition_expected || return 0
+        # Every image mounts a data partition (`nofail`, so a boot goes on
+        # without it). Whatever /etc/fstab says on this boot, the backend's
+        # settings are out of reach.
         log "data partition not mounted: '${DEFAULT_USER}' keeps the entry this slot has, for the console"
         # `return 0` here would leave password login over SSH on with this
         # slot's entry, which may be older than the one the backend shows.
@@ -266,7 +281,6 @@ settle_password_entry() {
     put_settings_entry || outcome=$?
     case "${outcome}" in
         0)
-            PASSWORD_FROM_SETTINGS=1
             return 0
             ;;
         10)
@@ -382,7 +396,7 @@ guard_ci_access
 # Applied EXACTLY once (flag-guarded); a clean no-op on every subsequent boot.
 if [ -e "${DEBUG_IMAGE_MARKER}" ]; then
     log "lab debug image detected; retaining the injected '${DEFAULT_USER}' password"
-elif [ "${ON_DATA}" != 1 ] && data_partition_expected; then
+elif [ "${ON_DATA}" != 1 ]; then
     # The once-per-card flag lives on the data partition. Without it this boot
     # cannot know whether the mark was already set, and the console must take
     # the password this slot has.
@@ -392,16 +406,19 @@ elif [ ! -e "${FLAG}" ]; then
         # A run earlier in this boot did the password step and then failed. The
         # backend may have set the password since; that one must not be expired.
         log "an earlier run in this boot handled the password: not expiring it now"
-    elif [ "${PASSWORD_FROM_SETTINGS}" = 1 ]; then
-        # The slot has the password the backend set and shows (this card's SSH
-        # state was removed, its settings were not). Nothing would clear the
-        # mark again, since the backend finds its entry in place.
-        log "the backend's password is on this slot: not expiring it"
-    elif id -u "${DEFAULT_USER}" >/dev/null 2>&1; then
+    elif ! id -u "${DEFAULT_USER}" >/dev/null 2>&1; then
+        log "default user '${DEFAULT_USER}' absent: skipping the forced password change"
+    elif default_user_locked; then
+        # No password yet: the mark is there before the backend sets the first
+        # one, and that step clears it.
         log "expiring '${DEFAULT_USER}' password → forced change at first login"
         chage -d 0 "${DEFAULT_USER}"
     else
-        log "default user '${DEFAULT_USER}' absent — skipping forced password change"
+        # The slot holds a password: the backend's (its settings were kept and
+        # this card's SSH state was not) or the one this slot had (nobody could
+        # vouch for the settings). Nothing would clear the mark again, since the
+        # backend leaves an entry alone that equals its own.
+        log "'${DEFAULT_USER}' has a password on this slot: not expiring it"
     fi
     mkdir -p "${STATE_DIR}"
     : >"${FLAG}"
