@@ -35,6 +35,13 @@
 # win (the first after a slot is written) is closed by restarting journald after
 # the /var/log bind, which is why the unit is ordered where it is.
 #
+# A FOURTH DEFECT, FOUND LATER. The retention drop-in carried an age limit of
+# one month. journald counts a file's age from where the file starts, and a
+# board without a clock at boot starts every boot at the build date, so one
+# month after the build the limit took the earlier boots away again. The age
+# limit is pinned below as a rule: out of reach of the build clock, and still
+# a ceiling the log page of CeraUI can read.
+#
 # UNIT scope: no image boot, no hardware. The installers are driven against
 # scratch directories and the two device scripts are executed against synthetic
 # trees.
@@ -70,6 +77,115 @@ run_machine_id() { # $1=persistent $2=etc  [extra env...]
 }
 
 id_of() { tr -d '\n' <"$1"; }
+
+# The ceiling the log page of CeraUI takes from a journald drop-in, read the
+# way the page reads this very file
+# (apps/backend/src/modules/device-logs/ceiling.ts): the last SystemMaxUse= and
+# the last MaxRetentionSec= of the [Journal] section. The size is digits and
+# K, M or G and must come to a whole number of megabytes above zero. The age
+# is digits and at most one unit of the page's table; systemd gives every unit
+# of that table the same length. Prints "<megabytes> <seconds>". Anything else
+# prints nothing and fails, because the page then has no ceiling and refuses
+# every retention setting: no line, `0`, a unit the page does not know
+# (`years`), a trailing comment, a limit under one day, a size under one
+# megabyte. Lines are split, trimmed and matched as JavaScript does it, so a
+# separator only Python calls white space is not let through.
+journal_page_ceiling() { # $1=drop-in
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+UNITS = {
+    "": 1, "s": 1, "min": 60, "h": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+    "w": 604800, "week": 604800, "weeks": 604800,
+    "month": 2629800, "months": 2629800,
+    "y": 31557600, "year": 31557600,
+}
+SAFE = 2**53 - 1
+# What JavaScript's \s and String.prototype.trim() take as white space.
+WS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+SP = "[" + re.escape(WS) + "]*"
+REST = "([^\n\r\u2028\u2029]*)"  # JavaScript's `.`
+
+journal, size, age = False, "", ""
+with open(sys.argv[1], encoding="utf-8", newline="") as handle:
+    for raw in handle.read().split("\n"):
+        line = raw.strip(WS)
+        if line.startswith("["):
+            journal = line == "[Journal]"
+        if not journal:
+            continue
+        setting = re.fullmatch("(SystemMaxUse|MaxRetentionSec)" + SP + "=" + SP + REST, line)
+        if setting and setting.group(1) == "SystemMaxUse":
+            size = setting.group(2)
+        if setting and setting.group(1) == "MaxRetentionSec":
+            age = setting.group(2)
+size_match = re.fullmatch("([0-9]+)([KMG])", size)
+age_match = re.fullmatch(
+    "([0-9]+)" + SP + "(s|min|h|d|day|days|w|week|weeks|month|months|y|year)?", age
+)
+if not size_match or not age_match:
+    sys.exit(1)
+# K is 1/1024 of a megabyte: only a whole number of megabytes is a ceiling.
+kilobytes = int(size_match.group(1)) * {"K": 1, "M": 1024, "G": 1024 * 1024}[size_match.group(2)]
+megabytes, part = divmod(kilobytes, 1024)
+seconds = int(age_match.group(1)) * UNITS[age_match.group(2) or ""]
+if part or megabytes <= 0 or megabytes > SAFE:
+    sys.exit(1)
+if seconds > SAFE or seconds // 86400 <= 0:
+    sys.exit(1)
+print(megabytes, seconds)
+PY
+}
+
+# The age limit of that ceiling in seconds; fails where the page has no ceiling.
+journal_age_limit_seconds() { # $1=drop-in
+  local ceiling
+  ceiling="$(journal_page_ceiling "$1")" || return 1
+  printf '%s\n' "${ceiling#* }"
+}
+
+# The oldest clock a build of this pipeline starts a board at when nothing
+# tells it a date: the frozen fallback of resolve_source_date_epoch, asked of
+# the function itself. Every file of the rootfs is clamped to the build's
+# epoch, /usr/lib/clock-epoch included, and that file is where PID 1 starts the
+# clock of a board that has none.
+oldest_build_clock() {
+  local dir="$BATS_TEST_TMPDIR/not-a-repository"
+  mkdir -p "$dir"
+  env -u SOURCE_DATE_EPOCH -u CERALIVE_EPOCH_FALLBACK -u GIT_DIR -u GIT_WORK_TREE \
+    GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR" \
+    bash -c 'source "$1"; resolve_source_date_epoch "$2"' _ "$COMMON_SH" "$dir"
+}
+
+# THE RULE. An archived journal file counts as old from where it starts, and on
+# a board without a clock at boot it starts at the build's clock. An age limit
+# is therefore counted from the build date, not from the day the lines were
+# written. It may stand in the file only if, counted from the oldest clock a
+# build can start at, it ends after any board built now has stopped running.
+# The year 2100 is that end here.
+journal_age_limit_out_of_reach() { # $1=drop-in
+  local seconds floor horizon=4102444800   # 2100-01-01T00:00:00Z
+  seconds="$(journal_age_limit_seconds "$1")" || return 1
+  floor="$(oldest_build_clock)" || return 1
+  [[ "$floor" =~ ^[0-9]+$ ]] || return 1
+  (( floor + seconds > horizon ))
+}
+
+# A copy of the shipped drop-in with its age line replaced ($1; empty = no line).
+journal_dropin_with_age() { # $1=line $2=destination
+  if [[ -n "$1" ]]; then
+    sed "s|^MaxRetentionSec=.*|$1|" "$(JOURNALD_DROPIN)" >"$2"
+  else
+    sed '/^MaxRetentionSec=/d' "$(JOURNALD_DROPIN)" >"$2"
+  fi
+}
+
+# The same for its size line.
+journal_dropin_with_size() { # $1=line $2=destination
+  sed "s|^SystemMaxUse=.*|$1|" "$(JOURNALD_DROPIN)" >"$2"
+}
 
 # ===========================================================================
 # A. The installers put real files in the rootfs.
@@ -120,6 +236,111 @@ id_of() { tr -d '\n' <"$1"; }
   # decorative.
   local burst; burst="$(sed -n 's/^RateLimitBurst=//p' "$conf")"
   [ "$burst" -lt 10000 ]
+}
+
+@test "journald retention: the age limit cannot be reached from the clock a build starts at" {
+  local conf; conf="$(JOURNALD_DROPIN)"
+
+  # Measured: with `1month`, from one month after the build date a board with
+  # short boots lost every earlier boot each time its clock was set, and kept
+  # one. Size, keep-free and file count are the limits that bind; the age must
+  # never be the one that does.
+  # One line only, so no second one further down can undo the first.
+  [ "$(grep -c '^[[:space:]]*MaxRetentionSec' "$conf")" -eq 1 ]
+
+  # The log page still gets a ceiling: an age and a size it can read.
+  run journal_page_ceiling "$conf"
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]
+
+  journal_age_limit_out_of_reach "$conf"
+}
+
+@test "journald retention: the age rule refuses the limit that deleted earlier boots, and every value the log page cannot read" {
+  local conf="$BATS_TEST_TMPDIR/10-ceralive-journal.conf" line
+
+  # Reachable: the shipped mistake, and limits that end while boards still run.
+  # `80y` ends on the first second of 2100 from the oldest build clock, `81y`
+  # (below) after it: the two hold the end year and the clock the rule counts
+  # from.
+  for line in 'MaxRetentionSec=1month' 'MaxRetentionSec=1y' 'MaxRetentionSec=10y' 'MaxRetentionSec=3650days' \
+              'MaxRetentionSec=80y'; do
+    journal_dropin_with_age "$line" "$conf"
+    grep -Fxq "$line" "$conf"
+    run journal_age_limit_seconds "$conf"
+    [ "$status" -eq 0 ] || { echo "the page must read: $line"; false; }
+    run journal_age_limit_out_of_reach "$conf"
+    [ "$status" -ne 0 ] || { echo "accepted a reachable limit: $line"; false; }
+  done
+
+  # Out of reach for journald, but the page has no ceiling: no age limit at
+  # all, a unit or a spelling outside its table, a comment on the line.
+  # The page takes a bare number as seconds and wants a whole day; it gives up
+  # on a number too large to count exactly and on a separator that is white
+  # space to Python only (U+0085).
+  for line in '' 'MaxRetentionSec=0' 'MaxRetentionSec=' 'MaxRetentionSec=infinity' \
+              'MaxRetentionSec=100years' 'MaxRetentionSec=100 years' 'MaxRetentionSec=1200M' \
+              'MaxRetentionSec=100year # out of reach' 'MaxRetentionSec=12h' \
+              'MaxRetentionSec=36525' 'MaxRetentionSec=999999999999year' \
+              $'MaxRetentionSec=100\xc2\x85year'; do
+    journal_dropin_with_age "$line" "$conf"
+    [[ -z "$line" ]] || grep -Fxq "$line" "$conf"
+    run journal_age_limit_seconds "$conf"
+    [ "$status" -ne 0 ] || { echo "read a limit the page cannot read: '$line'"; false; }
+    run journal_age_limit_out_of_reach "$conf"
+    [ "$status" -ne 0 ] || { echo "accepted a limit the page cannot read: '$line'"; false; }
+  done
+
+  # The same for the size beside it: under one megabyte, a megabyte and a
+  # half, zero, a number too large to count exactly, a spelling the page does
+  # not know. Then the page has no ceiling whatever the age says.
+  for line in 'SystemMaxUse=512K' 'SystemMaxUse=1536K' 'SystemMaxUse=0M' \
+              'SystemMaxUse=9007199254740992M' 'SystemMaxUse=256MB' 'SystemMaxUse=256 M' \
+              'SystemMaxUse=256' 'SystemMaxUse='; do
+    journal_dropin_with_size "$line" "$conf"
+    grep -Fxq "$line" "$conf"
+    run journal_page_ceiling "$conf"
+    [ "$status" -ne 0 ] || { echo "read a size the page cannot read: '$line'"; false; }
+    run journal_age_limit_out_of_reach "$conf"
+    [ "$status" -ne 0 ] || { echo "accepted a file without a ceiling: '$line'"; false; }
+  done
+  for line in 'SystemMaxUse=256M' 'SystemMaxUse=1G' 'SystemMaxUse=2048K'; do
+    journal_dropin_with_size "$line" "$conf"
+    journal_age_limit_out_of_reach "$conf"
+  done
+  # Both values as the page gets them, from a file that names both itself.
+  sed -e 's|^SystemMaxUse=.*|SystemMaxUse=2048K|' -e 's|^MaxRetentionSec=.*|MaxRetentionSec=2d|' \
+    "$(JOURNALD_DROPIN)" >"$conf"
+  [ "$(journal_page_ceiling "$conf")" = "2 172800" ]
+  # The last size line of the section counts, as for the age below.
+  { sed '/^SystemMaxUse=/d' "$(JOURNALD_DROPIN)"; printf 'SystemMaxUse=256M\nSystemMaxUse=512K\n'; } >"$conf"
+  run journal_age_limit_out_of_reach "$conf"
+  [ "$status" -ne 0 ]
+  { sed '/^SystemMaxUse=/d' "$(JOURNALD_DROPIN)"; printf 'SystemMaxUse=512K\nSystemMaxUse=256M\n'; } >"$conf"
+  journal_age_limit_out_of_reach "$conf"
+
+  # A line outside [Journal] is not journald's and not the page's.
+  { sed '/^MaxRetentionSec=/d' "$(JOURNALD_DROPIN)"; printf '[Other]\nMaxRetentionSec=100year\n'; } >"$conf"
+  run journal_age_limit_out_of_reach "$conf"
+  [ "$status" -ne 0 ]
+
+  # The last line of the section is the one that counts, for journald and for
+  # the page.
+  { sed '/^MaxRetentionSec=/d' "$(JOURNALD_DROPIN)"; printf 'MaxRetentionSec=100year\nMaxRetentionSec=1month\n'; } >"$conf"
+  [ "$(journal_age_limit_seconds "$conf")" = "2629800" ]
+  run journal_age_limit_out_of_reach "$conf"
+  [ "$status" -ne 0 ]
+  { sed '/^MaxRetentionSec=/d' "$(JOURNALD_DROPIN)"; printf 'MaxRetentionSec=1month\nMaxRetentionSec=100year\n'; } >"$conf"
+  [ "$(journal_age_limit_seconds "$conf")" = "3155760000" ]
+  journal_age_limit_out_of_reach "$conf"
+
+  # And the rule is not a refusal of everything: a space before the unit and
+  # a bare number of seconds are read too.
+  for line in 'MaxRetentionSec=100year' 'MaxRetentionSec=100y' 'MaxRetentionSec=36525d' \
+              'MaxRetentionSec=81y' 'MaxRetentionSec=100 year' 'MaxRetentionSec=3155760000'; do
+    journal_dropin_with_age "$line" "$conf"
+    journal_age_limit_out_of_reach "$conf"
+  done
 }
 
 @test "journal THP: the flush pulls in a madvise switch that runs before journald maps the journal" {
