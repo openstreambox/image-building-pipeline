@@ -247,6 +247,15 @@ unit as before, and sshd then does not start on that boot.
 - *A locked account and no backend.* On a boot that locks the account (rows 3
   and 4), the console has no password either until the backend has started, as
   on a fresh card.
+- *An older password at the console.* On a boot of rows 6 and 7 (settings
+  nobody can vouch for, or no data partition) the console takes the password
+  this slot last had. On a slot that has not booted since the password was
+  changed, that is the older one. It logs in at the console only, never over
+  SSH. The stricter form, no password at the console in those two states
+  either, is a `lock_default_user` call in front of the `return 1` in each of
+  the two branches of `settle_password_entry` that log "keeps the entry this
+  slot has, for the console". A box without its data partition would then have
+  no password login at all until it boots with the partition again.
 - *`/etc/shadow-`.* `passwd`, `chpasswd` and `usermod` leave the file's previous
   content there, root-only. The slot mirror copies it with the rest of `/etc`.
   Nothing reads it for a login, and the script leaves it alone.
