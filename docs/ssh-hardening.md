@@ -11,7 +11,8 @@ operators.
 | Artifact | Installed to | Role |
 |----------|--------------|------|
 | `ceralive-ssh-firstboot.sh` | `/usr/local/sbin/ceralive-ssh-firstboot` | the hardening script |
-| `ceralive-ssh-firstboot.service` | `/etc/systemd/system/` | one-shot unit, `Before=ssh.service ssh.socket` |
+| `ceralive-ssh-firstboot.service` | `/etc/systemd/system/` | one-shot unit, `Before=ssh.service ssh.socket ceralive.service` |
+| `ceralive-sshd-runtime.conf` | `/etc/ssh/sshd_config.d/00-ceralive-runtime.conf` | sshd's first drop-in: reads per-boot settings from `/run/ceralive-ssh/sshd_config.d/` |
 | `ceralive-ci-uart-bootstrap.sh` | `/usr/local/sbin/ceralive-ci-uart-bootstrap` | data-only release-gate key bootstrap |
 | `ceralive-ci-uart-bootstrap.service` | `/etc/systemd/system/` | opt-in 180-second UART oneshot |
 | `ceralive-ci-uart-bootstrap-public.pem` | `/etc/ceralive/uart-bootstrap-public.pem` | public verifier for host-signed bootstrap requests |
@@ -20,7 +21,8 @@ Canonical sources live under `mkosi/runtime/`; they are installed (not
 inlined) by `postinst-lib.sh::setup_ssh_firstboot`, enabled through the
 services-enablement path. The unit is ordered **before** sshd so the first
 inbound connection already sees a per-device host key and root-password login
-already disabled.
+already disabled. It is also ordered before the backend (`ceralive.service`),
+which sets the default user's password at its start (see below).
 
 Both SSH-gate units carry **`DefaultDependencies=no`** paired with an explicit
 **`After=sysinit.target`**. `ssh.socket` is ordered `Before=sockets.target`
@@ -55,7 +57,7 @@ dedicated guard is `tests/ssh-firstboot-privsep.test.sh`, which asserts the
 `/run/sshd` creation precedes `sshd -t` in the script (static) and reproduces the
 empty-`/run` first boot end-to-end in a rootless namespace (runtime).
 
-## The four scoped actions (SC4 — nothing more)
+## The five scoped actions (SC4, nothing more)
 
 1. **Per-device SSH host keys.** The image bakes shared host keys, so every
    flashed unit would otherwise present an identical fingerprint (a MITM hazard).
@@ -70,15 +72,144 @@ empty-`/run` first boot end-to-end in a rootless namespace (runtime).
    `PermitRootLogin prohibit-password`. Key-based root is retained for recovery;
    only password authentication for root is refused. This file is rewritten on
    every boot so a fresh OTA slot is always hardened.
-3. **Forced password change for the default user.** On the first boot only
+3. **Password-expired mark for the default user.** On the first boot only
    (guarded by a flag at `<state>/ssh-firstboot.done`), the script runs
-   `chage -d 0 ceralive`, so the next time a password is set/used it must be
-   changed immediately.
+   `chage -d 0 ceralive`, which marks the account's password as expired. Setting
+   a password clears the mark (`passwd` records the day of the change). The
+   backend sets the password at its first start, after this unit, so the mark
+   does not last to the first login (see "Default user" below). The mark is
+   never put on a password the backend has set: not when action 5 has just put
+   the backend's entry onto the slot, and not by a second run in the same boot.
 4. **Persistent authorized-key paths.** The script creates empty ceralive and
    root stores at `/data/ceralive/ssh/{authorized_keys,root_authorized_keys}` with
    mode `0600`, then links each account's slot-local `authorized_keys` path to its
    store. Operator keys therefore survive an A/B slot change. The factory image
    contains no authorized key.
+5. **The default user's password entry comes from the backend's settings.**
+   `/etc` belongs to the slot and the slot mirror copies `/etc/shadow`, so a slot
+   can come up holding an older password than the one the backend keeps and
+   shows (for example one the owner has since replaced). The backend saves the
+   password together with the `/etc/shadow` entry it made for it, on the data
+   partition. The script puts that entry onto the booted slot before sshd. Where
+   it cannot know the right entry it does not guess: the account is locked until
+   the backend sets a password, or password login over SSH is off for that boot.
+   See "The default user's password entry" below.
+
+## The default user's password entry
+
+**Where it comes from.** `/data/ceralive/config.json`, the backend's settings
+file (root's, mode `0600`). Two top-level strings matter: `ssh_pass`, the
+password the backend shows in the SSH dialog, and `ssh_pass_hash`, the
+`ceralive` password field of `/etc/shadow` as it was after the backend set that
+password. The backend writes both in one atomic save. The script keeps no copy
+of its own: there is no second file to go stale, and removing the settings
+removes the entry with them.
+
+**How it is read.** One `python3 -I` process opens the file once, read-only,
+takes both fields from that one read, compares the entry with the slot's and
+pipes it to `chpasswd -e`. The entry is a password hash: it is never in a shell
+variable, an argument, the environment or a temporary file, the process prints
+nothing, and the script switches shell tracing off as its first command. **The
+script never writes, moves or removes the settings file.**
+
+**Which entry is put on.** Only one that is exactly one line in the form this
+image's `passwd` writes: yescrypt, `$y$<parameters>$<salt>$<hash>`, at most 160
+characters, nothing in front of the `$y$` (so never a lock mark `!` or `*`), no
+`:`, blank or control character, and only together with a non-empty `ssh_pass`.
+The image build stops if `/etc/pam.d/common-password` does not make `passwd`
+write yescrypt (`tls-ssh.sh::assert_ssh_password_scheme`), and if the packaged
+backend does not name both fields (`assert_backend_ssh_settings` in the app
+layer), so a renamed field or another scheme fails a build and never locks
+boxes in the field.
+
+**At boot.** The password step is the first thing `ceralive-ssh-firstboot`
+does, once per boot. It first switches password login over SSH off for the boot
+(a file under `/run`, see below) and writes a flag under `/run`; only a settled
+entry switches it back on. A step that is cut off by the unit's start timeout
+therefore leaves password login off (and sshd does not start, since the unit
+failed), and a second run in the same boot (a restart by hand, or
+`systemctl start ssh` after the unit failed) never touches an account the
+backend may have set since.
+
+| # | The boot | What the script does | Password login over SSH |
+|---|----------|----------------------|-------------------------|
+| 1 | The slot has the settings' entry (the usual boot) | nothing | on |
+| 2 | The slot has another entry: a slot written by an update, a mirrored slot with an older entry, or a password that was set on this slot and not saved | puts the settings' entry onto the slot (`chpasswd -e`) and reads it back | on, with the password the backend shows |
+| 3 | The settings hold no password to put back: no `config.json` (the first boot of a card, wiped data), a file that is not a JSON object, no non-empty string `ssh_pass`, or no well-formed `ssh_pass_hash` | locks the account (`usermod -p '!'`, which also drops the slot's old hash; an entry that is already only a lock is left alone) | on; no password works until the backend has set one |
+| 4 | The settings' entry cannot be put onto the slot: `chpasswd -e` fails or does not come back within 30 s, or the slot does not hold the entry afterwards | locks the account, as in row 3 | on; no password works until the backend has set it |
+| 5 | Row 3 or 4, and the lock fails too | goes on with the rest of the hardening | **off for that boot** |
+| 6 | Nobody can vouch for the settings: `config.json` is there and is a link, not a plain file, not owned by root, writable by group or others, larger than 8 MiB or unreadable; `/etc/shadow` cannot be read; or `python3` does not start | leaves the slot's entry alone | **off for that boot** |
+| 7 | Data partition not mounted (`/etc/fstab` names it, the mount failed) | leaves the slot's entry alone and skips `chage -d 0` | **off for that boot** |
+| 8 | Lab debug image | nothing; the injected password stays | on |
+
+A password step that did not settle never leaves password login over SSH on
+with the slot's older entry: a failed `chpasswd -e` is row 4 (locked), and a
+lock that fails as well is row 5 (off). In rows 6 and 7 the slot's entry is
+kept on purpose, for the console, and password login over SSH is off instead.
+
+**Without its data partition the box takes no password login over SSH, and no
+key login except with a support key built into the image.** The key stores live
+on the data partition too (action 4), so such a boot has empty ones; an image
+built with support keys seeds them into the fallback store, and such a key
+still logs in. The console takes the password this slot last had, and `sudo`
+works with it. Nothing switches password login back on in that boot, also if
+the partition is mounted later by hand.
+
+**The file under `/run`.** `/run/ceralive-ssh/sshd_config.d/10-no-password-login.conf`
+holds `PasswordAuthentication no` and `KbdInteractiveAuthentication no`. sshd
+reads it through `/etc/ssh/sshd_config.d/00-ceralive-runtime.conf`, its first
+drop-in, and keeps the first value it reads, so no later file switches password
+login back on. `/run` is a tmpfs: the file needs no writable root and is gone
+after a reboot. Before it finishes, the script reads sshd's effective settings
+for a connection of the default user from the local host (`sshd -T -C`). If
+password login must be off and sshd would still take a password or ask for one
+keyboard-interactively, the unit fails and sshd does not start. That read is of
+one connection: a `Match` block added by hand for other addresses is not seen
+by it. The image ships none.
+
+**When the root file system is full or read-only.** The password step does not
+fail the unit: a failed `chpasswd` or `usermod` leaves `/etc/shadow` as it was
+(both replace it by rename), which is row 4 or 5. The script's own writes under
+`/etc` that follow (the hardening drop-in, host keys, key links) still fail the
+unit as before, and sshd then does not start on that boot.
+
+**Limits.**
+
+- *A Reset whose save fails.* Reset sets the new password on the slot first and
+  saves the settings after. If the save fails, the new password works for the
+  rest of that boot, and the next boot puts the settings' entry back: the
+  previous password logs in again and is the one the dialog shows. The backend
+  reports the Reset as failed and does not undo it; a later save of the
+  settings in the same boot stores the new password after all.
+- *Settings from before `ssh_pass_hash` existed, or with an entry in another
+  scheme.* They count as row 3: the account is locked at each boot until the
+  backend's start step sets the stored password again (seconds; the whole boot,
+  console included, if the backend does not start). This ends with the first
+  save of the settings by a backend that writes the entry.
+- *An emptied `ssh_pass`.* The account stays locked, at every boot, until the
+  owner presses Reset in the SSH dialog. The backend makes no new password by
+  itself for a field that is there and empty.
+- *A settings file edited by hand so that the two fields disagree.* The entry
+  is put on as it is. The password it stands for logs in and the one the dialog
+  shows does not, until Reset. Only root can write the file.
+- *The backend's own `passwd` failing at its start step.* That step only runs
+  when the slot does not have the settings' entry, which after this script
+  means rows 3 to 5. The backend reports the failure and goes on. The worst
+  state is then a locked account: no password logs in, over SSH or at the
+  console, and the dialog shows one that does not work, until a later start or
+  a Reset succeeds. An older password does not log in.
+- *A locked account and no backend.* On a boot that locks the account (rows 3
+  and 4), the console has no password either until the backend has started, as
+  on a fresh card.
+- *`/etc/shadow-`.* `passwd`, `chpasswd` and `usermod` leave the file's previous
+  content there, root-only. The slot mirror copies it with the rest of `/etc`.
+  Nothing reads it for a login, and the script leaves it alone.
+
+Tests: `tests/ssh-firstboot-password-entry.test.sh` runs the unmodified script
+through each row above in a rootless namespace (made-up entries, a settings
+file in the form the backend writes, traced runs) and both build checks against
+fixtures; `tests/remote-access.bats` checks the `/run` file against the real
+sshd.
 
 The release gate adds `ceralive.ci_uart=1` for one boot. That condition starts a
 non-restarting UART service with a device-enforced 180-second timeout. It accepts
@@ -137,10 +268,16 @@ config, so a malformed drop-in can never wedge sshd's startup.
   `customize/users.sh`) — there is **no shipped default password**. `root` is
   password-locked too.
 - Because the account is locked, password SSH login is impossible until a
-  password is provisioned (console login on the attached HDMI/serial getty, or
-  out-of-band/OTA provisioning). The `chage -d 0` above guarantees that the
-  moment a password is established it is treated as expired and the operator is
-  forced to choose a new one on first interactive use.
+  password is set. The backend sets one: at its first start it makes a random
+  password on the device, applies it with `passwd` (on stdin) and shows it to the
+  signed-in owner in the web interface's SSH dialog. At every later start it puts
+  that stored password back whenever the account's entry differs from it (a
+  locked account included). A password set by hand with `passwd` therefore lasts
+  until the next backend start.
+- Setting a password clears the `chage -d 0` mark, and this unit is ordered
+  before the backend, so the mark is always set first and cleared by the
+  backend's step. The first password is never left expired: the first login with
+  the shown password asks for no new one.
 - **Lab-only debug images:** `CERALIVE_DEBUG_IMAGE=1` plus an encrypted
   `CERALIVE_DEBUG_PASSWORD_HASH` creates `/etc/ceralive/debug-image`, unlocks
   `ceralive`, retains that injected password across the first-boot service, **and
@@ -171,8 +308,10 @@ config, so a malformed drop-in can never wedge sshd's startup.
 - Actions (1) and (3) are once-only: the persisted host-key store and the
   `ssh-firstboot.done` flag make every subsequent boot a clean no-op.
 - Action (4) is idempotent and keeps the same `/data` file across both slots.
+- Action (5) runs once per boot (a flag under `/run`) and changes the account
+  only when the slot's entry differs from the settings' or must not log in.
 
 ## Out of scope (deliberately)
 
 No `fail2ban`, no UFW, no auditd, no key-only enforcement for the `ceralive`
-user. SC4 locks the scope to exactly the four actions above.
+user. SC4 locks the scope to exactly the five actions above.
