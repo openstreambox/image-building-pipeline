@@ -62,14 +62,15 @@ for t in poweroff reboot; do
 done
 # RAUC on two file-backed slots; a slow post-install handler keeps an install
 # "installing" long enough to observe (the service, not its client, does it).
-mkdir -p /etc/rauc /var/tmp/rauc /var/tmp/bundle /etc/systemd/system/rauc.service.d
-if [ ! -f /var/tmp/test.raucb ]; then
+mkdir -p /etc/ceralive /etc/rauc /var/tmp/rauc /var/tmp/bundle /etc/systemd/system/rauc.service.d
+printf '2026.1.1\n' > /etc/ceralive/os-release-version
+if [ ! -f /var/tmp/power-test-calver.raucb ]; then
   ( cd /var/tmp/rauc && openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj '/CN=test signer' 2>/dev/null )
   cp /var/tmp/rauc/cert.pem /etc/rauc/keyring.pem
   truncate -s 16M /var/tmp/slot0.img /var/tmp/slot1.img
   head -c 8M /dev/urandom > /var/tmp/bundle/rootfs.img
-  printf '[update]\ncompatible=power-test-test\nversion=1\n[bundle]\nformat=plain\n[image.rootfs]\nfilename=rootfs.img\n' > /var/tmp/bundle/manifest.raucm
-  rauc bundle --cert=/var/tmp/rauc/cert.pem --key=/var/tmp/rauc/key.pem /var/tmp/bundle /var/tmp/test.raucb >/dev/null 2>&1
+  printf '[update]\ncompatible=power-test-test\nversion=2026.1.2\n[bundle]\nformat=plain\n[image.rootfs]\nfilename=rootfs.img\n' > /var/tmp/bundle/manifest.raucm
+  rauc bundle --cert=/var/tmp/rauc/cert.pem --key=/var/tmp/rauc/key.pem /var/tmp/bundle /var/tmp/power-test-calver.raucb >/dev/null 2>&1
 fi
 printf '[system]\ncompatible=power-test-test\nbootloader=noop\nbundle-formats=plain\ndata-directory=/var/tmp/rauc/data\n[keyring]\npath=/etc/rauc/keyring.pem\n[handlers]\npre-install=/usr/lib/rauc/ceralive-pre-install\npost-install=/usr/local/bin/slow-post-install\n[slot.rootfs.0]\ndevice=/var/tmp/slot0.img\ntype=raw\nbootname=A\n[slot.rootfs.1]\ndevice=/var/tmp/slot1.img\ntype=raw\nbootname=B\n' > /etc/rauc/system.conf
 printf '#!/bin/sh\nsleep 25\n' > /usr/local/bin/slow-post-install; chmod 0755 /usr/local/bin/slow-post-install
@@ -264,7 +265,7 @@ sleep 2
 grep -q 'ceralive-slot-sync.service' /run/ceralive-power/state.json || fail "fence wait" "$(cat /run/ceralive-power/state.json)"
 [ -e /run/ceralive-power/fence.d/broker ] || fail "fence" "no broker fence while waiting"
 before="$(sha256sum /var/tmp/slot1.img | cut -d' ' -f1)"
-busctl call de.pengutronix.rauc / de.pengutronix.rauc.Installer InstallBundle 'sa{sv}' /var/tmp/test.raucb 0 >/dev/null
+busctl call de.pengutronix.rauc / de.pengutronix.rauc.Installer InstallBundle 'sa{sv}' /var/tmp/power-test-calver.raucb 0 >/dev/null
 for i in $(seq 1 40); do [ "$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation)" = 's "idle"' ] && [ -z "$(witness)" ] && break; sleep 0.5; done
 error="$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer LastError)"
 [[ "$error" == *Pre-install* ]] || fail "fenced install" "$error"
@@ -278,7 +279,7 @@ ok "a direct D-Bus install during the wait is refused before writing ($error), a
 reset; lock
 P() { busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation; }
 systemctl reset-failed installer 2>/dev/null || true
-systemd-run -q --unit=installer rauc install /var/tmp/test.raucb
+systemd-run -q --unit=installer rauc install /var/tmp/power-test-calver.raucb
 for i in $(seq 1 20); do [ "$(P)" = 's "installing"' ] && break; sleep 0.5; done
 systemctl kill -s KILL installer; sleep 0.5
 [ "$(P)" = 's "installing"' ] || fail "worker" "install not running after the client died"
@@ -411,7 +412,7 @@ reset
 systemctl stop ceralive-os-stage-guard.service 2>/dev/null || true
 systemctl reset-failed ceralive-os-stage-guard.service installer 2>/dev/null || true
 token="$(power-test-stage-lease)"
-systemd-run -q --unit=installer rauc install /var/tmp/test.raucb
+systemd-run -q --unit=installer rauc install /var/tmp/power-test-calver.raucb
 for _ in $(seq 1 20); do [ "$(P)" = 's "installing"' ] && break; sleep 0.5; done
 systemctl kill -s KILL installer
 button
@@ -449,7 +450,7 @@ if [ "$1" = lease ]; then
   # CeraUI's lease held over the install, CeraUI itself already gone.
   power-test-stage-lease > /var/tmp/power-test-token
 fi
-systemd-run -q --unit=installer rauc install /var/tmp/test.raucb
+systemd-run -q --unit=installer rauc install /var/tmp/power-test-calver.raucb
 for i in $(seq 1 20); do busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation | grep -q installing && break; sleep 0.5; done
 systemctl kill -s KILL installer
 busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation | grep -q installing

@@ -1,19 +1,121 @@
-#!/bin/sh
-# RAUC pre-install handler: refuse to write any slot while a power-off or
-# reboot is pending. RAUC runs this inside its install worker, after the bundle
-# is mounted and before any slot is written, whoever started the install (the
-# CLI, a direct D-Bus call, the hawkBit updater). The power broker (fence
-# "broker", for an admitted request) and the shutdown drain (fence "shutdown")
-# each create their own fence before their final writer check, so an install
-# either became visible to that check (its bundle is mounted) or is refused
-# here. Nothing has been written when it is refused; RAUC unmounts the bundle
-# and the install can be retried once no fence is left.
-FENCE_DIR="${CERALIVE_POWER_FENCE_DIR:-/run/ceralive-power/fence.d}"
-for fence in "$FENCE_DIR"/*; do
-  case "$fence" in *.new) continue ;; esac
-  if [ -e "$fence" ]; then
-    echo "ceralive: a power-off or reboot is pending ($(basename "$fence")); this install is refused before writing" >&2
-    exit 1
-  fi
-done
-exit 0
+#!/usr/bin/python3 -I
+"""Check power and OS install admission in RAUC's worker before any write."""
+
+import configparser
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import syslog
+
+
+CALVER = re.compile(r"[0-9]{4}\.[0-9]+\.[0-9]+")
+TRANSACTION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def calver(version):
+    if not CALVER.fullmatch(version):
+        raise ValueError("invalid CalVer")
+    return tuple(int(part) for part in version.split("."))
+
+
+def read_bundle_manifest():
+    # RAUC exposes the verified mount to system handlers. RAUC_MF_VERSION is
+    # available to bundle hooks, which run from the incoming bundle itself.
+    mount = Path(os.environ.get("RAUC_BUNDLE_MOUNT_POINT", ""))
+    if not mount.is_absolute():
+        raise ValueError("missing RAUC bundle mount")
+    manifest = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    manifest.optionxform = str
+    with (mount / "manifest.raucm").open(encoding="utf-8") as source:
+        manifest.read_file(source)
+    return manifest
+
+
+def is_certificate_rotation(manifest):
+    # The certificate bundle has its own version scheme. Check the effective
+    # RAUC image classes as well as the mounted manifest before exempting it.
+    images = [name for name in manifest.sections() if name.startswith("image.")]
+    if images != ["image.certs"] or manifest.has_section("handler"):
+        return False
+    targets = os.environ.get("RAUC_TARGET_SLOTS", "").split()
+    image_classes = {os.environ.get(f"RAUC_IMAGE_CLASS_{slot}") for slot in targets}
+    image_classes.discard(None)
+    return image_classes == {"certs"}
+
+
+def consume_downgrade_override(transaction, booted, incoming):
+    if not TRANSACTION_ID.fullmatch(transaction):
+        return False
+    runtime = Path(os.environ.get("CERALIVE_RAUC_RUNTIME_DIR", "/run"))
+    permit = runtime / f"ceralive-rauc-downgrade-{transaction}"
+    try:
+        info = permit.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            return False
+        if permit.read_bytes() != f"{booted} {incoming}\n".encode("ascii"):
+            return False
+        permit.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def refuse(reason, detail):
+    message = f"{reason}: {detail}"
+    syslog.syslog(syslog.LOG_WARNING, message)
+    print(f"<< error {message}", file=sys.stderr)
+    return 1
+
+
+def main():
+    # RAUC mounts the bundle before running this handler. The broker and drain
+    # publish their fence before the final writer check, so they either see the
+    # mounted install or stop it here. A fence being published ends in .new.
+    fence_dir = Path(os.environ.get("CERALIVE_POWER_FENCE_DIR") or "/run/ceralive-power/fence.d")
+    for fence in fence_dir.glob("[!.]*"):
+        if not fence.name.endswith(".new") and fence.exists():
+            print(
+                f"ceralive: a power-off or reboot is pending ({fence.name}); "
+                "this install is refused before writing",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        manifest = read_bundle_manifest()
+        if is_certificate_rotation(manifest):
+            return 0
+        # read_file() alone accepts defaults for missing keys. Require the
+        # version to come from [update], with no [DEFAULT] inheritance.
+        if manifest.defaults():
+            raise ValueError("unexpected manifest defaults")
+        incoming = manifest["update"]["version"]
+        incoming_version = calver(incoming)
+    except (OSError, ValueError, configparser.Error, KeyError):
+        return refuse("os_version_unreadable", "bundle version is missing or invalid")
+
+    try:
+        version_file = Path(os.environ.get(
+            "CERALIVE_OS_RELEASE_VERSION_FILE", "/etc/ceralive/os-release-version"
+        ))
+        booted = version_file.read_bytes().decode("ascii").removesuffix("\n")
+        booted_version = calver(booted)
+    except (OSError, ValueError):
+        return refuse("os_version_unreadable", "running OS version is missing or invalid")
+
+    if incoming_version >= booted_version:
+        return 0
+
+    transaction = os.environ.get("RAUC_TRANSACTION_ID", "")
+    if consume_downgrade_override(transaction, booted, incoming):
+        message = f"os_downgrade_override: authorized {booted} -> {incoming}, transaction {transaction}"
+        syslog.syslog(syslog.LOG_WARNING, message)
+        print(message, file=sys.stderr)
+        return 0
+    return refuse("os_downgrade_refused", f"bundle {incoming} is older than running OS {booted}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
