@@ -47,7 +47,7 @@ tests/healthcheck-boot-marker.bats	bats	unit	default-bats	boot-scoped health con
 tests/slot-sync-fallback-hold.bats	bats	unit	default-bats	OTA fallback hold, durable boot counts, confirmation and kernel admission
 tests/kernel-state-machine.bats	bats	unit	default-bats	kernel activation and healthcheck crash boundaries, identity prerequisites, quarantine and atomic state writes
 tests/hdmirx-edid-contract.bats	bats	unit	default-bats	HDMI-RX EDID install/enable wiring, unit ordering, per-profile blob hashes, runtime profile resolution + fallback, negative conformance fixtures
-tests/journal-diagnosability.bats	bats	unit	default-bats	journald retention budget, validated persistent machine-id, one-time journal-dir migration
+tests/journal-diagnosability.bats	bats	unit	default-bats	journald retention budget, age limit out of reach of the build clock, validated persistent machine-id, one-time journal-dir migration
 tests/clock-gated-timers.bats	bats	unit	default-bats	persistent calendar timers held until chrony sets the clock (no RTC battery), gate script, units, installer
 tests/ceralive-watchdog-margin.bats	bats	unit	default-bats	ceralive.service WatchdogSec=90s drop-in, installer, app-layer gate on the packaged unit's own watchdog, and the value a real manager hands the backend
 tests/srtla-send-unit.bats	bats	unit	default-bats	srtla_send in its own unit so a CeraUI restart keeps the stream: launcher, unit, installer, real user manager
