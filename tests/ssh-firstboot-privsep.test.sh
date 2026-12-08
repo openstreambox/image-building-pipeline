@@ -131,7 +131,13 @@ mount --bind "${TMP}/shadow" /etc/shadow
 # Seed the main sshd_config the guard's drop-in extends (the image ships it).
 printf 'Include /etc/ssh/sshd_config.d/*.conf\n' >/etc/ssh/sshd_config
 export PATH="${BIN}:\$PATH"
-export CERALIVE_SSH_STATE_DIR="${TMP}/state"
+# The data partition's stand-in is a file system of its own, as /data is: the
+# guard takes nothing for the backend's settings, and no absence of them, from
+# the file system that holds /etc/shadow.
+mkdir -p "${TMP}/data"
+mount -t tmpfs none "${TMP}/data"
+mkdir -p "${TMP}/data/ceralive"
+export CERALIVE_SSH_STATE_DIR="${TMP}/data/ceralive/ssh"
 bash "${FIRSTBOOT_SH}"
 test -d /run/sshd
 REPRO_EOF
