@@ -4709,7 +4709,7 @@ boot of that slot, with no mount to be skipped, hidden or lost. Four rules:
 
 **The journald budget is against `/data`, not the rootfs.** `/var/log` is bind-mounted
 from `/data/log`, so `10-ceralive-journal.conf` states `Storage=persistent` plus an
-explicit `SystemMaxUse=256M` / `SystemKeepFree=1G` / `SystemMaxFiles=16` — a journal
+explicit `SystemMaxUse=256M` / `SystemKeepFree=1G` / `SystemMaxFiles=100`: a journal
 that fills `/data` does not merely lose logs, it breaks OTA downloads, the cert
 store and CeraUI config writes. `RateLimitIntervalSec=`/`RateLimitBurst=` are journald's
 **per-service** limits (`systemd-journald.conf(5)`: "this rate limiting is applied
@@ -4730,9 +4730,11 @@ first file with a real date under a month old, whenever the clock was set; a
 board with short boots has no such file and kept the running boot only, without
 its first seconds. The line is `100year` and stays as digits plus
 one unit CeraUI's log page reads (`y` or `year`, not `years`): the page takes its
-ceiling from this file and refuses every retention setting without one. Size,
-keep-free and file count are the limits that bind. `journalctl --vacuum-time` applies
-the same rule to the same files.
+ceiling from this file and refuses every retention setting without one.
+`journalctl --vacuum-time` applies the same age rule to the same files. Size,
+keep-free and file count are the limits that bind. Once the build is a month
+old a boot leaves two or three small archived files, so the count stays at
+journald's default of 100: at 16 the journal reached back about seven boots.
 
 **The journal-directory cleanup is a ONE-TIME MIGRATION and must never become a
 collector.** `ceralive-journal-gc` retains the live machine-id's directory plus **at
@@ -4747,8 +4749,9 @@ periodic or unstamped**: a fault that quietly cleans up after itself is a fault
 nobody fixes, and the point of the machine-id work above is that there is nothing
 left to collect.
 
-Guards: `tests/journal-diagnosability.bats` (25 cases: installers and their
-fail-closed legs, the age limit out of reach yet readable by the log page, both
+Guards: `tests/journal-diagnosability.bats` (26 cases: installers and their
+fail-closed legs, the age limit out of reach yet readable by the log page, the
+file count not below journald's default, both
 audited defects as absence guards, every malformed shape, byte-equality across a
 simulated reboot AND a simulated A/B slot flip, the adopt
 path, the restart-only-when-changed rule, the unit ordering, and the GC's
