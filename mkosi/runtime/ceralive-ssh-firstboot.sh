@@ -59,6 +59,8 @@ HARDENING_DROPIN="${DROPIN_DIR}/99-ceralive-hardening.conf"
 # Persistence root: prefer /data (survives reboots AND A/B OTA slot swaps) so the
 # regenerated host identity is generated ONCE and then reused for the device's
 # whole lifetime. Fall back to /etc/ceralive on an image with no /data partition.
+# CERALIVE_SSH_STATE_DIR (and the override of the settings path below) are for
+# tests: they stand in for a mounted /data, so nothing in the image may set them.
 if [ -n "${CERALIVE_SSH_STATE_DIR:-}" ]; then
     STATE_DIR="${CERALIVE_SSH_STATE_DIR}"
     ON_DATA=1
@@ -165,8 +167,12 @@ SETTLED, NO_PASSWORD, NOT_PUT, CANNOT_TELL = 0, 10, 11, 12
 # What passwd writes for yescrypt: parameters as crypt_gensalt makes them for
 # its eleven cost factors (j75 and j85 for 1 and 2, j7T to jFT for 3 to 11; 5,
 # j9T, is the default), a 22-character salt, a 43-character hash. ASCII only.
+# The last character of each carries fewer bits (two of the salt's 128, four of
+# the hash's 256), so only some characters can stand there.
 ENTRY = re.compile(
-    r"\$y\$j(?:[78]5|[7-9A-F]T)\$[./A-Za-z0-9]{22}\$[./A-Za-z0-9]{43}", re.ASCII
+    r"\$y\$j(?:[78]5|[7-9A-F]T)"
+    r"\$[./A-Za-z0-9]{21}[./01]\$[./A-Za-z0-9]{42}[./0-9A-D]",
+    re.ASCII,
 )
 ENTRY_MAX = 73
 SETTINGS_MAX = 8 * 1024 * 1024  # the backend's own bound for this file
@@ -189,6 +195,21 @@ def not_json(name):
     raise ValueError(name)
 
 
+# As the backend opens it: no link anywhere on the path, not only at its end.
+def open_settings(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    parts = [part for part in os.path.abspath(path).split("/") if part]
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(parts[-1], flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
 def slot_entry():
     with open("/etc/shadow", "rb") as handle:
         for line in handle:
@@ -199,7 +220,7 @@ def slot_entry():
 
 
 try:
-    fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    fd = open_settings(config)
 except FileNotFoundError:
     sys.exit(NO_PASSWORD)
 except OSError:
@@ -209,10 +230,24 @@ try:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             sys.exit(CANNOT_TELL)
+        if info.st_size > SETTINGS_MAX:
+            sys.exit(CANNOT_TELL)
+        # The settings live on the data partition. A file on the slot's own
+        # file system (under the mount point, should the partition not be
+        # there after all) is not the backend's.
+        if info.st_dev == os.stat("/etc/shadow").st_dev:
+            sys.exit(CANNOT_TELL)
         raw = handle.read(SETTINGS_MAX + 1)
+        after = os.fstat(handle.fileno())
 except OSError:
     sys.exit(CANNOT_TELL)
-if len(raw) > SETTINGS_MAX:
+# As the backend reads it: a file that changed under the read is not used.
+if (
+    len(raw) != info.st_size
+    or after.st_size != info.st_size
+    or after.st_mtime_ns != info.st_mtime_ns
+    or after.st_ctime_ns != info.st_ctime_ns
+):
     sys.exit(CANNOT_TELL)
 try:
     settings = json.loads(raw.decode("utf-8"), object_pairs_hook=members, parse_constant=not_json)

@@ -584,7 +584,7 @@ assert_backend_ssh_settings() {
 password_stack_writes_yescrypt() { # <PAM file>
   awk '
     { sub(/#.*/, "") }
-    $1 == "password" && /(^|[[:space:]\/])pam_unix\.so([[:space:]]|$)/ {
+    $1 ~ /^-?password$/ && /(^|[[:space:]\/])pam_unix\.so([[:space:]]|$)/ {
       lines++
       named = 0
       for (i = 1; i <= NF; i++) {

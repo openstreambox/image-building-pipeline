@@ -116,14 +116,25 @@ pipes it to `chpasswd -e`. The entry is a password hash: the script never holds
 it in a shell variable, an argument, the environment or a file of its own, the
 process prints nothing and can leave no core file (its own limit, and
 `LimitCORE=0` on the unit), and the script switches shell tracing off as its
-first command. `chpasswd` replaces `/etc/shadow` through its own root-only
-temporary file in `/etc` and leaves the previous content in `/etc/shadow-`
-(see Limits). **The script never writes, moves or removes the settings file.**
+first command. `chpasswd` replaces `/etc/shadow` through its own temporary
+file in `/etc`, with the owner and mode of `/etc/shadow`, and leaves the
+previous content in `/etc/shadow-` (see Limits). The image installs no program
+that collects core dumps; one that takes them through a pipe would not be held
+back by the limit. **The script never writes, moves or removes the settings file.**
 
 The file is read as strictly as the backend reads it: UTF-8 without a byte
 order mark, one JSON object, no member named twice at any depth, no `NaN` or
 `Infinity`. The backend sets a file aside that fails any of these and starts
-without a password, so the script takes no entry from such a file either.
+without a password, so the script takes no entry from such a file either. The
+file is opened as the backend opens it, with no link followed on any directory
+of the path, and it is not used if its size or times changed during the read;
+the backend waits in both cases, and for the script they are row 6. In
+two corners the script is the stricter one and locks the account until the
+backend's step, where the backend would read the file: nesting deeper than
+python's limit, and a whole number of more than 4,300 digits. A file that is
+well-formed and fails the backend's settings schema is set aside by the
+backend too, but with both fields carried over into the new file, so the entry
+the script put on stays the right one.
 
 **Which entry is put on.** Only one that is exactly what this image's `passwd`
 writes: yescrypt, 73 characters, `$y$`, the cost parameters (`j9T` as shipped;
@@ -160,7 +171,7 @@ backend may have set since.
 | 3 | The settings hold no password to put back: no `config.json` (the first boot of a card, wiped data), a file the backend would set aside (see "How it is read"), no non-empty string `ssh_pass`, or no `ssh_pass_hash` in the form above | locks the account (`usermod -p '!'`, which also drops the slot's old hash; an entry that is already only a lock is left alone) | on; no password works until the backend has set one |
 | 4 | The settings' entry cannot be put onto the slot: `chpasswd -e` fails or does not come back within 30 s, or the slot does not hold the entry afterwards | locks the account, as in row 3 | on; no password works until the backend has set it |
 | 5 | Row 3 or 4, and the lock fails too | goes on with the rest of the hardening | **off for that boot** |
-| 6 | Nobody can vouch for the settings: `config.json` is there and is a link, not a plain file, not owned by root, writable by group or others, larger than 8 MiB or unreadable; `/etc/shadow` cannot be read; or `python3` does not start | leaves the slot's entry alone | **off for that boot** |
+| 6 | Nobody can vouch for the settings: `config.json` is there and is a link or reached through one, not a plain file, not owned by root, writable by group or others, larger than 8 MiB, unreadable, changed while it was read, or on the slot's own file system; `/etc/shadow` cannot be read; or `python3` does not start | leaves the slot's entry alone | **off for that boot** |
 | 7 | Data partition not mounted, whatever `/etc/fstab` says | leaves the slot's entry alone and skips `chage -d 0` | **off for that boot** |
 | 8 | Lab debug image | nothing; the injected password stays | on |
 
@@ -172,7 +183,11 @@ lock failed. In all three, password login over SSH is off instead.
 
 **Without its data partition the box takes no password login over SSH.** That
 is every boot in which `/data` is not mounted; every image built here has one,
-and the script does not ask `/etc/fstab` whether this one should. Key login
+and the script does not ask `/etc/fstab` whether this one should. A second
+test stands behind the mount check: settings that lie on the same file system
+as `/etc/shadow`, as a file under the mount point would, are never used (row
+6). The lab debug image is the one exception: it keeps its injected password
+on every boot (row 8). Key login
 then goes by the fallback key stores under `/etc/ceralive` on the slot, since
 the usual ones live on the data partition too (action 4). They hold a support
 key if the image was built with one, and any key that was added during an
@@ -238,7 +253,9 @@ through each row above in a rootless namespace (made-up entries, a settings
 file in the form the backend writes, traced runs) and both build checks against
 fixtures. CI sets `CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT=required`, so a
 runner that cannot make the namespace fails the job instead of skipping the
-runs. `tests/remote-access.bats` checks the `/run` file against the real sshd.
+runs. One rule is pinned in the source only: a settings file that changes
+while it is read cannot be staged without a race, so the test checks that the
+script compares the file's size and times before and after the read. `tests/remote-access.bats` checks the `/run` file against the real sshd.
 
 The release gate adds `ceralive.ci_uart=1` for one boot. That condition starts a
 non-restarting UART service with a device-enforced 180-second timeout. It accepts

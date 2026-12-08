@@ -66,6 +66,9 @@ done
 command -v python3 >/dev/null 2>&1 || fail "python3 is needed (the guard reads the backend's settings with it)"
 
 TMP="$(mktemp -d)"
+# The guard follows no link on the way to the settings, so the test's own path
+# to them must hold none.
+TMP="$(cd -P "${TMP}" && pwd -P)"
 trap 'rm -rf "${TMP}"' EXIT
 
 # ---------------------------------------------------------------------------
@@ -89,6 +92,12 @@ grep -Eq '^[[:space:]]*set[[:space:]]+-[a-z]*x' "${FIRSTBOOT_SH}" \
 # pinned here: settings that are not root's own file are never used.
 grep -Fq 'info.st_uid != 0' "${FIRSTBOOT_SH}" \
   || fail "ceralive-ssh-firstboot.sh no longer refuses a settings file that root does not own"
+# A file that changes while it is read cannot be staged here without a race. The
+# comparison of the file's state before and after the read is pinned instead.
+for field in 'len(raw) != info.st_size' 'after.st_size != info.st_size' 'after.st_mtime_ns != info.st_mtime_ns' 'after.st_ctime_ns != info.st_ctime_ns'; do
+  grep -Fq "${field}" "${FIRSTBOOT_SH}" \
+    || fail "ceralive-ssh-firstboot.sh no longer refuses settings that changed while it read them (${field})"
+done
 grep -Eq '^Include /run/ceralive-ssh/sshd_config\.d/\*\.conf$' "${INCLUDE_CONF}" \
   || fail "ceralive-sshd-runtime.conf no longer includes the guard's /run directory"
 grep -Fq '"${src}/ceralive-sshd-runtime.conf" /etc/ssh/sshd_config.d/00-ceralive-runtime.conf' "${POSTINST}" \
@@ -104,6 +113,12 @@ grep -Fq 'resource.setrlimit(resource.RLIMIT_CORE, (0, 0))' "${FIRSTBOOT_SH}" \
   || fail "the process that holds the entry may leave a core file"
 grep -qx 'LimitCORE=0' "${RUNTIME}/ceralive-ssh-firstboot.service" \
   || fail "ceralive-ssh-firstboot.service may leave a core file of the guard"
+
+# The two test hooks stand in for a mounted data partition. Nothing that ships
+# may set them: the guard would then take a path for the settings on trust.
+if grep -rnE 'CERALIVE_(SSH_STATE_DIR|BACKEND_CONFIG)=' "${PIPELINE_DIR}/mkosi" "${PIPELINE_DIR}/manifests" >/dev/null 2>&1; then
+  fail "something in the image sets CERALIVE_SSH_STATE_DIR or CERALIVE_BACKEND_CONFIG: the guard would count /data as mounted without looking"
+fi
 
 # The runs in Part B are the only place the unmodified guard is exercised. CI
 # must not be able to skip them quietly.
@@ -132,9 +147,10 @@ pam_line 'obscure # yescrypt' >"${TMP}/pam-comment-only"
 { pam_line 'obscure yescrypt yescrypt'; pam_line 'obscure'; } >"${TMP}/pam-named-twice"
 pam_line 'obscure yescrypt sha512' >"${TMP}/pam-two-schemes"
 { pam_line 'obscure yescrypt'; pam_line 'obscure'; } >"${TMP}/pam-second-line"
+{ pam_line 'obscure yescrypt'; printf -- '-'; pam_line 'obscure sha512'; } >"${TMP}/pam-dash-line"
 printf 'password\trequired\tpam_permit.so yescrypt\n' >"${TMP}/pam-other-module"
 app_check assert_ssh_password_scheme "${TMP}/pam-yescrypt" || fail "build check: a password stack that writes yescrypt was refused"
-for bad in sha512 commented-out trailing-comment comment-only named-twice two-schemes second-line other-module missing; do
+for bad in sha512 commented-out trailing-comment comment-only named-twice dash-line two-schemes second-line other-module missing; do
   app_check assert_ssh_password_scheme "${TMP}/pam-${bad}" \
     && fail "build check: a password stack that does not only write yescrypt passed (${bad}), and the guard would lock that image's account at every boot"
 done
@@ -192,7 +208,7 @@ mkdir -p "${BIN}" "${TMP}/home" "${TMP}/root-home" "${TMP}/etc-keep" "${TMP}/dat
 # Made-up entries in the form the image's passwd writes (yescrypt). OLD is what a
 # stale slot holds, NOW is the entry in the backend's settings, NEXT is one set
 # later in a boot. PASSWORD stands for the password the backend shows.
-entry() { printf '$y$j9T$MadeUpSaltForThisTest.$%s' "$(printf '%-43s' "$1" | tr ' ' 'x')"; }
+entry() { printf '$y$j9T$MadeUpSaltForThisTest.$%s' "$(printf '%-43s' "$1" | tr ' ' '.')"; }
 OLD="$(entry EntryForThisTestOnlyOLD)"
 NOW="$(entry EntryForThisTestOnlyNOW)"
 NEXT="$(entry EntryForThisTestOnlyNEXT)"
@@ -272,7 +288,8 @@ for f in ld.so.cache ld.so.conf ld.so.conf.d nsswitch.conf alternatives; do
 done
 
 # One "boot" = a fresh /run and the /etc of one slot (only its shadow file is
-# carried from boot to boot). $1 slot, $2 data|nodata|nofstab, then actions:
+# carried from boot to boot). $1 slot, $2 data|nodata|nofstab|onslot (the
+# settings on the slot's own file system, as under a mount point), then actions:
 #   guard           the guard, as ceralive-ssh-firstboot.service runs it
 #   guard-traced    the same, started with shell tracing on
 #   guard-keyfail   the same, failing at its host-key step (after the password step)
@@ -295,6 +312,12 @@ printf 'Include /etc/ssh/sshd_config.d/*.conf\n' >/etc/ssh/sshd_config
 case "\${mode}" in
   data)    printf 'PARTLABEL=data\t/data\text4\tdefaults,noatime,nofail\t0\t2\n' >/etc/fstab
            export CERALIVE_SSH_STATE_DIR="${STATE}" ;;
+  onslot)  printf 'PARTLABEL=data\t/data\text4\tdefaults,noatime,nofail\t0\t2\n' >/etc/fstab
+           export CERALIVE_SSH_STATE_DIR="${STATE}"
+           mkdir -p /etc/under-data/ceralive
+           cp "${CONFIG}" /etc/under-data/ceralive/config.json
+           chmod 0600 /etc/under-data/ceralive/config.json
+           export CERALIVE_BACKEND_CONFIG=/etc/under-data/ceralive/config.json ;;
   nodata)  printf 'PARTLABEL=data\t/data\text4\tdefaults,noatime,nofail\t0\t2\n' >/etc/fstab ;;
   nofstab) : >/etc/fstab ;;
 esac
@@ -517,7 +540,9 @@ with_entry "\"${NOW/j9T/j9U}\"";                                        no_passw
 for never in jGT j6T j5T j95 j65 j7U; do
   with_entry "\"${NOW/j9T/${never}}\"";                                 no_password_case "yescrypt entry with a cost passwd never writes (${never})"
 done
-with_entry "\"${NOW/Test./Test}\"";                                     no_password_case "yescrypt entry with a short salt"
+with_entry "\"${NOW/Test./Tes.}\"";                                     no_password_case "yescrypt entry with a short salt"
+with_entry "\"${NOW/Test./Test2}\"";                                    no_password_case "yescrypt entry whose salt ends as no salt can"
+with_entry "\"${NOW%?}E\"";                                             no_password_case "yescrypt entry whose hash ends as no hash can"
 with_entry "\"${NOW/Test./Test..}\"";                                   no_password_case "yescrypt entry with a long salt"
 with_entry "\"${NOW/j9T/j\u0669T}\"";                                   no_password_case "entry with a digit that is not ASCII"
 with_entry '""';                                                        no_password_case "empty entry"
@@ -575,6 +600,17 @@ settings_with "${NOW}"; mv "${CONFIG}" "${CONFIG}.real"; ln -s "${CONFIG}.real" 
 boot A data guard;                    cannot_tell_case "settings that are a link"
 [[ -L "${CONFIG}" && -f "${CONFIG}.real" ]] || fail "settings that are a link: the guard moved or removed the link or its target"
 rm -f "${CONFIG}" "${CONFIG}.real"
+# A link further up the path: the settings are a plain file of root's, in a
+# directory that is reached through a link.
+settings_with "${NOW}"; mv "${TMP}/data/ceralive" "${TMP}/data/ceralive.real"; ln -s ceralive.real "${TMP}/data/ceralive"; set_slot A "${OLD}"
+boot A data guard;                    cannot_tell_case "settings in a directory that is a link"
+[[ -L "${TMP}/data/ceralive" && -f "${TMP}/data/ceralive.real/config.json" ]] || fail "settings in a directory that is a link: the guard moved or removed the link or its target"
+rm -f "${TMP}/data/ceralive"; mv "${TMP}/data/ceralive.real" "${TMP}/data/ceralive"
+# Well-formed settings of root's that lie on the slot's own file system: what the
+# guard would find under the mount point if the data partition were not there
+# after all.
+settings_with "${NOW}"; set_slot A "${OLD}"
+boot A onslot guard;                  cannot_tell_case "settings on the slot's own file system"
 settings_with "${NOW}"; chmod 0660 "${CONFIG}"; set_slot A "${OLD}"
 boot A data guard;                    cannot_tell_case "group-writable settings"
 is "group-writable settings: the guard changed the file's mode" "$(stat -c %a "${CONFIG}")" 660
@@ -591,8 +627,8 @@ if [[ "$(id -u)" == 0 ]]; then
   cp "${CONFIG}" "${TMP}/foreign-settings.json"; chmod 0644 "${TMP}/foreign-settings.json"
   chown 65534 "${TMP}/foreign-settings.json" && foreign="${TMP}/foreign-settings.json"
 else
-  for f in /usr/lib/os-release /usr/bin/env /bin/sh; do
-    if [[ -f "${f}" && ! -L "${f}" && -r "${f}" && "$(stat -c %u "${f}")" != "$(id -u)" && "$(stat -c %A "${f}")" != ?????w* && "$(stat -c %A "${f}")" != ????????w? ]]; then foreign="${f}"; break; fi
+  for f in /usr/lib/os-release /usr/bin/env /usr/bin/true; do
+    if [[ -f "${f}" && ! -L "${f}" && "$(realpath "${f}")" == "${f}" && -r "${f}" && "$(stat -c %u "${f}")" != "$(id -u)" && "$(stat -c %A "${f}")" != ?????w* && "$(stat -c %A "${f}")" != ????????w? ]]; then foreign="${f}"; break; fi
   done
 fi
 [[ -n "${foreign}" ]] || fail "found no file of another owner to stand in for foreign settings"
