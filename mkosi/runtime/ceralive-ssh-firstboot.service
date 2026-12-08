@@ -1,11 +1,13 @@
 [Unit]
 Description=CeraLive SSH hardening, persistent identity, and CI-key guard
 Documentation=file:///usr/share/doc/ceralive/ssh-hardening.md
-# Task 10 / SC4. Four scoped actions (see the script header): regenerate the
+# Task 10 / SC4. Five scoped actions (see the script header): regenerate the
 # baked shared SSH host keys into a per-device identity, drop in
-# PermitRootLogin prohibit-password, and expire the ceralive password once so the
-# first interactive login forces a change, and link the empty /data-backed
-# authorized-key store. Nothing more (no fail2ban/UFW/auditd).
+# PermitRootLogin prohibit-password, mark the ceralive password expired once per
+# card, link the empty /data-backed authorized-key store, and put the ceralive
+# password entry from the backend's settings onto the booted slot (or leave no
+# password that logs in over SSH where it cannot know the right one). Nothing
+# more (no fail2ban/UFW/auditd).
 #
 # MUST complete before sshd accepts any connection on every boot. Initial boot
 # replaces the shared baked host-key fingerprint; later boots purge unauthorized
@@ -33,6 +35,14 @@ Conflicts=shutdown.target
 Before=shutdown.target
 After=local-fs.target data.mount
 Before=ssh.service ssh.socket
+# The backend (ceralive.service) sets the ceralive password at its first start and
+# shows it to the signed-in owner. This unit marks that account "password must be
+# changed" once per card (chage -d 0), and setting a password clears the mark. So
+# the mark has to come first: set after the backend's password it would make the
+# first SSH login demand a new one, and the password the owner is shown would stop
+# working until the backend puts it back at its next start. Ordering only: the
+# backend starts whether or not this unit succeeds.
+Before=ceralive.service
 # Persisted per-device host identity lives on /data (survives reboots + A/B OTA
 # slot swaps). data.mount is a soft ordering: images with no /data partition fall
 # back to /etc/ceralive inside the script (mountpoint-guarded), so do NOT make the
@@ -43,6 +53,13 @@ ConditionPathExists=/etc/ssh
 Type=oneshot
 ExecStart=/usr/local/sbin/ceralive-ssh-firstboot
 RemainAfterExit=yes
+# A oneshot has no start timeout by default, and the backend is ordered after
+# this unit. A hung step (host-key generation, a stuck file system) would hold
+# the backend back for good. On a timeout this unit fails: sshd stays down for
+# that boot (RequiredBy= below) and the backend starts.
+TimeoutStartSec=90
+# The script handles a password entry: no core file of it or of its children.
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

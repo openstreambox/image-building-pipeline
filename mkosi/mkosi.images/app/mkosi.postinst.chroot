@@ -231,6 +231,7 @@ install_first_party_apps() {
       || die "ceralive-device did not install ceralive.service"
     systemctl enable ceralive.service
     log "enabled ceralive.service for multi-user boot"
+    assert_backend_ssh_settings
     keep_ceraui_workdir_helpers
   fi
 }
@@ -546,6 +547,63 @@ gate_ceralive_watchdog_margin() {
 }
 
 # ---------------------------------------------------------------------------
+# The SSH guard in the runtime layer (ceralive-ssh-firstboot) takes the default
+# user's password entry from the backend's settings file. Two things it relies
+# on are checked here, in the image's last layer, so that a mismatch stops a
+# build and never locks the default user on boxes in the field.
+#
+# assert_backend_ssh_settings: the guard reads two fields by name, `ssh_pass`
+# (the password the backend shows) and `ssh_pass_hash` (the /etc/shadow entry it
+# made for it). The packaged backend is one compiled file that still carries its
+# settings schema as text: both names must be there as neighbouring members of
+# one object, each defined by a call, which is how the schema reads after the
+# bundler (`ssh_pass:x().optional(),ssh_pass_hash:x().optional()`). The bare
+# words are not enough: log redaction and the damaged-file path name them too
+# and would survive a rename of the schema. A bundler that writes the schema
+# differently stops the build here as well; this pattern is then what to
+# update, after reading what the backend saves. The backend's own test of the
+# saved file is the other half of this check.
+#
+# assert_ssh_password_scheme: the guard puts an entry on only in the form this
+# image's passwd writes, and it accepts yescrypt alone. passwd writes what
+# pam_unix is told to in the password stack, as it stands after every package
+# of the image is installed. $1: the PAM file (tests).
+# ---------------------------------------------------------------------------
+backend_names_ssh_settings() { # <backend file>
+  local member='[A-Za-z_$][A-Za-z0-9_$.]*\(\)[^,{}]{0,80}'
+  LC_ALL=C grep -aqE "[{,]ssh_pass:${member},ssh_pass_hash:${member}[,}]" "$1"
+}
+assert_backend_ssh_settings() {
+  local root="${1:-}"
+  local backend="${root}/usr/local/bin/ceralive"
+  [[ -f "${backend}" ]] || die "ceralive-device did not install ${backend}"
+  backend_names_ssh_settings "${backend}" \
+    || die "the installed backend's settings schema does not hold ssh_pass and ssh_pass_hash side by side: ceralive-ssh-firstboot reads both and would lock the default user at every boot"
+  log "the installed backend's settings schema names ssh_pass and ssh_pass_hash, as ceralive-ssh-firstboot reads them"
+}
+password_stack_writes_yescrypt() { # <PAM file>
+  awk '
+    { sub(/#.*/, "") }
+    $1 ~ /^-?password$/ && /(^|[[:space:]\/])pam_unix\.so([[:space:]]|$)/ {
+      lines++
+      named = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i == "yescrypt") named = 1
+        if ($i ~ /^(md5|bigcrypt|sha256|sha512|blowfish|gost_yescrypt)$/) other++
+      }
+      yescrypt += named
+    }
+    END { exit !(lines >= 1 && yescrypt == lines && other == 0) }
+  ' "$1" 2>/dev/null
+}
+assert_ssh_password_scheme() {
+  local pam="${1:-/etc/pam.d/common-password}"
+  password_stack_writes_yescrypt "${pam}" \
+    || die "ceralive-ssh-firstboot accepts yescrypt password entries only, and ${pam} does not make passwd write them"
+  log "passwd writes yescrypt entries, the form ceralive-ssh-firstboot accepts"
+}
+
+# ---------------------------------------------------------------------------
 # finalize_image_apt_source — optional single signed apt source (fork release,
 # CERALIVE_IMAGE_APT_SOURCE=1). Runs after this layer's last apt transaction and
 # lock capture: the build-time Debian and first-party sources are replaced by the
@@ -573,6 +631,7 @@ main() {
     log "no first-party .debs staged at ${FIRST_PARTY_DIR} (offline/dev build) — installing nothing"
   fi
   gate_ceralive_watchdog_margin
+  assert_ssh_password_scheme
 
   # Staging hygiene: the staging tree must NEVER ship in the final image. Stage 3
   # consumes it (local .deb install above) BEFORE removing it.

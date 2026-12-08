@@ -459,6 +459,29 @@ probe_orders_after ceralive-healthcheck.service ceralive-dpkg-recover.service \
   || fail 'healthcheck can start before dpkg recovery'
 echo 'systemd-ordering-cycle: Part E dpkg recovery ordering OK (filesystem, recovery, app, confirmation)'
 
+# --- Part E2: the SSH guard runs before the backend that sets the password -------
+# The guard expires the default user's password once per card; the backend then
+# sets the password it shows. The other order would leave the shown password
+# expired. Images ship sshd off, and then the guard's Before=ssh.socket reaches
+# nothing the backend waits for, so the probe runs with SSH out of the boot
+# transaction: only the guard's own Before=ceralive.service can order the two.
+ssh_wants=("${ETC}/sockets.target.wants/ssh.socket" "${ETC}/multi-user.target.wants/ssh.service")
+mkdir -p "${TMP}/ssh-wants"
+for link in "${ssh_wants[@]}"; do
+  [[ -L "${link}" ]] && mv "${link}" "${TMP}/ssh-wants/$(basename "$(dirname "${link}")").$(basename "${link}")"
+done
+probe_orders_after ceralive.service ceralive-ssh-firstboot.service \
+  || fail 'with sshd off, ceralive.service can start before the SSH guard has expired the default password'
+# The backend now waits for the guard, and a oneshot has no start timeout by
+# default: without one a hung guard would keep the backend from ever starting.
+grep -Eq '^TimeoutStartSec=[1-9][0-9]*(s|sec|min)?$' "${FIRSTBOOT}" \
+  || fail 'ceralive-ssh-firstboot.service has no start timeout, so a hung guard would hold ceralive.service back for good'
+for link in "${ssh_wants[@]}"; do
+  kept="${TMP}/ssh-wants/$(basename "$(dirname "${link}")").$(basename "${link}")"
+  [[ -L "${kept}" ]] && mv "${kept}" "${link}"
+done
+echo 'systemd-ordering-cycle: Part E2 SSH guard ordering OK (guard, then the backend that sets the password)'
+
 # --- Part F: ROCK growth -> mount -> growfs -> readiness -> consumers ----
 for edge in \
   'data.mount ceralive-grow-data.service' \

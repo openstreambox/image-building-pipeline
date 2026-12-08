@@ -138,6 +138,7 @@ tests/uart-bootstrap-tty.test.sh	shell	unit	default-shell	tty-class-aware stty: 
 tests/postinst-module-contract.test.sh	shell	unit	default-shell	every postinst registry function resolves from a bare source
 tests/systemd-ordering-cycle.test.sh	shell	unit	default-shell	zero ordering cycles plus the sysinit-phase ordering probe
 tests/ssh-firstboot-privsep.test.sh	shell	unit	default-shell	/run/sshd is created before sshd -t on an empty-/run first boot
+tests/ssh-firstboot-password-entry.test.sh	shell	unit	default-shell	the default user's password entry comes from the backend's settings and is put onto the booted slot before sshd; no boot lets an older password in over SSH
 tests/ssh-enablement-contract.test.sh	shell	unit	default-shell	production ssh stays disabled: no SIGPIPE-racing unit probe, landed-disable assertion, first-boot preset
 tests/data-persistence-public-symlink.test.sh	shell	unit	default-shell	the /data seeding loop preserves the frontend public symlink
 tests/ceraui-workdir-helpers.test.sh	shell	unit	default-shell	the captive-portal helper stays reachable through the /data bind over /opt/ceralive and follows OTAs
