@@ -72,14 +72,19 @@ empty-`/run` first boot end-to-end in a rootless namespace (runtime).
    `PermitRootLogin prohibit-password`. Key-based root is retained for recovery;
    only password authentication for root is refused. This file is rewritten on
    every boot so a fresh OTA slot is always hardened.
-3. **Password-expired mark for the default user.** On the first boot only
-   (guarded by a flag at `<state>/ssh-firstboot.done`), the script runs
-   `chage -d 0 ceralive`, which marks the account's password as expired. Setting
-   a password clears the mark (`passwd` records the day of the change). The
-   backend sets the password at its first start, after this unit, so the mark
-   does not last to the first login (see "Default user" below). The mark is
-   never put on a password the backend has set: not when action 5 has just put
-   the backend's entry onto the slot, and not by a second run in the same boot.
+3. **Password-expired mark for the default user.** On the first boot of a card
+   (guarded by a flag at `<state>/ssh-firstboot.done`), and only while the
+   account is locked, the script runs `chage -d 0 ceralive`, which marks the
+   account's password as expired. Setting a password clears the mark (`passwd`
+   records the day of the change). The backend sets the password at its first
+   start, after this unit, so the mark does not last to the first login (see
+   "Default user" below). The mark is never put on an account that has a
+   password, since nothing would clear it again: not when action 5 has just put
+   the backend's entry onto the slot, not on a slot's entry that was left for
+   the console, and not by a second run in the same boot. In each of these
+   cases the flag is written all the same, so no later boot makes up for the
+   mark. A boot without the data partition cannot read the flag: it sets no
+   mark and writes no flag.
 4. **Persistent authorized-key paths.** The script creates empty ceralive and
    root stores at `/data/ceralive/ssh/{authorized_keys,root_authorized_keys}` with
    mode `0600`, then links each account's slot-local `authorized_keys` path to its
@@ -107,19 +112,35 @@ removes the entry with them.
 
 **How it is read.** One `python3 -I` process opens the file once, read-only,
 takes both fields from that one read, compares the entry with the slot's and
-pipes it to `chpasswd -e`. The entry is a password hash: it is never in a shell
-variable, an argument, the environment or a temporary file, the process prints
-nothing, and the script switches shell tracing off as its first command. **The
-script never writes, moves or removes the settings file.**
+pipes it to `chpasswd -e`. The entry is a password hash: the script never holds
+it in a shell variable, an argument, the environment or a file of its own, the
+process prints nothing and can leave no core file (its own limit, and
+`LimitCORE=0` on the unit), and the script switches shell tracing off as its
+first command. `chpasswd` replaces `/etc/shadow` through its own root-only
+temporary file in `/etc` and leaves the previous content in `/etc/shadow-`
+(see Limits). **The script never writes, moves or removes the settings file.**
 
-**Which entry is put on.** Only one that is exactly one line in the form this
-image's `passwd` writes: yescrypt, `$y$<parameters>$<salt>$<hash>`, at most 160
-characters, nothing in front of the `$y$` (so never a lock mark `!` or `*`), no
-`:`, blank or control character, and only together with a non-empty `ssh_pass`.
-The image build stops if `/etc/pam.d/common-password` does not make `passwd`
-write yescrypt (`tls-ssh.sh::assert_ssh_password_scheme`), and if the packaged
-backend does not name both fields (`assert_backend_ssh_settings` in the app
-layer), so a renamed field or another scheme fails a build and never locks
+The file is read as strictly as the backend reads it: UTF-8 without a byte
+order mark, one JSON object, no member named twice at any depth, no `NaN` or
+`Infinity`. The backend sets a file aside that fails any of these and starts
+without a password, so the script takes no entry from such a file either.
+
+**Which entry is put on.** Only one that is exactly what this image's `passwd`
+writes: yescrypt, 73 characters, `$y$`, the cost parameters (`j9T` as shipped;
+`j5T` to `jFT` are the other costs `passwd` can be set to), a salt of 22
+characters and a hash of 43, in the characters `./0-9A-Za-z`. Nothing stands in
+front of the `$y$` (so never a lock mark `!` or `*`) and nothing behind the
+hash, and the entry counts only together with a non-empty `ssh_pass`.
+
+Two checks in the last layer of the image build, after every package is
+installed, keep image and script together. `assert_ssh_password_scheme` stops
+the build unless every `pam_unix.so` password line of
+`/etc/pam.d/common-password` makes `passwd` write yescrypt (a comment does not
+count, a second scheme beside it is refused). `assert_backend_ssh_settings`
+stops it unless the packaged backend's settings schema holds `ssh_pass` and
+`ssh_pass_hash` side by side. It reads the schema in the form the backend's
+bundler writes it, so a change of that form stops a build as well, on purpose.
+A renamed field or another scheme therefore fails a build and never locks
 boxes in the field.
 
 **At boot.** The password step is the first thing `ceralive-ssh-firstboot`
@@ -135,25 +156,29 @@ backend may have set since.
 |---|----------|----------------------|-------------------------|
 | 1 | The slot has the settings' entry (the usual boot) | nothing | on |
 | 2 | The slot has another entry: a slot written by an update, a mirrored slot with an older entry, or a password that was set on this slot and not saved | puts the settings' entry onto the slot (`chpasswd -e`) and reads it back | on, with the password the backend shows |
-| 3 | The settings hold no password to put back: no `config.json` (the first boot of a card, wiped data), a file that is not a JSON object, no non-empty string `ssh_pass`, or no well-formed `ssh_pass_hash` | locks the account (`usermod -p '!'`, which also drops the slot's old hash; an entry that is already only a lock is left alone) | on; no password works until the backend has set one |
+| 3 | The settings hold no password to put back: no `config.json` (the first boot of a card, wiped data), a file the backend would set aside (see "How it is read"), no non-empty string `ssh_pass`, or no `ssh_pass_hash` in the form above | locks the account (`usermod -p '!'`, which also drops the slot's old hash; an entry that is already only a lock is left alone) | on; no password works until the backend has set one |
 | 4 | The settings' entry cannot be put onto the slot: `chpasswd -e` fails or does not come back within 30 s, or the slot does not hold the entry afterwards | locks the account, as in row 3 | on; no password works until the backend has set it |
 | 5 | Row 3 or 4, and the lock fails too | goes on with the rest of the hardening | **off for that boot** |
 | 6 | Nobody can vouch for the settings: `config.json` is there and is a link, not a plain file, not owned by root, writable by group or others, larger than 8 MiB or unreadable; `/etc/shadow` cannot be read; or `python3` does not start | leaves the slot's entry alone | **off for that boot** |
-| 7 | Data partition not mounted (`/etc/fstab` names it, the mount failed) | leaves the slot's entry alone and skips `chage -d 0` | **off for that boot** |
+| 7 | Data partition not mounted, whatever `/etc/fstab` says | leaves the slot's entry alone and skips `chage -d 0` | **off for that boot** |
 | 8 | Lab debug image | nothing; the injected password stays | on |
 
 A password step that did not settle never leaves password login over SSH on
 with the slot's older entry: a failed `chpasswd -e` is row 4 (locked), and a
 lock that fails as well is row 5 (off). In rows 6 and 7 the slot's entry is
-kept on purpose, for the console, and password login over SSH is off instead.
+kept on purpose, for the console, and in row 5 it is still there because the
+lock failed. In all three, password login over SSH is off instead.
 
-**Without its data partition the box takes no password login over SSH, and no
-key login except with a support key built into the image.** The key stores live
-on the data partition too (action 4), so such a boot has empty ones; an image
-built with support keys seeds them into the fallback store, and such a key
-still logs in. The console takes the password this slot last had, and `sudo`
-works with it. Nothing switches password login back on in that boot, also if
-the partition is mounted later by hand.
+**Without its data partition the box takes no password login over SSH.** That
+is every boot in which `/data` is not mounted; every image built here has one,
+and the script does not ask `/etc/fstab` whether this one should. Key login
+then goes by the fallback key stores under `/etc/ceralive` on the slot, since
+the usual ones live on the data partition too (action 4). They hold a support
+key if the image was built with one, and any key that was added during an
+earlier boot without the data partition. Such a key still logs in; no other
+does. The console takes the password this slot last had, and `sudo` works with
+it. Nothing switches password login back on in that boot, also if the
+partition is mounted later by hand.
 
 **The file under `/run`.** `/run/ceralive-ssh/sshd_config.d/10-no-password-login.conf`
 holds `PasswordAuthentication no` and `KbdInteractiveAuthentication no`. sshd
@@ -194,10 +219,12 @@ unit as before, and sshd then does not start on that boot.
   shows does not, until Reset. Only root can write the file.
 - *The backend's own `passwd` failing at its start step.* That step only runs
   when the slot does not have the settings' entry, which after this script
-  means rows 3 to 5. The backend reports the failure and goes on. The worst
-  state is then a locked account: no password logs in, over SSH or at the
-  console, and the dialog shows one that does not work, until a later start or
-  a Reset succeeds. An older password does not log in.
+  means rows 3 to 6. The backend reports the failure and goes on. After rows 3
+  and 4 the worst state is a locked account: no password logs in, over SSH or
+  at the console, and the dialog shows one that does not work, until a later
+  start or a Reset succeeds. After rows 5 and 6 the slot's older entry is still
+  there and logs in at the console; over SSH no password logs in, since
+  password login stays off for that boot whatever the backend's step does.
 - *A locked account and no backend.* On a boot that locks the account (rows 3
   and 4), the console has no password either until the backend has started, as
   on a fresh card.
@@ -208,8 +235,9 @@ unit as before, and sshd then does not start on that boot.
 Tests: `tests/ssh-firstboot-password-entry.test.sh` runs the unmodified script
 through each row above in a rootless namespace (made-up entries, a settings
 file in the form the backend writes, traced runs) and both build checks against
-fixtures; `tests/remote-access.bats` checks the `/run` file against the real
-sshd.
+fixtures. CI sets `CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT=required`, so a
+runner that cannot make the namespace fails the job instead of skipping the
+runs. `tests/remote-access.bats` checks the `/run` file against the real sshd.
 
 The release gate adds `ceralive.ci_uart=1` for one boot. That condition starts a
 non-restarting UART service with a device-enforced 180-second timeout. It accepts

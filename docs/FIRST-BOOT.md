@@ -290,9 +290,10 @@ Source: `ceralive-ssh-firstboot.sh` lines 56-64 (hardening drop-in).
 
 ### 5.3 The password-expired mark
 
-On the very first boot, `ceralive-ssh-firstboot.service` runs `chage -d 0
-ceralive` exactly once (flag-guarded at `/data/ceralive/ssh/ssh-firstboot.done`).
-This marks the account's password as expired. Setting a password clears the
+On the very first boot, while the account is still locked,
+`ceralive-ssh-firstboot.service` runs `chage -d 0 ceralive`, at most once per
+card (flag-guarded at `/data/ceralive/ssh/ssh-firstboot.done`). This marks the
+account's password as expired. Setting a password clears the
 mark. The backend sets the account's password at its first start (a random one
 made on the device, shown to the signed-in owner in the web interface's SSH
 dialog), and the guard is ordered before the backend, so the mark is always set
