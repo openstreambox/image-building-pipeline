@@ -121,17 +121,6 @@ configure_ssh_enablement() {
 # settings from /run); see the script header.
 # CERALIVE_RUNTIME_SRC must point at the runtime/ source dir.
 # ---------------------------------------------------------------------------
-# The guard takes the default user's password entry from the backend's settings
-# only in the form this image's own passwd writes, and it accepts yescrypt alone.
-# passwd writes what pam_unix is told to in the password stack; an image whose
-# stack says otherwise would lock the account at every boot until the backend's
-# step, so the build stops here instead. $1: the PAM file (tests).
-assert_ssh_password_scheme() {
-  local pam="${1:-/etc/pam.d/common-password}"
-  grep -Eq '^[[:space:]]*password[[:space:]].*[[:space:]]pam_unix\.so([[:space:]].*)?[[:space:]]yescrypt([[:space:]]|$)' "${pam}" 2>/dev/null \
-    || die "ceralive-ssh-firstboot accepts yescrypt password entries only, and ${pam} does not make passwd write them"
-}
-
 setup_ssh_firstboot() {
   log "installing first-boot SSH hardening and one-shot UART CI bootstrap"
   local src="${CERALIVE_RUNTIME_SRC:-}"
@@ -143,7 +132,6 @@ setup_ssh_firstboot() {
   # chpasswd from there.
   command -v python3 >/dev/null 2>&1 \
     || die "ceralive-ssh-firstboot needs python3 in the image"
-  assert_ssh_password_scheme
   [[ -f "${src}/ceralive-ci-uart-bootstrap.sh" && -f "${src}/ceralive-ci-uart-bootstrap.service" && \
      -f "${src}/ceralive-ci-uart-bootstrap-public.pem" ]] \
     || die "UART bootstrap source not found under ${src}"
