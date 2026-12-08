@@ -22,12 +22,13 @@ docker exec -i "$container" bash -s <<'INNER'
 set -euo pipefail
 grep -qx 'ExecStart=/usr/bin/rauc --mount=/run/rauc/mnt service' /usr/lib/systemd/system/rauc.service
 grep -qx 'MountFlags=slave' /usr/lib/systemd/system/rauc.service
-mkdir -p /etc/rauc /var/tmp/rauc /var/tmp/bundle /etc/systemd/system/rauc.service.d
+mkdir -p /etc/ceralive /etc/rauc /var/tmp/rauc /var/tmp/bundle /etc/systemd/system/rauc.service.d
+printf '2026.1.1\n' > /etc/ceralive/os-release-version
 cd /var/tmp/rauc
 [ -f key.pem ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj '/CN=test signer' 2>/dev/null
 cp cert.pem /etc/rauc/keyring.pem
 truncate -s 16M /var/tmp/slot0.img /var/tmp/slot1.img
-printf '[update]\ncompatible=power-test\nversion=1\n[bundle]\nformat=plain\n[image.rootfs]\nfilename=rootfs.img\n' > /var/tmp/bundle/manifest.raucm
+printf '[update]\ncompatible=power-test\nversion=2026.1.2\n[bundle]\nformat=plain\n[image.rootfs]\nfilename=rootfs.img\n' > /var/tmp/bundle/manifest.raucm
 bundle() { head -c 8M /dev/urandom > /var/tmp/bundle/rootfs.img; local b="/var/tmp/test-$1-$$.raucb"; rauc bundle --cert=cert.pem --key=key.pem /var/tmp/bundle "$b" >/dev/null 2>&1; echo "$b"; }
 printf '#!/bin/sh\nsleep 20\n' > /usr/local/bin/slow-post-install; chmod 0755 /usr/local/bin/slow-post-install
 printf '[system]\ncompatible=power-test\nbootloader=noop\nbundle-formats=plain\ndata-directory=/var/tmp/rauc/data\n[keyring]\npath=/etc/rauc/keyring.pem\n[handlers]\npre-install=/usr/lib/rauc/ceralive-pre-install\npost-install=/usr/local/bin/slow-post-install\n[slot.rootfs.0]\ndevice=/var/tmp/slot0.img\ntype=raw\nbootname=A\n[slot.rootfs.1]\ndevice=/var/tmp/slot1.img\ntype=raw\nbootname=B\n' > /etc/rauc/system.conf
