@@ -231,6 +231,7 @@ install_first_party_apps() {
       || die "ceralive-device did not install ceralive.service"
     systemctl enable ceralive.service
     log "enabled ceralive.service for multi-user boot"
+    assert_backend_ssh_settings
     keep_ceraui_workdir_helpers
   fi
 }
@@ -543,6 +544,29 @@ gate_ceralive_watchdog_margin() {
   fi
   rm -f "${dropin}"
   log "removed ${CERALIVE_WATCHDOG_MARGIN_DROPIN}: the installed ceralive.service has no plain watchdog under ${CERALIVE_WATCHDOG_MARGIN_SEC} s to widen"
+}
+
+# ---------------------------------------------------------------------------
+# assert_backend_ssh_settings: the SSH guard in the runtime layer
+# (ceralive-ssh-firstboot) reads two fields of the backend's settings file by
+# name: `ssh_pass`, the password the backend shows, and `ssh_pass_hash`, the
+# /etc/shadow entry it made for it. A backend that named either differently
+# would leave the default user locked at every boot until the backend's own
+# step, on every box. The packaged backend is one compiled file that still
+# carries its settings schema as text, so both names can be read from it; the
+# build stops when one is missing. tests/ssh-firstboot-password-entry.test.sh
+# pins the guard's side of the same two names.
+# ---------------------------------------------------------------------------
+backend_names_ssh_settings() { # <backend file>
+  LC_ALL=C grep -aqwF 'ssh_pass' "$1" && LC_ALL=C grep -aqwF 'ssh_pass_hash' "$1"
+}
+assert_backend_ssh_settings() {
+  local root="${1:-}"
+  local backend="${root}/usr/local/bin/ceralive"
+  [[ -f "${backend}" ]] || die "ceralive-device did not install ${backend}"
+  backend_names_ssh_settings "${backend}" \
+    || die "the installed backend does not name ssh_pass and ssh_pass_hash in its settings: ceralive-ssh-firstboot reads both and would lock the default user at every boot"
+  log "the installed backend names ssh_pass and ssh_pass_hash, as ceralive-ssh-firstboot reads them"
 }
 
 # ---------------------------------------------------------------------------

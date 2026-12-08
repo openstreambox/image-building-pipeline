@@ -1,11 +1,13 @@
 [Unit]
 Description=CeraLive SSH hardening, persistent identity, and CI-key guard
 Documentation=file:///usr/share/doc/ceralive/ssh-hardening.md
-# Task 10 / SC4. Four scoped actions (see the script header): regenerate the
+# Task 10 / SC4. Five scoped actions (see the script header): regenerate the
 # baked shared SSH host keys into a per-device identity, drop in
-# PermitRootLogin prohibit-password, and expire the ceralive password once so the
-# first interactive login forces a change, and link the empty /data-backed
-# authorized-key store. Nothing more (no fail2ban/UFW/auditd).
+# PermitRootLogin prohibit-password, mark the ceralive password expired once per
+# card, link the empty /data-backed authorized-key store, and put the ceralive
+# password entry from the backend's settings onto the booted slot (or leave no
+# password that logs in over SSH where it cannot know the right one). Nothing
+# more (no fail2ban/UFW/auditd).
 #
 # MUST complete before sshd accepts any connection on every boot. Initial boot
 # replaces the shared baked host-key fingerprint; later boots purge unauthorized

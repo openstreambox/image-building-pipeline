@@ -224,6 +224,46 @@ PY' _ "$T/lo.nft"
   [[ "$output" == *"kbdinteractiveauthentication no"* ]]
 }
 
+@test "the SSH guard's file under /run turns password login off, and an empty directory changes nothing" {
+  command -v sshd >/dev/null || command -v /usr/sbin/sshd >/dev/null || skip "no sshd on this host"
+  local sshd guard include; sshd="$(command -v sshd || echo /usr/sbin/sshd)"
+  guard="$PIPELINE_DIR/mkosi/runtime/ceralive-ssh-firstboot.sh"
+  include="$PIPELINE_DIR/mkosi/runtime/ceralive-sshd-runtime.conf"
+  mkdir -p "$T/sshd/sshd_config.d"
+  ssh-keygen -q -t ed25519 -N '' -f "$T/sshd/host" >/dev/null
+  printf 'Include %s/sshd_config.d/*.conf\nHostKey %s/host\nKbdInteractiveAuthentication no\nUsePAM yes\n' "$T/sshd" "$T/sshd" >"$T/sshd/sshd_config"
+  # The image's first drop-in, with the guard's /run directory moved into the test.
+  grep -qx 'Include /run/ceralive-ssh/sshd_config.d/\*.conf' "$include"
+  sed "s#/run/ceralive-ssh/sshd_config.d#$T/run#" "$include" >"$T/sshd/sshd_config.d/00-ceralive-runtime.conf"
+  # A later file that asks for passwords must lose against the /run file.
+  printf 'PasswordAuthentication yes\n' >"$T/sshd/sshd_config.d/50-later.conf"
+  awk '/<<.CONF.$/ { copying = 1; next } /^CONF$/ { copying = 0 } copying' "$guard" >"$T/sshd/sshd_config.d/99-ceralive-hardening.conf"
+  check() { run "$sshd" -T -C user=ceralive,host=localhost,addr=127.0.0.1 -f "$T/sshd/sshd_config" -o PidFile=none; }
+
+  # A normal boot: the directory does not exist. sshd must accept that.
+  check
+  if [ "$status" -ne 0 ]; then
+    [[ "$output" == *"rivilege separation"* ]] || { echo "$output"; false; }
+    skip "sshd -T needs its privilege separation directory here: $output"
+  fi
+  [[ "$output" == *"passwordauthentication yes"* ]]
+  mkdir -p "$T/run"
+  check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"passwordauthentication yes"* ]]
+
+  # A boot on which the guard switched password login off: the two lines it writes.
+  grep -Fq "printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' >\"\${PASSWORD_OFF_DROPIN}\"" "$guard"
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' >"$T/run/10-no-password-login.conf"
+  check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"passwordauthentication no"* ]]
+  [[ "$output" == *"kbdinteractiveauthentication no"* ]]
+  [[ "$output" == *"pubkeyauthentication yes"* ]]
+  # What the guard itself looks for before it lets sshd start.
+  grep -qix 'passwordauthentication no' <<<"$output"
+}
+
 # --- BOOT key-file and writer enrollment ------------------------------------------
 KEY=tskey-auth-kAbC123-XyZ987654321
 enroll_env() {

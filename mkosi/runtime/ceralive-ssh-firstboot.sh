@@ -7,7 +7,7 @@
 # ceralive-ssh-firstboot.service, ordered Before=ssh.service ssh.socket so sshd
 # never accepts a connection before the hardening below is in place.
 #
-# SCOPE IS LOCKED to exactly four things (SC4 — nothing more, no fail2ban/UFW/
+# SCOPE IS LOCKED to exactly five things (SC4: nothing more, no fail2ban/UFW/
 # auditd/key-only enforcement):
 #   1. Per-device SSH host keys. The image BAKES shared host keys at build time
 #      (etc/ssh/ssh_host_*), so every flashed unit would otherwise present an
@@ -23,11 +23,26 @@
 #      empty persistent files and links both slot-local home directories. CI keys
 #      survive only an explicitly armed, one-use reboot; unarmed boots purge them
 #      before sshd starts.
+#   5. The default user's password entry comes from the backend's settings on
+#      /data. /etc belongs to the slot, and the slot mirror copies /etc/shadow, so
+#      a slot can come up with an older password than the one the backend keeps
+#      and shows. The backend saves the password together with the /etc/shadow
+#      entry it made for it (`ssh_pass`, `ssh_pass_hash`); this guard puts that
+#      entry onto the booted slot before sshd. Where it cannot know the right
+#      entry, no password logs in over SSH: the account is locked until the
+#      backend sets it (settings without a password), or password login over SSH
+#      is off for that boot (no data partition, settings that cannot be read, a
+#      step that failed twice). The settings file is only read. The entry is a
+#      password hash: it never enters this shell, and nothing prints or logs it.
 #
 # Behaviour is documented for operators in docs/ssh-hardening.md.
 #
 # shellcheck shell=bash
 
+# This script handles a password entry. Tracing would write it to the journal,
+# so tracing is switched off however the script was started (`bash -x`, or a
+# traced shell's exported SHELLOPTS).
+set +x
 set -euo pipefail
 
 log() {
@@ -45,10 +60,13 @@ HARDENING_DROPIN="${DROPIN_DIR}/99-ceralive-hardening.conf"
 # whole lifetime. Fall back to /etc/ceralive on an image with no /data partition.
 if [ -n "${CERALIVE_SSH_STATE_DIR:-}" ]; then
     STATE_DIR="${CERALIVE_SSH_STATE_DIR}"
+    ON_DATA=1
 elif mountpoint -q /data 2>/dev/null; then
     STATE_DIR="/data/ceralive/ssh"
+    ON_DATA=1
 else
     STATE_DIR="/etc/ceralive"
+    ON_DATA=0
 fi
 FLAG="${STATE_DIR}/ssh-firstboot.done"
 KEYSTORE="${STATE_DIR}/host-keys"
@@ -56,6 +74,22 @@ AUTHORIZED_KEYS="${STATE_DIR}/authorized_keys"
 ROOT_AUTHORIZED_KEYS="${STATE_DIR}/root_authorized_keys"
 CI_ACCESS_DIR="${STATE_DIR}/ci-access"
 DEBUG_IMAGE_MARKER="/etc/ceralive/debug-image"
+
+# (5) The backend's settings sit beside the SSH state on /data: one JSON object,
+# root-only, with the password the backend shows (`ssh_pass`) and the
+# /etc/shadow entry it made for it (`ssh_pass_hash`), written together.
+BACKEND_CONFIG="${CERALIVE_BACKEND_CONFIG:-$(dirname -- "${STATE_DIR}")/config.json}"
+# Per-boot state. /run is a tmpfs, so both are gone after a reboot and neither
+# needs a writable root file system.
+RUNTIME_DIR="/run/ceralive-ssh"
+PASSWORD_STEP_FLAG="${RUNTIME_DIR}/password-step.done"
+# 1 once this very run did the password step (and not an earlier run this boot).
+PASSWORD_STEP_THIS_RUN=0
+# 1 once this run found or put the settings' entry on the slot.
+PASSWORD_FROM_SETTINGS=0
+# Read by sshd through /etc/ssh/sshd_config.d/00-ceralive-runtime.conf, its
+# first drop-in. sshd keeps the first value it reads, so this file wins.
+PASSWORD_OFF_DROPIN="${RUNTIME_DIR}/sshd_config.d/10-no-password-login.conf"
 
 # --- (2) Disable root password login -----------------------------------------
 # Written every boot (deterministic content) so a freshly-activated OTA slot is
@@ -101,6 +135,179 @@ ensure_host_keys() {
     if ! cmp -s "${KEYSTORE}/ssh_host_ed25519_key" "${SSH_DIR}/ssh_host_ed25519_key" 2>/dev/null; then
         log "restoring persisted per-device host keys onto this slot"
         cp -a "${KEYSTORE}"/ssh_host_* "${SSH_DIR}/"
+    fi
+}
+
+# --- (5) The default user's password entry -----------------------------------
+# The image's fstab mounts the data partition `nofail`, so a boot goes on
+# without it. An image with no such line never had one.
+data_partition_expected() {
+    awk '$1 !~ /^#/ && $2 == "/data" { found = 1 } END { exit !found }' /etc/fstab 2>/dev/null
+}
+
+# Puts the entry from the backend's settings onto this slot. One python process
+# reads the settings file once, takes both fields from that one read, compares
+# the entry with the slot's and hands it to `chpasswd -e` on a pipe. The entry is
+# never in a shell variable, an argument, the environment or a file of ours, and
+# python prints nothing. Only the exit status comes back:
+#   0      the slot has the settings' entry (it had it already, or has it now)
+#   10     the settings hold no password to put back: no file, not JSON, no
+#          non-empty `ssh_pass`, or no well-formed `ssh_pass_hash`
+#   11     the settings hold one and it could not be put onto the slot
+#   other  nobody can tell: the file is there and is not a plain file of root's
+#          that only root can write (a link, another owner, group- or
+#          world-writable), reading it or /etc/shadow failed, or python did not
+#          run
+# A well-formed entry is one line in the form this image's passwd writes
+# (yescrypt, `$y$<settings>$<salt>$<hash>`; the build checks that this is the
+# image's scheme): nothing before the `$y$`, so never a lock mark, and no `:`,
+# blank or control character. The settings file is opened for reading only.
+put_settings_entry() {
+    python3 -I - "${BACKEND_CONFIG}" "${DEFAULT_USER}" <<'PY' >/dev/null 2>&1
+import json, os, re, stat, subprocess, sys
+
+SETTLED, NO_PASSWORD, NOT_PUT, CANNOT_TELL = 0, 10, 11, 12
+ENTRY = re.compile(r"\$y\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{1,86}\$[./A-Za-z0-9]{43}")
+ENTRY_MAX = 160
+SETTINGS_MAX = 8 * 1024 * 1024
+config, user = sys.argv[1], sys.argv[2]
+
+
+def slot_entry():
+    with open("/etc/shadow", "rb") as handle:
+        for line in handle:
+            fields = line.rstrip(b"\n").split(b":")
+            if len(fields) > 1 and fields[0] == user.encode():
+                return fields[1]
+    return None
+
+
+try:
+    fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+except FileNotFoundError:
+    sys.exit(NO_PASSWORD)
+except OSError:
+    sys.exit(CANNOT_TELL)
+try:
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            sys.exit(CANNOT_TELL)
+        raw = handle.read(SETTINGS_MAX + 1)
+except OSError:
+    sys.exit(CANNOT_TELL)
+if len(raw) > SETTINGS_MAX:
+    sys.exit(CANNOT_TELL)
+try:
+    settings = json.loads(raw)
+except (ValueError, RecursionError):
+    sys.exit(NO_PASSWORD)
+if not isinstance(settings, dict):
+    sys.exit(NO_PASSWORD)
+password, entry = settings.get("ssh_pass"), settings.get("ssh_pass_hash")
+if not (isinstance(password, str) and password):
+    sys.exit(NO_PASSWORD)
+if not (isinstance(entry, str) and len(entry) <= ENTRY_MAX and ENTRY.fullmatch(entry)):
+    sys.exit(NO_PASSWORD)
+entry = entry.encode("ascii")
+
+try:
+    if slot_entry() == entry:
+        sys.exit(SETTLED)
+except OSError:
+    sys.exit(CANNOT_TELL)
+try:
+    done = subprocess.run(
+        ["chpasswd", "-e"],
+        input=user.encode() + b":" + entry + b"\n",
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+    put = done.returncode == 0 and slot_entry() == entry
+except (OSError, subprocess.SubprocessError):
+    put = False
+sys.exit(SETTLED if put else NOT_PUT)
+PY
+}
+
+# True when the default user's entry is only a lock: nothing a password matches.
+# Decided inside awk; the entry is not read into this shell.
+default_user_locked() {
+    awk -F: -v user="${DEFAULT_USER}" '
+        $1 == user { found = 1; locked = ($2 ~ /^[!*]+$/); exit }
+        END { exit !(found && locked) }
+    ' /etc/shadow 2>/dev/null
+}
+
+# An entry that is already only a lock is left as it is; anything else, a hash
+# behind a lock mark or an empty field included, is replaced, which also drops
+# the slot's old hash.
+lock_default_user() {
+    default_user_locked && return 0
+    usermod -p '!' "${DEFAULT_USER}"
+}
+
+# Decides the default user's entry for this boot. True: password login over SSH
+# may stay as sshd is configured. False: it must be off for this boot.
+settle_password_entry() {
+    local outcome=0
+    [ ! -e "${DEBUG_IMAGE_MARKER}" ] || return 0
+    id -u "${DEFAULT_USER}" >/dev/null 2>&1 || return 0
+
+    if [ "${ON_DATA}" != 1 ]; then
+        data_partition_expected || return 0
+        log "data partition not mounted: '${DEFAULT_USER}' keeps the entry this slot has, for the console"
+        # `return 0` here would leave password login over SSH on with this
+        # slot's entry, which may be older than the one the backend shows.
+        return 1
+    fi
+
+    put_settings_entry || outcome=$?
+    case "${outcome}" in
+        0)
+            PASSWORD_FROM_SETTINGS=1
+            return 0
+            ;;
+        10)
+            log "the backend's settings hold no SSH password: '${DEFAULT_USER}' has none until the backend sets one"
+            ;;
+        11)
+            log "could not put the entry from the backend's settings onto this slot: '${DEFAULT_USER}' has no password until the backend sets it"
+            ;;
+        *)
+            log "cannot read the backend's settings: '${DEFAULT_USER}' keeps the entry this slot has, for the console"
+            return 1
+            ;;
+    esac
+    # Not settled from the settings: this slot's entry may be an older password,
+    # so it must not log in. If even the lock fails, password login over SSH
+    # stays off for this boot.
+    lock_default_user || {
+        log "could not lock '${DEFAULT_USER}' either"
+        return 1
+    }
+    return 0
+}
+
+# Once per boot, before anything else. Password login over SSH is switched off
+# first and switched back on only when the entry is settled, so a step that
+# fails, hangs into the start timeout or is killed leaves it off. The flag is
+# written before the account is touched: a later run in the same boot (a restart
+# by hand, or `systemctl start ssh` after this unit failed) never touches an
+# account the backend may have set since.
+password_step() {
+    if [ -e "${PASSWORD_STEP_FLAG}" ]; then
+        return 0
+    fi
+    install -d -m 0755 "${RUNTIME_DIR}" "$(dirname -- "${PASSWORD_OFF_DROPIN}")"
+    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' >"${PASSWORD_OFF_DROPIN}"
+    : >"${PASSWORD_STEP_FLAG}"
+    PASSWORD_STEP_THIS_RUN=1
+    if settle_password_entry; then
+        rm -f -- "${PASSWORD_OFF_DROPIN}"
+    else
+        log "password login over SSH is off for this boot"
     fi
 }
 
@@ -164,6 +371,7 @@ if [ "${CERALIVE_SSH_GUARD_ONLY:-0}" = 1 ]; then
     exit 0
 fi
 
+password_step
 write_hardening_dropin
 ensure_host_keys
 ensure_authorized_keys "${DEFAULT_USER}" "${AUTHORIZED_KEYS}"
@@ -174,8 +382,22 @@ guard_ci_access
 # Applied EXACTLY once (flag-guarded); a clean no-op on every subsequent boot.
 if [ -e "${DEBUG_IMAGE_MARKER}" ]; then
     log "lab debug image detected; retaining the injected '${DEFAULT_USER}' password"
+elif [ "${ON_DATA}" != 1 ] && data_partition_expected; then
+    # The once-per-card flag lives on the data partition. Without it this boot
+    # cannot know whether the mark was already set, and the console must take
+    # the password this slot has.
+    log "data partition not mounted: not expiring the '${DEFAULT_USER}' password on this boot"
 elif [ ! -e "${FLAG}" ]; then
-    if id -u "${DEFAULT_USER}" >/dev/null 2>&1; then
+    if [ "${PASSWORD_STEP_THIS_RUN}" != 1 ]; then
+        # A run earlier in this boot did the password step and then failed. The
+        # backend may have set the password since; that one must not be expired.
+        log "an earlier run in this boot handled the password: not expiring it now"
+    elif [ "${PASSWORD_FROM_SETTINGS}" = 1 ]; then
+        # The slot has the password the backend set and shows (this card's SSH
+        # state was removed, its settings were not). Nothing would clear the
+        # mark again, since the backend finds its entry in place.
+        log "the backend's password is on this slot: not expiring it"
+    elif id -u "${DEFAULT_USER}" >/dev/null 2>&1; then
         log "expiring '${DEFAULT_USER}' password → forced change at first login"
         chage -d 0 "${DEFAULT_USER}"
     else
@@ -196,6 +418,19 @@ fi
 if command -v sshd >/dev/null 2>&1; then
     install -d -m 0755 /run/sshd
     sshd -t
+    # Password login over SSH is meant to be off for this boot. If sshd would
+    # still take a password (the image's Include of the /run directory is gone,
+    # or another file says otherwise first), sshd must not start.
+    if [ -e "${PASSWORD_OFF_DROPIN}" ]; then
+        # Read for the default user from this host; a `Match` block that
+        # someone adds for other addresses is not seen here.
+        effective="$(sshd -T -C "user=${DEFAULT_USER},host=localhost,addr=127.0.0.1" 2>/dev/null || true)"
+        if ! grep -qix 'passwordauthentication no' <<<"${effective}" \
+            || ! grep -qix 'kbdinteractiveauthentication no' <<<"${effective}"; then
+            log "password login over SSH must be off for this boot, but sshd would still take passwords: not starting sshd"
+            exit 1
+        fi
+    fi
 fi
 
 log "first-boot SSH hardening complete"

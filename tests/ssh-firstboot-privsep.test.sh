@@ -115,6 +115,10 @@ chmod 0755 "${BIN}"/*
 # unmapped host uid and is not writable inside the namespace).
 printf 'root:x:0:0::%s:/bin/bash\nceralive:x:0:0::%s:/bin/bash\n' "${TMP}/root-home" "${TMP}/home" >"${TMP}/passwd"
 printf 'root:x:0:\nceralive:x:0:\n' >"${TMP}/group"
+# The guard reads the default user's entry in /etc/shadow (the host's own file is
+# not readable in the namespace). As the image ships it: a lock mark, which the
+# guard leaves as it is.
+printf 'root:!:19000:0:99999:7:::\nceralive:!:19000:0:99999:7:::\n' >"${TMP}/shadow"
 
 REPRO="${TMP}/repro.sh"
 cat >"${REPRO}" <<REPRO_EOF
@@ -123,6 +127,7 @@ mount -t tmpfs none /run
 mount -t tmpfs none /etc/ssh
 mount --bind "${TMP}/passwd" /etc/passwd
 mount --bind "${TMP}/group" /etc/group
+mount --bind "${TMP}/shadow" /etc/shadow
 # Seed the main sshd_config the guard's drop-in extends (the image ships it).
 printf 'Include /etc/ssh/sshd_config.d/*.conf\n' >/etc/ssh/sshd_config
 export PATH="${BIN}:\$PATH"
