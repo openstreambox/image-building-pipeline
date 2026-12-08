@@ -127,14 +127,16 @@ order mark, one JSON object, no member named twice at any depth, no `NaN` or
 `Infinity`. The backend sets a file aside that fails any of these and starts
 without a password, so the script takes no entry from such a file either. The
 file is opened as the backend opens it, with no link followed on any directory
-of the path, and it is not used if its size or times changed during the read;
-the backend waits in both cases, and for the script they are row 6. In
-two corners the script is the stricter one and locks the account until the
-backend's step, where the backend would read the file: nesting deeper than
-python's limit, and a whole number of more than 4,300 digits. A file that is
-well-formed and fails the backend's settings schema is set aside by the
-backend too, but with both fields carried over into the new file, so the entry
-the script put on stays the right one.
+of the path, and it is not used if its size, its modification time or its
+change time differ before and after the read; the backend waits in both
+cases, and for the script they are row 6. The backend's own check is the same
+without the change time, so there the script is the stricter one for one boot.
+In two more corners it is stricter and locks the account until the backend's
+step, where the backend would read the file: nesting deeper than python's
+limit, and a whole number of more than 4,300 digits. A file that is
+well-formed JSON and fails the backend's settings schema is another case: the
+backend replaces it, but carries both fields over into the new file, so the
+script takes the entry from it and that entry stays the right one.
 
 **Which entry is put on.** Only one that is exactly what this image's `passwd`
 writes: yescrypt, 73 characters, `$y$`, the cost parameters (`j9T` as shipped;
@@ -168,10 +170,10 @@ backend may have set since.
 |---|----------|----------------------|-------------------------|
 | 1 | The slot has the settings' entry (the usual boot) | nothing | on |
 | 2 | The slot has another entry: a slot written by an update, a mirrored slot with an older entry, or a password that was set on this slot and not saved | puts the settings' entry onto the slot (`chpasswd -e`) and reads it back | on, with the password the backend shows |
-| 3 | The settings hold no password to put back: no `config.json` (the first boot of a card, wiped data), a file the backend would set aside (see "How it is read"), no non-empty string `ssh_pass`, or no `ssh_pass_hash` in the form above | locks the account (`usermod -p '!'`, which also drops the slot's old hash; an entry that is already only a lock is left alone) | on; no password works until the backend has set one |
+| 3 | The settings hold no password to put back: no `config.json` (the first boot of a card, wiped data), a file that is not the strict JSON described under "How it is read", no non-empty string `ssh_pass`, or no `ssh_pass_hash` in the form above | locks the account (`usermod -p '!'`, which also drops the slot's old hash; an entry that is already only a lock is left alone) | on; no password works until the backend has set one |
 | 4 | The settings' entry cannot be put onto the slot: `chpasswd -e` fails or does not come back within 30 s, or the slot does not hold the entry afterwards | locks the account, as in row 3 | on; no password works until the backend has set it |
 | 5 | Row 3 or 4, and the lock fails too | goes on with the rest of the hardening | **off for that boot** |
-| 6 | Nobody can vouch for the settings: `config.json` is there and is a link or reached through one, not a plain file, not owned by root, writable by group or others, larger than 8 MiB, unreadable, changed while it was read, or on the slot's own file system; `/etc/shadow` cannot be read; or `python3` does not start | leaves the slot's entry alone | **off for that boot** |
+| 6 | Nobody can vouch for the settings: `config.json` is there and is a link or reached through one, not a plain file, not owned by root, writable by group or others, larger than 8 MiB, unreadable, changed while it was read, or on the slot's own file system; there is none and the place for it is on the slot's own file system (a data partition that went away after the mount check); `/etc/shadow` cannot be read; or `python3` does not start | leaves the slot's entry alone | **off for that boot** |
 | 7 | Data partition not mounted, whatever `/etc/fstab` says | leaves the slot's entry alone and skips `chage -d 0` | **off for that boot** |
 | 8 | Lab debug image | nothing; the injected password stays | on |
 
@@ -185,7 +187,8 @@ lock failed. In all three, password login over SSH is off instead.
 is every boot in which `/data` is not mounted; every image built here has one,
 and the script does not ask `/etc/fstab` whether this one should. A second
 test stands behind the mount check: settings that lie on the same file system
-as `/etc/shadow`, as a file under the mount point would, are never used (row
+as `/etc/shadow`, as a file under the mount point would, are never used, and
+finding none in such a place is not taken for a box without a password (row
 6). The lab debug image is the one exception: it keeps its injected password
 on every boot (row 8). Key login
 then goes by the fallback key stores under `/etc/ceralive` on the slot, since

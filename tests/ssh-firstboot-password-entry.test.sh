@@ -288,8 +288,9 @@ for f in ld.so.cache ld.so.conf ld.so.conf.d nsswitch.conf alternatives; do
 done
 
 # One "boot" = a fresh /run and the /etc of one slot (only its shadow file is
-# carried from boot to boot). $1 slot, $2 data|nodata|nofstab|onslot (the
-# settings on the slot's own file system, as under a mount point), then actions:
+# carried from boot to boot). $1 slot, $2 data|nodata|nofstab|onslot|onslot-bare
+# (the settings, if there are any, on the slot's own file system, as under a
+# mount point; bare: not even their directory), then actions:
 #   guard           the guard, as ceralive-ssh-firstboot.service runs it
 #   guard-traced    the same, started with shell tracing on
 #   guard-keyfail   the same, failing at its host-key step (after the password step)
@@ -315,8 +316,12 @@ case "\${mode}" in
   onslot)  printf 'PARTLABEL=data\t/data\text4\tdefaults,noatime,nofail\t0\t2\n' >/etc/fstab
            export CERALIVE_SSH_STATE_DIR="${STATE}"
            mkdir -p /etc/under-data/ceralive
-           cp "${CONFIG}" /etc/under-data/ceralive/config.json
-           chmod 0600 /etc/under-data/ceralive/config.json
+           [ ! -f "${CONFIG}" ] || install -m 0600 "${CONFIG}" /etc/under-data/ceralive/config.json
+           export CERALIVE_BACKEND_CONFIG=/etc/under-data/ceralive/config.json ;;
+  onslot-bare)
+           printf 'PARTLABEL=data\t/data\text4\tdefaults,noatime,nofail\t0\t2\n' >/etc/fstab
+           export CERALIVE_SSH_STATE_DIR="${STATE}"
+           mkdir -p /etc/under-data
            export CERALIVE_BACKEND_CONFIG=/etc/under-data/ceralive/config.json ;;
   nodata)  printf 'PARTLABEL=data\t/data\text4\tdefaults,noatime,nofail\t0\t2\n' >/etc/fstab ;;
   nofstab) : >/etc/fstab ;;
@@ -611,6 +616,13 @@ rm -f "${TMP}/data/ceralive"; mv "${TMP}/data/ceralive.real" "${TMP}/data/cerali
 # after all.
 settings_with "${NOW}"; set_slot A "${OLD}"
 boot A onslot guard;                  cannot_tell_case "settings on the slot's own file system"
+# The same place with nothing in it: a data partition that went away after the
+# mount check leaves an empty mount point. That is not a box without a password:
+# the slot's entry stays for the console instead of a lock.
+rm -f "${CONFIG}"; set_slot A "${OLD}"
+boot A onslot guard;                  cannot_tell_case "no settings, in a directory on the slot's own file system"
+set_slot A "${OLD}"
+boot A onslot-bare guard;             cannot_tell_case "no settings directory, under a directory on the slot's own file system"
 settings_with "${NOW}"; chmod 0660 "${CONFIG}"; set_slot A "${OLD}"
 boot A data guard;                    cannot_tell_case "group-writable settings"
 is "group-writable settings: the guard changed the file's mode" "$(stat -c %a "${CONFIG}")" 660

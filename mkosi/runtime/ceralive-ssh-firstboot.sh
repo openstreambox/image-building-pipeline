@@ -161,7 +161,7 @@ ensure_host_keys() {
 # reading only.
 put_settings_entry() {
     python3 -I - "${BACKEND_CONFIG}" "${DEFAULT_USER}" <<'PY' >/dev/null 2>&1
-import json, os, re, resource, stat, subprocess, sys
+import errno, json, os, re, resource, stat, subprocess, sys
 
 SETTLED, NO_PASSWORD, NOT_PUT, CANNOT_TELL = 0, 10, 11, 12
 # What passwd writes for yescrypt: parameters as crypt_gensalt makes them for
@@ -195,17 +195,31 @@ def not_json(name):
     raise ValueError(name)
 
 
+# The settings live on the data partition. Anything on the slot's own file
+# system (under the mount point, should the partition not be there after all)
+# is not the backend's.
+def on_slot(fd):
+    return os.fstat(fd).st_dev == os.stat("/etc/shadow").st_dev
+
+
 # As the backend opens it: no link anywhere on the path, not only at its end.
 def open_settings(path):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     parts = [part for part in os.path.abspath(path).split("/") if part]
     parent = os.open("/", flags | os.O_DIRECTORY)
     try:
-        for part in parts[:-1]:
-            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        return os.open(parts[-1], flags, dir_fd=parent)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return os.open(parts[-1], flags, dir_fd=parent)
+        except FileNotFoundError:
+            # Nothing there, in a place on the slot: that is a data partition
+            # that is not there, not a box without a password.
+            if on_slot(parent):
+                raise OSError(errno.EXDEV, "no data partition under the settings path")
+            raise
     finally:
         os.close(parent)
 
@@ -232,10 +246,7 @@ try:
             sys.exit(CANNOT_TELL)
         if info.st_size > SETTINGS_MAX:
             sys.exit(CANNOT_TELL)
-        # The settings live on the data partition. A file on the slot's own
-        # file system (under the mount point, should the partition not be
-        # there after all) is not the backend's.
-        if info.st_dev == os.stat("/etc/shadow").st_dev:
+        if on_slot(handle.fileno()):
             sys.exit(CANNOT_TELL)
         raw = handle.read(SETTINGS_MAX + 1)
         after = os.fstat(handle.fileno())
