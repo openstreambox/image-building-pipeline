@@ -628,6 +628,10 @@ boot A data guard;                    cannot_tell_case "group-writable settings"
 is "group-writable settings: the guard changed the file's mode" "$(stat -c %a "${CONFIG}")" 660
 settings_with "${NOW}"; chmod 0602 "${CONFIG}"; set_slot A "${OLD}"
 boot A data guard;                    cannot_tell_case "world-writable settings"
+# Larger than the backend reads (8 MiB): not read at all. A sparse file, so the
+# case costs no disk.
+settings_with "${NOW}"; truncate -s $((8 * 1024 * 1024 + 1)) "${CONFIG}"; set_slot A "${OLD}"
+boot A data guard;                    cannot_tell_case "settings larger than the backend reads"
 settings_with "${NOW}"; set_slot A "${OLD}"
 STUB_NO_PYTHON=1 boot A data guard;   cannot_tell_case "python does not start"
 # A file that is not root's. In the namespace the user who runs this test is
