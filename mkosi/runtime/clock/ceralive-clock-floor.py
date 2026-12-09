@@ -262,6 +262,8 @@ def write_floor(floor, has_previous):
             os.fsync(directory)
             raise
         previous.unlink(missing_ok=True)
+        # A stale marker would hide the committed checkpoint after a power cut.
+        os.fsync(directory)
     finally:
         os.close(directory)
         staging.unlink(missing_ok=True)

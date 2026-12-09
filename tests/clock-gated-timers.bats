@@ -489,6 +489,7 @@ calls = []
 real_open, real_fstat, real_fsync = os.open, os.fstat, os.fsync
 real_replace = os.replace
 fail_directory = fault in ("sync-directory", "rollback-rename")
+durable_marker = None
 paths = {name: root / path for name, path in (
     ("BUILD_EPOCH", "epoch"), ("FLOOR", "stamp"), ("RESTORED", "restored"), ("SAVE_LOCK", "lock"))}
 
@@ -505,7 +506,7 @@ def file_stat(fd):
     return info
 
 def sync_file(fd):
-    global fail_directory
+    global fail_directory, durable_marker
     directory = stat.S_ISDIR(real_fstat(fd).st_mode)
     after_replace = directory and not (root / "stamp.new").exists()
     before_replace = directory and not after_replace
@@ -513,7 +514,10 @@ def sync_file(fd):
             or (not directory and fault == "sync-file")):
         fail_directory = False
         raise OSError(errno.EIO, "sync failed")
-    return real_fsync(fd)
+    real_fsync(fd)
+    if directory and fault == "power-cut-after-save":
+        marker = root / "stamp.previous"
+        durable_marker = (marker.read_bytes(), marker.stat().st_mtime_ns) if marker.exists() else None
 
 def replace_file(source, destination):
     if Path(source) == root / "stamp.previous" and fault == "rollback-rename":
@@ -567,6 +571,14 @@ with patch.dict(callback.__globals__, paths), \
      patch("ctypes.CDLL", side_effect=load_libc), \
      patch("subprocess.check_output", side_effect=chrony_output):
     callback()
+if fault == "power-cut-after-save" and durable_marker is not None:
+    # Replay the marker state from the last successful directory fsync.
+    # The committed primary inode was already synced before replacement.
+    payload, timestamp = durable_marker
+    marker = root / "stamp.previous"
+    marker.write_bytes(payload)
+    marker.chmod(0o600)
+    os.utime(marker, ns=(timestamp, timestamp))
 if writes:
     if writes[0] < wall_at_set:
         print("backwards")
@@ -744,6 +756,26 @@ for call in calls:
   [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
 }
 
+@test "clock floor: a synchronized save replaces a higher checkpoint after a backward step" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701800000
+  grep -Fxq 'makestep 1 3' "$ROOT/mkosi/customize/ceralive-ntp.conf"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1701800000 ]
+
+  # The wall clock and both sources agree at the lower time after chrony steps.
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ "$(stat -c %Y "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
 @test "clock floor: restore rejects an internally consistent checkpoint just beyond 180 days" {
   install_floor
   touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
@@ -836,6 +868,29 @@ for call in calls:
   [ "$status" -eq 0 ]
   [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
   [ ! -e "$BATS_TEST_TMPDIR/stamp.new" ]
+}
+
+@test "clock floor: a power cut after a successful save cannot resurrect the previous checkpoint marker" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=power-cut-after-save run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
+@test "clock floor: a power cut after the first successful save cannot resurrect the empty marker" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=power-cut-after-save run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
 }
 
 @test "clock floor: slot mirroring preserves slot-local checkpoints and excludes staging" {
