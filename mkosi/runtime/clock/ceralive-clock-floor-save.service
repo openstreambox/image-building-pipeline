@@ -1,0 +1,8 @@
+[Unit]
+Description=Save a synchronized system clock floor
+After=chrony.service chronyd-restricted.service ceralive-clock-floor-shutdown.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/ceralive/ceralive-clock-floor save
+TimeoutStartSec=5s

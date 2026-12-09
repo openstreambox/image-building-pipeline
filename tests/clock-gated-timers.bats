@@ -127,6 +127,7 @@ run_gate() {
     CERALIVE_CLOCK_FLAG="$root/run/ceralive/clock-gate-open" \
     CERALIVE_CLOCK_GATE_UNIT_DIR="$root/units" \
     CERALIVE_CLOCK_GATE_EPOCH_FILE="$root/clock-epoch" \
+    CERALIVE_CLOCK_GATE_RESTORED_FLOOR="$root/restored-floor" \
     CERALIVE_CLOCK_GATE_UPTIME_FILE="$root/uptime" \
     "$GATE_SH" "$GATE"
   printf '%s\n' "$output"
@@ -163,6 +164,17 @@ run_gate() {
   refute grep -Eq '^chronyc -n waitsync 0' "$root/calls"
   [[ "$output" != *"try: 1"* ]]
   [[ "$output" == *"clock usable (synced)"* ]]
+}
+
+@test "clock gate: a saved floor alone keeps calendar timers gated until sync" {
+  local root="$BATS_TEST_TMPDIR/restored"
+  make_gate_fixture "$root"
+  epoch "$root" usable
+  printf '%s\n' "$(( $(date +%s) - 100 ))" >"$root/restored-floor"
+  run_gate "$root" GATE_SYNC_AT=130
+  [ "$status" -eq 0 ]
+  refute grep -Eq '^systemctl start .* up=1[012][0-9]$' "$root/calls"
+  grep -Fxq 'systemctl start fstrim.timer flag=present up=130' "$root/calls"
 }
 
 @test "clock gate: a missing build floor means only chrony can release" {
@@ -428,4 +440,164 @@ user_manager_ok() {
 @test "clock gate script passes shellcheck as POSIX sh" {
   command -v shellcheck >/dev/null || skip "shellcheck not installed"
   shellcheck -s sh "$GATE"
+}
+
+install_floor() {
+  CERALIVE_RUNTIME_SRC="$ROOT/mkosi/runtime" \
+  CERALIVE_CLOCK_GATE_UNIT_DIR="$BATS_TEST_TMPDIR/etc/systemd/system" \
+  CERALIVE_CLOCK_GATE_HELPER_DIR="$BATS_TEST_TMPDIR/usr/libexec/ceralive" \
+    bash -e -c '
+      source "$1/mkosi/customize/postinst-lib.sh"
+      test_root="$2"
+      enable_service() { systemctl --root="$test_root" --no-reload --quiet enable "$1"; }
+      setup_clock_floor
+    ' _ "$ROOT" "$BATS_TEST_TMPDIR"
+}
+
+floor_stamp() {
+  printf '%s\n' "$1" >"$BATS_TEST_TMPDIR/stamp"
+  chmod 0600 "$BATS_TEST_TMPDIR/stamp"
+  touch -d "@${2:-$1}" "$BATS_TEST_TMPDIR/stamp"
+}
+
+run_floor() {
+  run python3 -c '
+import runpy
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+root = Path(sys.argv[1])
+unit = root / "etc/systemd/system" / sys.argv[2]
+command = next(line for line in unit.read_text().splitlines() if line.startswith(sys.argv[3] + "="))
+helper, action = command.split("=", 1)[1].split()
+assert helper == "/usr/libexec/ceralive/ceralive-clock-floor"
+callback = runpy.run_path(root / helper.lstrip("/"))[action]
+now = int(sys.argv[4]) * 10**9
+tracking = sys.argv[5]
+clock_samples = [now, now] if len(sys.argv) == 6 else [now, int(sys.argv[6]) * 10**9]
+paths = {name: root / path for name, path in (
+    ("BUILD_EPOCH", "epoch"), ("FLOOR", "stamp"), ("RESTORED", "restored"), ("SAVE_LOCK", "lock"))}
+with patch.dict(callback.__globals__, paths), \
+     patch("time.monotonic_ns", return_value=0), \
+     patch("time.time_ns", side_effect=clock_samples), \
+     patch("time.clock_settime_ns") as set_clock, \
+     patch("subprocess.check_output", return_value=tracking) as chronyc:
+    callback()
+if set_clock.called:
+    print(set_clock.call_args.args[1] // 10**9)
+if chronyc.called:
+    print(" ".join(chronyc.call_args.args[0]))
+' "$BATS_TEST_TMPDIR" "$@"
+}
+
+@test "clock floor: the installed boot and shutdown units are enabled and correctly ordered" {
+  install_floor
+  local units="$BATS_TEST_TMPDIR/etc/systemd/system"
+  local restore="$units/ceralive-clock-floor.service"
+  [ -x "$BATS_TEST_TMPDIR/usr/libexec/ceralive/ceralive-clock-floor" ]
+  [ -L "$units/systemd-journald.service.wants/ceralive-clock-floor.service" ]
+  [ -L "$units/sysinit.target.wants/ceralive-clock-floor.service" ]
+  grep -Fxq 'DefaultDependencies=no' "$restore"
+  grep -Eq '^Before=(.* )?systemd-journald\.service( |$)' "$restore"
+  grep -Fxq 'Type=oneshot' "$restore"
+  grep -Fxq 'RemainAfterExit=yes' "$restore"
+  refute grep -Eq '^(RequiresMountsFor|After|Requires|ConditionPathExists)=' "$restore"
+  [ -L "$units/multi-user.target.wants/ceralive-clock-floor-shutdown.service" ]
+  grep -Fxq 'RemainAfterExit=yes' "$units/ceralive-clock-floor-shutdown.service"
+  grep -Fxq 'After=chrony.service chronyd-restricted.service systemd-remount-fs.service' \
+    "$units/ceralive-clock-floor-shutdown.service"
+  [ -L "$units/timers.target.wants/ceralive-clock-floor-save.timer" ]
+  grep -Fxq 'OnBootSec=1min' "$units/ceralive-clock-floor-save.timer"
+  grep -Fxq 'OnUnitActiveSec=15min' "$units/ceralive-clock-floor-save.timer"
+  [[ "$(sed -n '/^configure_services() {/,/^}/p' "$SERVICES")" == *"  setup_clock_floor"* ]]
+}
+
+@test "clock floor: restore advances an older clock and records the applied floor" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1701000000 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/restored")" = 1701000000 ]
+}
+
+@test "clock floor: restore rejects pre-build, far-future, mismatched and malformed stamps" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  for value in 1699999999 2000000000; do
+    floor_stamp "$value"
+    run_floor ceralive-clock-floor.service ExecStart 1 ''
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+  floor_stamp 1701000000 1702000000
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  floor_stamp 1701000000
+  printf 'extra\n' >>"$BATS_TEST_TMPDIR/stamp"
+  touch -d @1701000000 "$BATS_TEST_TMPDIR/stamp"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  floor_stamp 1701000000
+  mv "$BATS_TEST_TMPDIR/stamp" "$BATS_TEST_TMPDIR/other-stamp"
+  ln -s other-stamp "$BATS_TEST_TMPDIR/stamp"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: restore leaves equal and newer clocks alone, including one that advances during restore" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  for current in 1701000000 1701000001; do
+    run_floor ceralive-clock-floor.service ExecStart "$current" ''
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+  run_floor ceralive-clock-floor.service ExecStart 1700999999 '' 1701000000
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: clean shutdown saves a conservative synchronized stamp for the next boot" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  run_floor ceralive-clock-floor-shutdown.service ExecStop 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'chronyc -n -c -h /run/chrony/chronyd.sock tracking' ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ "$(stat -c '%Y %a' "$BATS_TEST_TMPDIR/stamp")" = '1700999998 600' ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
+@test "clock floor: periodic and shutdown writes require a fresh, synchronized, low-error sample" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  for unusable in '' "${tracking%Normal}Not synchronised" "${tracking/1700999990/1700900000}" \
+      "${tracking/,0.010,0,/,2.010,0,}"; do
+    run_floor ceralive-clock-floor-shutdown.service ExecStop 1701000000 "$unusable"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+  done
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking" 1701000010
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
 }

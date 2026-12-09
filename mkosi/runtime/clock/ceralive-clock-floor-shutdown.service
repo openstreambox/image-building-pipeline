@@ -1,0 +1,14 @@
+[Unit]
+Description=Save the system clock floor at clean shutdown
+# Stop before chrony and while the root filesystem is writable.
+After=chrony.service chronyd-restricted.service systemd-remount-fs.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+RemainAfterExit=yes
+ExecStop=/usr/libexec/ceralive/ceralive-clock-floor save
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target
