@@ -19,6 +19,8 @@
 # so it never appears under the bind-mounted "/" this script rsyncs from in the
 # first place. Do not add a redundant /data/* entry.
 /var/cache/apt/archives/*
+/var/lib/ceralive-clock-floor*
+/var/lib/.ceralive-clock-floor.*
 /tmp/*
 /var/tmp/*
 /run/*

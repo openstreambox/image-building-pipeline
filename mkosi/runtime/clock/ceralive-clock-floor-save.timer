@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodically save the system clock floor
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target

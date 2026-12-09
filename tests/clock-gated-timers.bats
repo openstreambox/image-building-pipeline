@@ -127,6 +127,7 @@ run_gate() {
     CERALIVE_CLOCK_FLAG="$root/run/ceralive/clock-gate-open" \
     CERALIVE_CLOCK_GATE_UNIT_DIR="$root/units" \
     CERALIVE_CLOCK_GATE_EPOCH_FILE="$root/clock-epoch" \
+    CERALIVE_CLOCK_GATE_RESTORED_FLOOR="$root/restored-floor" \
     CERALIVE_CLOCK_GATE_UPTIME_FILE="$root/uptime" \
     "$GATE_SH" "$GATE"
   printf '%s\n' "$output"
@@ -163,6 +164,17 @@ run_gate() {
   refute grep -Eq '^chronyc -n waitsync 0' "$root/calls"
   [[ "$output" != *"try: 1"* ]]
   [[ "$output" == *"clock usable (synced)"* ]]
+}
+
+@test "clock gate: a saved floor alone keeps calendar timers gated until sync" {
+  local root="$BATS_TEST_TMPDIR/restored"
+  make_gate_fixture "$root"
+  epoch "$root" usable
+  printf '%s\n' "$(( $(date +%s) - 100 ))" >"$root/restored-floor"
+  run_gate "$root" GATE_SYNC_AT=130
+  [ "$status" -eq 0 ]
+  refute grep -Eq '^systemctl start .* up=1[012][0-9]$' "$root/calls"
+  grep -Fxq 'systemctl start fstrim.timer flag=present up=130' "$root/calls"
 }
 
 @test "clock gate: a missing build floor means only chrony can release" {
@@ -428,4 +440,489 @@ user_manager_ok() {
 @test "clock gate script passes shellcheck as POSIX sh" {
   command -v shellcheck >/dev/null || skip "shellcheck not installed"
   shellcheck -s sh "$GATE"
+}
+
+install_floor() {
+  CERALIVE_RUNTIME_SRC="$ROOT/mkosi/runtime" \
+  CERALIVE_CLOCK_GATE_UNIT_DIR="$BATS_TEST_TMPDIR/etc/systemd/system" \
+  CERALIVE_CLOCK_GATE_HELPER_DIR="$BATS_TEST_TMPDIR/usr/libexec/ceralive" \
+    bash -e -c '
+      source "$1/mkosi/customize/postinst-lib.sh"
+      test_root="$2"
+      enable_service() { systemctl --root="$test_root" --no-reload --quiet enable "$1"; }
+      setup_clock_floor
+    ' _ "$ROOT" "$BATS_TEST_TMPDIR"
+}
+
+floor_stamp() {
+  printf '%s\n' "$1" >"$BATS_TEST_TMPDIR/stamp"
+  chmod 0600 "$BATS_TEST_TMPDIR/stamp"
+  touch -d "@${2:-$1}" "$BATS_TEST_TMPDIR/stamp"
+}
+
+run_floor() {
+  run python3 -c '
+import errno
+import os
+import runpy
+from pathlib import Path
+import stat
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+root = Path(sys.argv[1])
+unit = root / "etc/systemd/system" / sys.argv[2]
+command = next(line for line in unit.read_text().splitlines() if line.startswith(sys.argv[3] + "="))
+helper, action = command.split("=", 1)[1].split()
+assert helper == "/usr/libexec/ceralive/ceralive-clock-floor"
+callback = runpy.run_path(root / helper.lstrip("/"))[action]
+now = int(sys.argv[4]) * 10**9
+tracking = sys.argv[5]
+clock_samples = [now, now] if len(sys.argv) == 6 else [now, int(sys.argv[6]) * 10**9]
+fault = os.environ.get("FLOOR_TEST_FAULT")
+if fault == "preempt":
+    clock_samples[-1] += 999_000_000  # The last read is 1 ms below the floor.
+wall_at_set = clock_samples[-1] + (4 * 10**9 if fault in ("preempt", "ffi-delay") else 0)
+writes = []
+calls = []
+real_open, real_fstat, real_fsync = os.open, os.fstat, os.fsync
+real_replace = os.replace
+fail_directory = fault in ("sync-directory", "rollback-rename")
+durable_marker = None
+paths = {name: root / path for name, path in (
+    ("BUILD_EPOCH", "epoch"), ("FLOOR", "stamp"), ("RESTORED", "restored"), ("SAVE_LOCK", "lock"))}
+
+def open_file(path, *args, **kwargs):
+    if path == paths["FLOOR"] and fault == "read":
+        raise OSError(errno.EIO, "stamp read failed")
+    return real_open(path, *args, **kwargs)
+
+def file_stat(fd):
+    info = real_fstat(fd)
+    if fault == "owner":
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=os.geteuid() + 1,
+                               st_mtime_ns=info.st_mtime_ns)
+    return info
+
+def sync_file(fd):
+    global fail_directory, durable_marker
+    directory = stat.S_ISDIR(real_fstat(fd).st_mode)
+    after_replace = directory and not (root / "stamp.new").exists()
+    before_replace = directory and not after_replace
+    if ((after_replace and fail_directory) or (before_replace and fault == "sync-marker")
+            or (not directory and fault == "sync-file")):
+        fail_directory = False
+        raise OSError(errno.EIO, "sync failed")
+    real_fsync(fd)
+    if directory and fault == "power-cut-after-save":
+        marker = root / "stamp.previous"
+        durable_marker = (marker.read_bytes(), marker.stat().st_mtime_ns) if marker.exists() else None
+
+def replace_file(source, destination):
+    if Path(source) == root / "stamp.previous" and fault == "rollback-rename":
+        raise OSError(errno.EIO, "rollback rename failed")
+    return real_replace(source, destination)
+
+def increment_clock(data):
+    adjustment = data._obj
+    assert adjustment.modes == 0x2100
+    assert 0 <= adjustment.time.tv_usec < 10**9
+    writes.append(wall_at_set + adjustment.time.tv_sec * 10**9 + adjustment.time.tv_usec)
+    return 5  # TIME_ERROR (unsynchronized) is a successful adjustment.
+
+def load_libc(*args, **kwargs):
+    if fault == "ffi-delay":
+        clock_samples[-1] = wall_at_set
+    return Mock(adjtimex=increment_clock)
+
+def chrony_output(argv, **kwargs):
+    calls.append(" ".join(argv))
+    if argv[-1] == "tracking":
+        return tracking
+    if argv[-1] == "sources":
+        selected = "^,*,192.0.2.1,2,6,377,2,0.010,0.010,0.025"
+        agreeing = "^,+,192.0.2.2,2,6,377,2,-0.020,-0.020,0.025"
+        return selected if fault == "single-source" else f"{selected}\n{agreeing}"
+    assert "-m" in argv
+    lines = []
+    for command in argv[argv.index("-m") + 1:]:
+        report, address = command.split()
+        second = address == "192.0.2.2"
+        if report == "sourcename":
+            lines.append("other.example" if second and fault != "same-pool" else "pool.example")
+        else:
+            assert report == "ntpdata"
+            remote_id = "C0000202" if second else "C0000201"
+            upstream = "CB007102" if second and fault != "same-server" else "CB007101"
+            lines.append(f"{address},{remote_id},123,198.51.100.1,C6336401,Normal,4,Server,"
+                         f"2,6,64,-24,0.000000060,0.010,0.025,{upstream},,1700999990.0,"
+                         "0.010,0.020,0.025,0,0,111,111,1111,0,0,K,K,16,16,16,16,0,0,0,0")
+    return "\n".join(lines)
+
+with patch.dict(callback.__globals__, paths), \
+     patch("os.open", side_effect=open_file), \
+     patch("os.fstat", side_effect=file_stat), \
+     patch("os.fsync", side_effect=sync_file), \
+     patch("os.replace", side_effect=replace_file), \
+     patch("time.monotonic_ns", return_value=0), \
+     patch("time.time_ns", side_effect=clock_samples), \
+     patch("time.clock_settime_ns", side_effect=lambda clock, value: writes.append(value)), \
+     patch("ctypes.CDLL", side_effect=load_libc), \
+     patch("subprocess.check_output", side_effect=chrony_output):
+    callback()
+if fault == "power-cut-after-save" and durable_marker is not None:
+    # Replay the marker state from the last successful directory fsync.
+    # The committed primary inode was already synced before replacement.
+    payload, timestamp = durable_marker
+    marker = root / "stamp.previous"
+    marker.write_bytes(payload)
+    marker.chmod(0o600)
+    os.utime(marker, ns=(timestamp, timestamp))
+if writes:
+    if writes[0] < wall_at_set:
+        print("backwards")
+    print(writes[0] // 10**9)
+for call in calls:
+    print(call)
+' "$BATS_TEST_TMPDIR" "$@"
+}
+
+@test "clock floor: the installed boot and shutdown units are enabled and correctly ordered" {
+  install_floor
+  local units="$BATS_TEST_TMPDIR/etc/systemd/system"
+  local restore="$units/ceralive-clock-floor.service"
+  [ -x "$BATS_TEST_TMPDIR/usr/libexec/ceralive/ceralive-clock-floor" ]
+  [ ! -L "$units/systemd-journald.service.wants/ceralive-clock-floor.service" ]
+  [ -L "$units/sysinit.target.wants/ceralive-clock-floor.service" ]
+  grep -Fxq 'DefaultDependencies=no' "$restore"
+  grep -Eq '^Before=(.* )?systemd-journald\.service( |$)' "$restore"
+  grep -Fxq 'Type=oneshot' "$restore"
+  grep -Fxq 'RemainAfterExit=yes' "$restore"
+  refute grep -Eq '^(RequiresMountsFor|After|Requires|ConditionPathExists)=' "$restore"
+  [ -L "$units/multi-user.target.wants/ceralive-clock-floor-shutdown.service" ]
+  grep -Fxq 'RemainAfterExit=yes' "$units/ceralive-clock-floor-shutdown.service"
+  grep -Fxq 'After=chrony.service chronyd-restricted.service systemd-remount-fs.service' \
+    "$units/ceralive-clock-floor-shutdown.service"
+  [ -L "$units/timers.target.wants/ceralive-clock-floor-save.timer" ]
+  grep -Fxq 'OnBootSec=1min' "$units/ceralive-clock-floor-save.timer"
+  grep -Fxq 'OnUnitActiveSec=15min' "$units/ceralive-clock-floor-save.timer"
+  [[ "$(sed -n '/^configure_services() {/,/^}/p' "$SERVICES")" == *"  setup_clock_floor"* ]]
+}
+
+@test "clock floor: boot and timer start and stop have explicit short timeouts" {
+  install_floor
+  local units="$BATS_TEST_TMPDIR/etc/systemd/system"
+  grep -Fxq 'TimeoutStartSec=4s' "$units/ceralive-clock-floor.service"
+  grep -Fxq 'TimeoutStopSec=1s' "$units/ceralive-clock-floor.service"
+  grep -Fxq 'TimeoutStartSec=5s' "$units/ceralive-clock-floor-save.service"
+  grep -Fxq 'TimeoutStopSec=5s' "$units/ceralive-clock-floor-save.service"
+  local unit
+  for unit in ceralive-clock-floor.service ceralive-clock-floor-save.service; do
+    grep -Fxq 'TimeoutStartFailureMode=kill' "$units/$unit"
+  done
+  grep -Fxq 'TimeoutStopFailureMode=kill' "$units/ceralive-clock-floor-shutdown.service"
+}
+
+@test "clock floor: restore advances an older clock and records the applied floor" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1701000000 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/restored")" = 1701000000 ]
+}
+
+@test "clock floor: restore rejects pre-build, far-future, mismatched and malformed stamps" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  for value in 1699999999 2000000000; do
+    floor_stamp "$value"
+    run_floor ceralive-clock-floor.service ExecStart 1 ''
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+  floor_stamp 1701000000 1702000000
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  floor_stamp 1701000000
+  printf 'extra\n' >>"$BATS_TEST_TMPDIR/stamp"
+  touch -d @1701000000 "$BATS_TEST_TMPDIR/stamp"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  floor_stamp 1701000000
+  mv "$BATS_TEST_TMPDIR/stamp" "$BATS_TEST_TMPDIR/other-stamp"
+  ln -s other-stamp "$BATS_TEST_TMPDIR/stamp"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: restore leaves equal and newer clocks alone, including one that advances during restore" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  for current in 1701000000 1701000001; do
+    run_floor ceralive-clock-floor.service ExecStart "$current" ''
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+  run_floor ceralive-clock-floor.service ExecStart 1700999999 '' 1701000000
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: a one millisecond gap requires no step even if the process is preempted" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  FLOOR_TEST_FAULT=preempt run_floor ceralive-clock-floor.service ExecStart 1700999999 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: catch-up during libc setup cancels a stale correction" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  FLOOR_TEST_FAULT=ffi-delay run_floor ceralive-clock-floor.service ExecStart 1700999997 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: a missing build epoch leaves boot on its existing clock" {
+  install_floor
+  floor_stamp 1701000000
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: a transient stamp I/O error completes the restore without moving the clock" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  FLOOR_TEST_FAULT=read run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: restore ignores writable and foreign-owned stamps" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  chmod 0660 "$BATS_TEST_TMPDIR/stamp"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  chmod 0600 "$BATS_TEST_TMPDIR/stamp"
+  FLOOR_TEST_FAULT=owner run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: clean shutdown saves a conservative synchronized stamp for the next boot" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  run_floor ceralive-clock-floor-shutdown.service ExecStop 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'chronyc -n -c -h /run/chrony/chronyd.sock tracking'* ]]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ "$(stat -c '%Y %a' "$BATS_TEST_TMPDIR/stamp")" = '1700999998 600' ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
+@test "clock floor: a fresh but year-ahead chrony sample cannot poison the next boot" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1732535990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  run_floor ceralive-clock-floor-save.service ExecStart 1732536000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+}
+
+@test "clock floor: a synchronized save replaces a higher checkpoint after a backward step" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701800000
+  grep -Fxq 'makestep 1 3' "$ROOT/mkosi/customize/ceralive-ntp.conf"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1701800000 ]
+
+  # The wall clock and both sources agree at the lower time after chrony steps.
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ "$(stat -c %Y "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
+@test "clock floor: restore rejects an internally consistent checkpoint just beyond 180 days" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp "$((1700000000 + 180 * 86400 + 1))"
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "clock floor: one selected network time source cannot overwrite a good stamp" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=single-source run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+}
+
+@test "clock floor: two addresses from one configured pool or server cannot corroborate" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  local fault
+  for fault in same-server same-pool; do
+    FLOOR_TEST_FAULT="$fault" run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+  done
+}
+
+@test "clock floor: a file or directory sync failure preserves the previous checkpoint" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  local fault
+  for fault in sync-file sync-directory; do
+    FLOOR_TEST_FAULT="$fault" run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+    [ "$status" -ne 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+    [ "$(stat -c %Y "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+    [ ! -e "$BATS_TEST_TMPDIR/stamp.new" ]
+  done
+}
+
+@test "clock floor: a directory sync failure leaves the first checkpoint unpublished" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=sync-directory run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/stamp" ]
+  [ ! -e "$BATS_TEST_TMPDIR/stamp.new" ]
+}
+
+@test "clock floor: failed rollback keeps the committed checkpoint through restore and retry" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=rollback-rename run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp.previous")" = 1700800000 ]
+
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700800000 ]
+
+  FLOOR_TEST_FAULT=sync-file run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp.previous")" = 1700800000 ]
+  FLOOR_TEST_FAULT=sync-marker run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp.previous")" = 1700800000 ]
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ ! -e "$BATS_TEST_TMPDIR/stamp.previous" ]
+}
+
+@test "clock floor: a successful save replaces an interrupted staging file" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  printf 'partial\n' >"$BATS_TEST_TMPDIR/stamp.new"
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ ! -e "$BATS_TEST_TMPDIR/stamp.new" ]
+}
+
+@test "clock floor: a power cut after a successful save cannot resurrect the previous checkpoint marker" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=power-cut-after-save run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
+@test "clock floor: a power cut after the first successful save cannot resurrect the empty marker" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=power-cut-after-save run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700999998 ]
+}
+
+@test "clock floor: slot mirroring preserves slot-local checkpoints and excludes staging" {
+  local source="$BATS_TEST_TMPDIR/source" target="$BATS_TEST_TMPDIR/target"
+  mkdir -p "$source/var/lib" "$target/var/lib"
+  printf 'source\n' >"$source/var/lib/ceralive-clock-floor"
+  printf 'target\n' >"$target/var/lib/ceralive-clock-floor"
+  touch "$source/var/lib/ceralive-clock-floor.new" "$source/var/lib/ceralive-clock-floor.previous" \
+    "$source/var/lib/.ceralive-clock-floor.abcd" "$source/var/lib/mirrored"
+  rsync -a --checksum --delete --exclude-from="$ROOT/mkosi/runtime/ceralive-slot-sync.exclude" "$source/" "$target/"
+  [ "$(cat "$target/var/lib/ceralive-clock-floor")" = target ]
+  [ ! -e "$target/var/lib/ceralive-clock-floor.new" ]
+  [ ! -e "$target/var/lib/ceralive-clock-floor.previous" ]
+  [ ! -e "$target/var/lib/.ceralive-clock-floor.abcd" ]
+  [ -f "$target/var/lib/mirrored" ]
+}
+
+@test "clock floor: periodic and shutdown writes require a fresh, synchronized, low-error sample" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  for unusable in '' "${tracking%Normal}Not synchronised" "${tracking/1700999990/1700900000}" \
+      "${tracking/,0.010,0,/,2.010,0,}"; do
+    run_floor ceralive-clock-floor-shutdown.service ExecStop 1701000000 "$unusable"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+  done
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking" 1701000010
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
 }

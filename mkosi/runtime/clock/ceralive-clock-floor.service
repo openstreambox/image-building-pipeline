@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore the saved system clock floor
+DefaultDependencies=no
+Before=systemd-journald.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionCapability=CAP_SYS_TIME
+
+[Service]
+Type=oneshot
+# Also latch an empty restore, so a journald restart cannot move the clock.
+RemainAfterExit=yes
+ExecStart=/usr/libexec/ceralive/ceralive-clock-floor restore
+StandardOutput=null
+StandardError=inherit
+TimeoutStartSec=4s
+TimeoutStartFailureMode=kill
+TimeoutStopSec=1s
+
+[Install]
+WantedBy=sysinit.target
