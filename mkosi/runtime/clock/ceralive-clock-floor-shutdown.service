@@ -9,6 +9,7 @@ ExecStart=/usr/bin/true
 RemainAfterExit=yes
 ExecStop=/usr/libexec/ceralive/ceralive-clock-floor save
 TimeoutStopSec=5s
+TimeoutStopFailureMode=kill
 
 [Install]
 WantedBy=multi-user.target

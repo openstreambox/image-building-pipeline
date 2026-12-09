@@ -12,7 +12,9 @@ RemainAfterExit=yes
 ExecStart=/usr/libexec/ceralive/ceralive-clock-floor restore
 StandardOutput=null
 StandardError=inherit
-TimeoutStartSec=5s
+TimeoutStartSec=4s
+TimeoutStartFailureMode=kill
+TimeoutStopSec=1s
 
 [Install]
-WantedBy=systemd-journald.service sysinit.target
+WantedBy=sysinit.target
