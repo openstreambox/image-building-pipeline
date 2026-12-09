@@ -4,6 +4,7 @@
 import ctypes
 import errno
 import fcntl
+from ipaddress import ip_address
 import math
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ FLOOR = Path("/var/lib/ceralive-clock-floor")
 RESTORED = Path("/run/ceralive-clock-floor")
 SAVE_LOCK = Path("/run/ceralive-clock-floor.lock")
 NANOSECONDS = 1_000_000_000
+MIN_CLOCK_STEP = NANOSECONDS
 MAX_EPOCH_ADVANCE = 180 * 86400
 ADJ_SETOFFSET = 0x0100
 ADJ_NANO = 0x2000
@@ -64,9 +66,18 @@ def plausible(floor):
     return 0 < build <= floor <= build + MAX_EPOCH_ADVANCE
 
 
+def checkpoint_path():
+    previous = FLOOR.with_suffix(".previous")
+    try:
+        previous.lstat()
+    except FileNotFoundError:
+        return FLOOR
+    return previous
+
+
 def read_floor():
     try:
-        fd = os.open(FLOOR, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(checkpoint_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stamp:
             meta = os.fstat(stamp.fileno())
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o022:
@@ -84,15 +95,23 @@ def read_floor():
     return None
 
 
-def advance_clock(delta_ns):
+def advance_clock(timestamp):
     if ctypes.sizeof(ctypes.c_long) != 8:
         raise OSError(errno.ENOTSUP, "clock floor adjustment needs the LP64 timex ABI")
     adjustment = Timex()
     adjustment.modes = ADJ_SETOFFSET | ADJ_NANO
+    adjtimex = ctypes.CDLL(None, use_errno=True).adjtimex
+    argument = ctypes.byref(adjustment)
+    # Take the last reading after preparing the FFI call. Leave the last
+    # second to ordinary clock progress or chrony instead of using a tiny step.
+    delta_ns = timestamp - time.time_ns()
+    if delta_ns < MIN_CLOCK_STEP:
+        return False
     adjustment.time.tv_sec, adjustment.time.tv_usec = divmod(delta_ns, NANOSECONDS)
-    if ctypes.CDLL(None, use_errno=True).adjtimex(ctypes.byref(adjustment)) < 0:
+    if adjtimex(argument) < 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
+    return True
 
 
 def restore():
@@ -104,16 +123,14 @@ def restore():
     if floor is None:
         return
     timestamp = floor * NANOSECONDS
-    if timestamp <= time.time_ns():
+    if timestamp - time.time_ns() < MIN_CLOCK_STEP:
         return
     # Keep calendar timers gated while the system runs on a saved floor.
     RESTORED.write_text(f"{floor}\n", encoding="ascii")
     try:
-        delta = timestamp - time.time_ns()
-        if delta > 0:
-            # Add the positive offset under the kernel's timekeeper lock.
-            # An absolute set could go backwards if this process was suspended.
-            advance_clock(delta)
+        # A positive offset also avoids a backward step if the process is
+        # suspended between the final reading and the kernel adjustment.
+        if advance_clock(timestamp):
             return
     except OSError:
         RESTORED.unlink()
@@ -121,17 +138,47 @@ def restore():
     RESTORED.unlink()
 
 
-def chrony_report(report):
+def chrony_report(*reports):
+    commands = ["-m", *reports] if len(reports) > 1 else reports
     return subprocess.check_output(
-        ["chronyc", "-n", "-c", "-h", "/run/chrony/chronyd.sock", report],
+        ["chronyc", "-n", "-c", "-h", "/run/chrony/chronyd.sock", *commands],
         text=True,
         stderr=subprocess.DEVNULL,
         timeout=1,
     )
 
 
+def independent_sources(reference, candidates):
+    addresses = [reference, *sorted(candidates, key=str)]
+    commands = [f"{report} {address}" for address in addresses for report in ("sourcename", "ntpdata")]
+    results = chrony_report(*commands).splitlines()
+    if len(results) != 2 * len(addresses):
+        return False
+    identities = {}
+    for address, name, measurement in zip(addresses, results[::2], results[1::2]):
+        fields = measurement.split(",")
+        # chronyc 4.6 ntpdata CSV has the peer address first and the peer's
+        # upstream reference ID after its root delay and dispersion.
+        if len(fields) <= 16 or ip_address(fields[0]) != address or fields[5] != "Normal":
+            continue
+        upstream = fields[15].upper()
+        name = name.strip().rstrip(".").casefold()
+        if not re.fullmatch(r"[a-z0-9.:%-]+", name):
+            continue
+        if not re.fullmatch(r"[0-9A-F]{8}", upstream) or upstream == "00000000":
+            continue
+        identities[address] = name, upstream
+    if reference not in identities:
+        return False
+    name, upstream = identities.pop(reference)
+    return any(other_name != name and other_upstream != upstream
+               for other_name, other_upstream in identities.values())
+
+
 def corroborated(reference):
-    selected = agreeing = False
+    reference = ip_address(reference)
+    selected = False
+    agreeing = set()
     for line in chrony_report("sources").splitlines():
         fields = line.split(",")
         if len(fields) != 10 or fields[0] not in ("^", "=") or fields[1] not in ("*", "+"):
@@ -140,9 +187,11 @@ def corroborated(reference):
         age, offset, error = map(float, (fields[6], fields[7], fields[9]))
         if not (0 <= age <= 3600 and error >= 0 and abs(offset) + error <= 1):
             continue
-        selected |= fields[1] == "*" and fields[2] == reference
-        agreeing |= fields[1] == "+" and fields[2] != reference
-    return selected and agreeing
+        address = ip_address(fields[2])
+        selected |= fields[1] == "*" and address == reference
+        if fields[1] == "+" and address != reference:
+            agreeing.add(address)
+    return selected and bool(agreeing) and independent_sources(reference, agreeing)
 
 
 def sample_floor():
@@ -168,7 +217,7 @@ def sample_floor():
         floor = math.floor(wall_seconds - error) - 1
         if not plausible(floor) or not corroborated(tracking[1]):
             return None
-        # Reject a clock step during either of the source queries.
+        # Reject a clock step during the source queries.
         elapsed = time.monotonic_ns() - monotonic_start
         if abs(time.time_ns() - wall_start - elapsed) <= NANOSECONDS // 10:
             return floor
@@ -181,7 +230,6 @@ def write_floor(floor, has_previous):
     staging = FLOOR.with_suffix(".new")
     previous = FLOOR.with_suffix(".previous")
     staging.unlink(missing_ok=True)
-    previous.unlink(missing_ok=True)
     directory = os.open(FLOOR.parent, os.O_DIRECTORY)
     try:
         fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -191,8 +239,15 @@ def write_floor(floor, has_previous):
             timestamp = floor * NANOSECONDS
             os.utime(stamp.fileno(), ns=(timestamp, timestamp))
             os.fsync(stamp.fileno())
-        if has_previous:
-            os.link(FLOOR, previous, follow_symlinks=False)
+        # Preserve any rollback file left by a previous interrupted write.
+        # An empty marker also keeps an uncommitted first stamp out of restore.
+        if checkpoint_path() == FLOOR:
+            if has_previous:
+                os.link(FLOOR, previous, follow_symlinks=False)
+            else:
+                previous.touch(mode=0o600, exist_ok=False)
+        # A previous attempt may have failed before this marker was durable.
+        os.fsync(directory)
         staging.replace(FLOOR)
         try:
             os.fsync(directory)
@@ -203,6 +258,7 @@ def write_floor(floor, has_previous):
                 previous.replace(FLOOR)
             else:
                 FLOOR.unlink()
+                previous.unlink()
             os.fsync(directory)
             raise
         previous.unlink(missing_ok=True)

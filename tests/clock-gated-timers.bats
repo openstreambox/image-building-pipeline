@@ -469,7 +469,7 @@ from pathlib import Path
 import stat
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 root = Path(sys.argv[1])
 unit = root / "etc/systemd/system" / sys.argv[2]
@@ -483,11 +483,12 @@ clock_samples = [now, now] if len(sys.argv) == 6 else [now, int(sys.argv[6]) * 1
 fault = os.environ.get("FLOOR_TEST_FAULT")
 if fault == "preempt":
     clock_samples[-1] += 999_000_000  # The last read is 1 ms below the floor.
-wall_at_set = clock_samples[-1] + (2 * 10**9 if fault == "preempt" else 0)
+wall_at_set = clock_samples[-1] + (4 * 10**9 if fault in ("preempt", "ffi-delay") else 0)
 writes = []
 calls = []
 real_open, real_fstat, real_fsync = os.open, os.fstat, os.fsync
-fail_directory = fault == "sync-directory"
+real_replace = os.replace
+fail_directory = fault in ("sync-directory", "rollback-rename")
 paths = {name: root / path for name, path in (
     ("BUILD_EPOCH", "epoch"), ("FLOOR", "stamp"), ("RESTORED", "restored"), ("SAVE_LOCK", "lock"))}
 
@@ -506,10 +507,18 @@ def file_stat(fd):
 def sync_file(fd):
     global fail_directory
     directory = stat.S_ISDIR(real_fstat(fd).st_mode)
-    if (directory and fail_directory) or (not directory and fault == "sync-file"):
+    after_replace = directory and not (root / "stamp.new").exists()
+    before_replace = directory and not after_replace
+    if ((after_replace and fail_directory) or (before_replace and fault == "sync-marker")
+            or (not directory and fault == "sync-file")):
         fail_directory = False
         raise OSError(errno.EIO, "sync failed")
     return real_fsync(fd)
+
+def replace_file(source, destination):
+    if Path(source) == root / "stamp.previous" and fault == "rollback-rename":
+        raise OSError(errno.EIO, "rollback rename failed")
+    return real_replace(source, destination)
 
 def increment_clock(data):
     adjustment = data._obj
@@ -518,27 +527,45 @@ def increment_clock(data):
     writes.append(wall_at_set + adjustment.time.tv_sec * 10**9 + adjustment.time.tv_usec)
     return 5  # TIME_ERROR (unsynchronized) is a successful adjustment.
 
+def load_libc(*args, **kwargs):
+    if fault == "ffi-delay":
+        clock_samples[-1] = wall_at_set
+    return Mock(adjtimex=increment_clock)
+
 def chrony_output(argv, **kwargs):
     calls.append(" ".join(argv))
     if argv[-1] == "tracking":
         return tracking
-    assert argv[-1] == "sources"
-    selected = "^,*,192.0.2.1,2,6,377,2,0.010,0.010,0.025"
-    agreeing = "^,+,192.0.2.2,2,6,377,2,-0.020,-0.020,0.025"
-    if fault == "single-source":
-        return selected
-    return selected + "\n" + agreeing
+    if argv[-1] == "sources":
+        selected = "^,*,192.0.2.1,2,6,377,2,0.010,0.010,0.025"
+        agreeing = "^,+,192.0.2.2,2,6,377,2,-0.020,-0.020,0.025"
+        return selected if fault == "single-source" else f"{selected}\n{agreeing}"
+    assert "-m" in argv
+    lines = []
+    for command in argv[argv.index("-m") + 1:]:
+        report, address = command.split()
+        second = address == "192.0.2.2"
+        if report == "sourcename":
+            lines.append("other.example" if second and fault != "same-pool" else "pool.example")
+        else:
+            assert report == "ntpdata"
+            remote_id = "C0000202" if second else "C0000201"
+            upstream = "CB007102" if second and fault != "same-server" else "CB007101"
+            lines.append(f"{address},{remote_id},123,198.51.100.1,C6336401,Normal,4,Server,"
+                         f"2,6,64,-24,0.000000060,0.010,0.025,{upstream},,1700999990.0,"
+                         "0.010,0.020,0.025,0,0,111,111,1111,0,0,K,K,16,16,16,16,0,0,0,0")
+    return "\n".join(lines)
 
 with patch.dict(callback.__globals__, paths), \
      patch("os.open", side_effect=open_file), \
      patch("os.fstat", side_effect=file_stat), \
      patch("os.fsync", side_effect=sync_file), \
+     patch("os.replace", side_effect=replace_file), \
      patch("time.monotonic_ns", return_value=0), \
      patch("time.time_ns", side_effect=clock_samples), \
      patch("time.clock_settime_ns", side_effect=lambda clock, value: writes.append(value)), \
-     patch("ctypes.CDLL") as libc, \
+     patch("ctypes.CDLL", side_effect=load_libc), \
      patch("subprocess.check_output", side_effect=chrony_output):
-    libc.return_value.adjtimex.side_effect = increment_clock
     callback()
 if writes:
     if writes[0] < wall_at_set:
@@ -641,13 +668,24 @@ for call in calls:
   [ ! -e "$BATS_TEST_TMPDIR/restored" ]
 }
 
-@test "clock floor: a scheduler delay after the final clock read cannot step the clock backwards" {
+@test "clock floor: a one millisecond gap requires no step even if the process is preempted" {
   install_floor
   touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
   floor_stamp 1701000000
   FLOOR_TEST_FAULT=preempt run_floor ceralive-clock-floor.service ExecStart 1700999999 ''
   [ "$status" -eq 0 ]
-  [ "$output" = 1701000002 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "clock floor: catch-up during libc setup cancels a stale correction" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1701000000
+  FLOOR_TEST_FAULT=ffi-delay run_floor ceralive-clock-floor.service ExecStart 1700999997 ''
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$BATS_TEST_TMPDIR/restored" ]
 }
 
 @test "clock floor: a missing build epoch leaves boot on its existing clock" {
@@ -725,6 +763,19 @@ for call in calls:
   [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
 }
 
+@test "clock floor: two addresses from one configured pool or server cannot corroborate" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  local fault
+  for fault in same-server same-pool; do
+    FLOOR_TEST_FAULT="$fault" run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700800000 ]
+  done
+}
+
 @test "clock floor: a file or directory sync failure preserves the previous checkpoint" {
   install_floor
   touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
@@ -748,6 +799,32 @@ for call in calls:
   [ "$status" -ne 0 ]
   [ ! -e "$BATS_TEST_TMPDIR/stamp" ]
   [ ! -e "$BATS_TEST_TMPDIR/stamp.new" ]
+}
+
+@test "clock floor: failed rollback keeps the committed checkpoint through restore and retry" {
+  install_floor
+  touch -d @1700000000 "$BATS_TEST_TMPDIR/epoch"
+  floor_stamp 1700800000
+  local tracking='C0000201,192.0.2.1,2,1700999990.0,0.010,0,0,0,0,0,0.020,0.010,16.0,Normal'
+  FLOOR_TEST_FAULT=rollback-rename run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp.previous")" = 1700800000 ]
+
+  run_floor ceralive-clock-floor.service ExecStart 1700000010 ''
+  [ "$status" -eq 0 ]
+  [ "$output" = 1700800000 ]
+
+  FLOOR_TEST_FAULT=sync-file run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp.previous")" = 1700800000 ]
+  FLOOR_TEST_FAULT=sync-marker run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp.previous")" = 1700800000 ]
+  run_floor ceralive-clock-floor-save.service ExecStart 1701000000 "$tracking"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/stamp")" = 1700999998 ]
+  [ ! -e "$BATS_TEST_TMPDIR/stamp.previous" ]
 }
 
 @test "clock floor: a successful save replaces an interrupted staging file" {
