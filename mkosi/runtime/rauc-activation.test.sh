@@ -30,6 +30,11 @@ cat >"$TMP/bin/dpkg" <<'EOF'
 [ "$*" = '--print-architecture' ] || exit 9
 printf '%s\n' "$FIXTURE_ARCH"
 EOF
+cat >"$TMP/bin/busctl" <<'EOF'
+#!/bin/sh
+[ "$*" = 'get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation' ] || exit 9
+printf 's "%s"\n' "${RAUC_OPERATION_FIXTURE:-idle}"
+EOF
 cat >"$TMP/bin/rauc" <<'EOF'
 #!/bin/sh
 case "$*" in
@@ -40,7 +45,7 @@ case "$*" in
   *) exit 9 ;;
 esac
 EOF
-chmod +x "$TMP/bin/id" "$TMP/bin/rauc" "$TMP/bin/dpkg"
+chmod +x "$TMP/bin/id" "$TMP/bin/rauc" "$TMP/bin/dpkg" "$TMP/bin/busctl"
 export PATH="$TMP/bin:$PATH" RAUC_CALLS="$TMP/calls" FIXTURE_STATUS="$TMP/status"
 export CERALIVE_ACTIVATION_STATE_DIR="$TMP/state" CERALIVE_STREAMING_MARKER="$TMP/run/streaming"
 export CERALIVE_ACTIVATION_LOCK="$TMP/activation.lock"
@@ -173,6 +178,24 @@ done
 "$SCRIPT" --now
 count_calls 4
 ok 'an empty legacy rootfs marker requires an explicit re-arm'
+
+pending_status
+printf '%s\n' '{"schema":1,"channel":"stable","version":"2026.9.23","stagedAt":1234,"installedImage":{"slot":"rootfs.1","installedAt":"2026-09-23T12:00:00Z","installedCount":4}}' >"$TMP/state/os-staged.json"
+printf '%s\n' '{"schema":1,"channel":"stable","version":"2026.9.23","stagedAt":1234,"serial":4,"origin":"owner"}' >"$TMP/state/os-taken-back.json"
+"$SCRIPT" --arm
+"$SCRIPT" --take-back || fail 'take-back refused the current pending install'
+"$SCRIPT" --take-back || fail 'retry refused the same cancellation'
+grep -Fxq 'rootfs.1 2026-09-23T12:00:00Z 4' "$TMP/state/activation-taken-back" || fail 'take-back lost install identity'
+[[ ! -e "$TMP/state/activation-armed" ]] || fail 'take-back left the shutdown arm in place'
+if "$SCRIPT" --arm; then fail 'operator re-armed a taken-back install'; fi
+"$SCRIPT"
+count_calls 4
+install_count=5 pending_status
+"$SCRIPT" --arm || fail 'cancellation leaked into a later install with the same timestamp'
+if "$SCRIPT" --take-back; then fail 'old intent cancelled a different install'; fi
+grep -Fxq 'rootfs.1 2026-09-23T12:00:00Z 5' "$TMP/state/activation-armed" || fail 'old intent cleared the new arm'
+"$SCRIPT" --disarm
+ok 'take-back fences operator arm, persists the exact install and leaves later installs alone'
 
 install_count=missing pending_status
 if "$SCRIPT" --arm; then fail 'armed a rootfs with no install count'; fi

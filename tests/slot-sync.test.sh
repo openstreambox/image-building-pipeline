@@ -390,6 +390,18 @@ printf '%s' "${out}" | grep -qF '"refuse_reason":"other-slot-pending-activation"
 printf '%s' "${out}" | grep -qF '"other_slot_installed":true' && ok "check: other_slot_installed true" || bad "check output: ${out}"
 printf '%s' "${out}" | grep -qF '"other_slot_activated":false' && ok "check: other_slot_activated false" || bad "check output: ${out}"
 
+reset_happy_fixtures
+rauc_json_fixture ',"slot_status":{"installed":{"timestamp":"2026-09-22T00:00:00Z","count":1},"activated":{"timestamp":"2026-09-21T00:00:00Z"}}'
+out="$(run_check)"
+[[ "$out" == *'"refuse_reason":"other-slot-pending-activation"'* ]] && ok 'check: newer install is pending even with an older activation' || bad "check output: ${out}"
+printf 'rootfs.1 2026-09-22T00:00:00Z 1\n' >"${CERALIVE_UPDATE_STATE_DIR}/activation-taken-back"
+rauc_json_fixture ',"slot_status":{"installed":{"timestamp":"2026-09-22T00:00:00Z","count":1}}'
+out="$(run_check)"
+[[ "$out" == *'"refuse_reason":"fallback-hold"'* ]] && ok 'check: matching take-back releases pending-install gate and preserves fallback hold' || bad "check output: ${out}"
+rauc_json_fixture ',"installed":{"timestamp":"2026-09-22T00:00:00Z","count":2},"activated":{"timestamp":"2026-09-21T00:00:00Z"}'
+out="$(run_check)"
+[[ "$out" == *'"refuse_reason":"other-slot-pending-activation"'* ]] && ok 'check: later install with same timestamp is still pending' || bad "check output: ${out}"
+
 # ===========================================================================
 # 3. Happy path: full run, stubbed mount/rsync/e2fsck, real filesystem ops for
 #    adaptive-index deletion and the sync-receipt.
