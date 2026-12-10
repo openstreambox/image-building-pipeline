@@ -108,6 +108,7 @@ setup_remote_access() {
       visudo -c -q -f "${dest}/etc/sudoers.d/ceralive-tailscale" || die "sudoers drop-in does not parse"
     fi
     install -D -m 0755 "${src}/ceralive-tailscale-enroll.sh" "${dest}/usr/local/sbin/ceralive-tailscale-enroll"
+    install -D -m 0755 "${src}/ceralive-support-deb-install.py" "${dest}/usr/local/sbin/ceralive-support-deb-install"
     install -D -m 0644 "${src}/ceralive-tailscale-enroll.service" "${dest}/etc/systemd/system/ceralive-tailscale-enroll.service"
     install -D -m 0644 "${src}/ceralive-tailscale-enroll.timer" "${dest}/etc/systemd/system/ceralive-tailscale-enroll.timer"
     # Mountpoint for the /data/tailscale bind (persistence.sh).

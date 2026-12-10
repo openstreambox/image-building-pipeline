@@ -46,6 +46,8 @@ module() { # env assignments... -> runs setup_remote_access with stubbed enable_
   [ "$status" -eq 0 ]
   [ -x "$T/root/usr/local/sbin/tailscaled" ] && [ -x "$T/root/usr/local/bin/tailscale" ]
   [ -x "$T/root/usr/local/sbin/ceralive-tailscale-enroll" ]
+  [ "$(stat -c %a "$T/root/usr/local/sbin/ceralive-support-deb-install")" = 755 ]
+  cmp "$SRC/ceralive-support-deb-install.py" "$T/root/usr/local/sbin/ceralive-support-deb-install"
   [ -f "$T/root/etc/systemd/system/ceralive-tailscale-enroll.timer" ]
   [ "$(stat -c %a "$T/root/var/lib/tailscale")" = 700 ]
   [[ "$output" == *"ENABLE tailscaled.service"* && "$output" == *"ENABLE ceralive-tailscale-enroll.timer"* ]]
@@ -66,6 +68,137 @@ module() { # env assignments... -> runs setup_remote_access with stubbed enable_
   [ "$(stat -c %a "$T/root/etc/sudoers.d/ceralive-tailscale")" = 440 ]
   grep -qx 'ceralive-tailscale ALL=(ALL:ALL) NOPASSWD: ALL' "$T/root/etc/sudoers.d/ceralive-tailscale"
   [ ! -e "$T/root/etc/ssh/sshd_config.d/05-ceralive-key-only.conf" ]
+}
+
+prepare_support_deb() {
+  export T
+  local package="${1:-ceralive-device}"
+  support="$T/data/support"
+  installer="$T/ceralive-support-deb-install"
+  archive="$support/run/CeraUI \$test.deb"
+  mkdir -p "$support/run" "$T/bin" "$T/package/DEBIAN"
+  printf 'Package: %s\nVersion: 1.0\nArchitecture: all\nMaintainer: Test <test@example.invalid>\nDescription: Test package\n' \
+    "$package" >"$T/package/DEBIAN/control"
+  dpkg-deb --build --root-owner-group "$T/package" "$archive" >/dev/null
+  # Redirect the device paths in a copy. The shipped helper has no path overrides.
+  python3 -c '
+from pathlib import Path
+import sys
+source, target, scratch = map(Path, sys.argv[1:])
+code = source.read_text().replace("/data/support", str(scratch / "data/support"))
+code = code.replace("/run/lock/ceralive-update.lock", str(scratch / "update.lock"))
+code = code.replace("os.geteuid()", "0")
+for command in ("systemd-run", "journalctl", "dpkg"):
+    code = code.replace(f"/usr/bin/{command}\"", f"{scratch}/bin/{command}\"")
+target.write_text(code)
+target.chmod(0o755)
+' "$SRC/ceralive-support-deb-install.py" "$installer" "$T" || return
+  printf '%s\n' '#!/bin/bash' \
+    'printf "%s\n" "$@" >"$T/unit-args"' \
+    'while [[ $# -gt 0 && $1 != -- ]]; do shift; done' \
+    '[[ $# -gt 1 ]] || exit 98' \
+    'shift' \
+    'INVOCATION_ID=test "$@" >"$T/journal" 2>&1' >"$T/bin/systemd-run"
+  printf '%s\n' '#!/bin/bash' '[[ $1 == --sync ]] || cat "$T/journal"' >"$T/bin/journalctl"
+  printf '%s\n' '#!/bin/bash' \
+    'if [[ $1 == --force-confdef && $2 == --force-confold ]]; then shift 2; fi' \
+    'printf "%s\n" "$1" >>"$T/dpkg-calls"' \
+    'case "$1" in' \
+    '  -i)' \
+    '    [[ $2 == -- && -f $3 ]] || exit 97' \
+    '    if [[ ${FAIL_INSTALL:-0} == 1 ]]; then' \
+    '      echo half-installed >"$T/state"; echo "dpkg: install failed" >&2; exit 42' \
+    '    fi' \
+    '    echo installed >"$T/state"' \
+    '    ;;' \
+    '  --audit)' \
+    '    if [[ ${FAIL_AUDIT:-0} == 1 ]]; then echo "dpkg: cannot read status" >&2; exit 2; fi' \
+    '    if [[ ${DIRTY_AUDIT:-0} == 1 || $(cat "$T/state") == half-installed ]]; then' \
+    '      echo "ceralive-device is half-installed"' \
+    '    fi' \
+    '    ;;' \
+    '  *) exit 99 ;;' \
+    'esac' >"$T/bin/dpkg"
+  chmod 0755 "$T/bin/"*
+}
+
+@test "support deb installs in a transient system service and audits" {
+  prepare_support_deb
+  run "$installer" "$archive"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$T/dpkg-calls")" = $'-i\n--audit' ]
+  [[ "$output" == *"dpkg --audit is clean"* ]]
+  grep -Fxq -- '--system' "$T/unit-args"
+  grep -Fxq -- '--wait' "$T/unit-args"
+  grep -Fxq -- '--collect' "$T/unit-args"
+  grep -Fxq -- '--expand-environment=no' "$T/unit-args"
+  [ "$(tail -n1 "$T/unit-args")" = "$archive" ]
+  [ "$(cat "$T/state")" = installed ]
+}
+
+@test "support deb reports dpkg failure and shows the audit" {
+  prepare_support_deb
+  run env FAIL_INSTALL=1 "$installer" "$archive"
+  [ "$status" -eq 42 ]
+  [[ "$output" == *"dpkg: install failed"* && "$output" == *"ceralive-device is half-installed"* ]]
+  [ "$(cat "$T/dpkg-calls")" = $'-i\n--audit' ]
+}
+
+@test "support deb reinstalls a half-installed package on retry" {
+  prepare_support_deb
+  run env FAIL_INSTALL=1 "$installer" "$archive"
+  [ "$status" -eq 42 ]
+  [ "$(cat "$T/state")" = half-installed ]
+  run "$installer" "$archive"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$T/state")" = installed ]
+  [ "$(cat "$T/dpkg-calls")" = $'-i\n--audit\n-i\n--audit' ]
+}
+
+@test "support deb refuses paths outside the support directory" {
+  prepare_support_deb
+  mkdir "$support-other"
+  cp "$archive" "$support-other/outside.deb"
+  ln -s "$support-other" "$support/link"
+  ln -s "$support-other/outside.deb" "$support/linked.deb"
+  local path
+  for path in "$support-other/outside.deb" "$support/../support-other/outside.deb" \
+              "$support/link/outside.deb" "$support/linked.deb"; do
+    run "$installer" "$path"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"regular .deb under"* ]]
+  done
+  [ ! -e "$T/dpkg-calls" ]
+}
+
+@test "support deb refuses other package names before installing" {
+  prepare_support_deb another-package
+  run "$installer" "$archive"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"expected package ceralive-device"* ]]
+  [ ! -e "$T/dpkg-calls" ]
+}
+
+@test "support deb fails when audit reports a finding despite a successful install" {
+  prepare_support_deb
+  run env DIRTY_AUDIT=1 "$installer" "$archive"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ceralive-device is half-installed"* ]]
+}
+
+@test "support deb fails when the audit command fails" {
+  prepare_support_deb
+  run env FAIL_AUDIT=1 "$installer" "$archive"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"dpkg: cannot read status"* ]]
+}
+
+@test "support deb refuses to install while the image update lock is held" {
+  prepare_support_deb
+  run flock "$T/update.lock" "$installer" "$archive"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"update lock is busy"* ]]
+  [ ! -e "$T/dpkg-calls" ]
 }
 
 @test "Tailscale is refused on images without the FAT /boot (x86)" {
