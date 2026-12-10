@@ -95,6 +95,9 @@ timestamps. The streaming sentinel still prevents selection; no helper requests
 a reboot.
 
 `--arm` durably writes `armed` before creating the shared activation marker.
+If that write is interrupted after the durable transition, `--now` can still
+select the armed kernel using its validated state and pending overlay. A
+shutdown still requires the marker.
 `--disarm` returns an armed kernel to `staged` and removes the marker, preserving
 its overlay. Before `mark-active other`, the helper writes `activating` with the
 current boot ID; after selector success it writes `activated`. A crash before

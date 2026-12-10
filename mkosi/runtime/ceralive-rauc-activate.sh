@@ -200,9 +200,12 @@ if [[ "$action" == --arm ]]; then
   log "armed pending $other"
   exit 0
 fi
-[[ -f "$ARMED" ]] || die 'activation is not armed'
-armed_identity=$(<"$ARMED") || die 'cannot read activation marker'
-[[ "$armed_identity" == "$arm_identity" ]] || die 'activation marker does not match this install; arm it again'
+if [[ -f "$ARMED" ]]; then
+  armed_identity=$(<"$ARMED") || die 'cannot read activation marker'
+  [[ "$armed_identity" == "$arm_identity" ]] || die 'activation marker does not match this install; arm it again'
+elif [[ -e "$ARMED" || -L "$ARMED" || "$action" != --now || "$kernel_pending" != 1 || "$KERNEL_STATE" != armed ]]; then
+  die 'activation is not armed'
+fi
 [[ ! -e "$STREAMING" ]] || die 'streaming began during activation check'
 if [[ "${kernel_pending}" == 1 ]]; then
   boot_id="$(<"${CERALIVE_HEALTHCHECK_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}")" \
