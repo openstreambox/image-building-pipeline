@@ -61,13 +61,18 @@ flock are on `/run` and do not.
 
 For `--take-back`, the helper holds that same flock while it checks RAUC is idle,
 checks that the staged receipt and take-back intent name the same pending OS
-installation, removes the arm, and durably writes `activation-taken-back`. The
+installation, durably writes `activation-taken-back`, and removes the arm. The
 record is one line containing the rootfs slot name, RAUC install timestamp and
 install count, in that order. Every OS arm and selection checks it under the
 flock. Slot mirroring can pass the pending-install gate when the record matches
 its inactive install and the booted slot is still primary. The normal health and
 fallback gates still apply. A later installation has its own identity, even when
 it shares the previous install's timestamp.
+
+The image installs `/usr/libexec/ceralive/rauc-take-back-version` beside the helper.
+CeraUI uses it to keep take-back unavailable on images that lack the interface.
+For a receipt without install identity, the intent carries a previously observed
+tuple for the matching release and the helper compares it with live RAUC status.
 
 The registered `tests/systemd-ordering-cycle.test.sh` gate invokes
 `mkosi/runtime/rauc-activation.test.sh`, which stubs RAUC for each

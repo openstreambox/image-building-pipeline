@@ -395,11 +395,11 @@ gate_other_slot_pending() {
   [[ -n "${RAUC_STATUS_JSON}" ]] || load_rauc_status
   resolve_other_rootfs_slot || return 1
   local installed activated stamp count install_time activation_time marker primary
-  installed=$(kernel_json_object "${OTHER_SLOT_OBJECT}" installed)
-  [[ -n "$installed" ]] || return 0
   REFUSE_REASON="other-slot-pending-activation"
   primary=$(json_field "$RAUC_STATUS_JSON" boot_primary)
-  [[ "$primary" != "$OTHER_SLOT_NAME" ]] || return 1
+  [[ -n "$primary" && $(json_field "$(json_slot_object "$RAUC_STATUS_JSON" "$primary")" state) == booted ]] || return 1
+  installed=$(kernel_json_object "${OTHER_SLOT_OBJECT}" installed)
+  [[ -n "$installed" ]] || return 0
   stamp=$(json_field "$installed" timestamp)
   install_time=$(rauc_activation_stamp "$stamp") || return 1
   activated=$(kernel_json_object "${OTHER_SLOT_OBJECT}" activated)
@@ -411,8 +411,7 @@ gate_other_slot_pending() {
   count="${BASH_REMATCH[1]}"
   marker="${UPDATE_STATE_DIR}/activation-taken-back"
   [[ -f "$marker" && ! -L "$marker" ]] || return 1
-  cmp -s -- "$marker" <(printf '%s\n' "$OTHER_SLOT_NAME $stamp $count") || return 1
-  [[ -n "$primary" && $(json_field "$(json_slot_object "$RAUC_STATUS_JSON" "$primary")" state) == booted ]]
+  cmp -s -- "$marker" <(printf '%s\n' "$OTHER_SLOT_NAME $stamp $count")
 }
 
 gate_hawkbit_idle() {

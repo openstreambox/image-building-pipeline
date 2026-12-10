@@ -53,6 +53,9 @@ fi
 # to the still-present receipt and the current RAUC install before disarming.
 assert_take_back_receipt() {
   local receipt intent identity field
+  for field in os-staged.json os-taken-back.json; do
+    [[ -f "${STATE_DIR}/$field" && ! -L "${STATE_DIR}/$field" ]] || die 'invalid OS take-back state file'
+  done
   receipt=$(<"${STATE_DIR}/os-staged.json") || die 'staged OS receipt unavailable'
   intent=$(<"${STATE_DIR}/os-taken-back.json") || die 'OS take-back intent unavailable'
   kernel_json_valid "$receipt" && kernel_json_valid "$intent" || die 'invalid OS take-back state'
@@ -64,7 +67,13 @@ assert_take_back_receipt() {
   [[ "$receipt" =~ \"stagedAt\"[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*[,}] ]] &&
     [[ "$intent" =~ \"stagedAt\"[[:space:]]*:[[:space:]]*${BASH_REMATCH[1]}[[:space:]]*[,}] ]] \
     || die 'take-back intent differs from the staged receipt'
-  identity=$(kernel_json_object "$receipt" installedImage) || die 'staged OS install identity unavailable'
+  identity=$(kernel_json_object "$receipt" installedImage) || true
+  if [[ -z "$identity" ]]; then
+    [[ $(kernel_json_string "$intent" installKey) == "$arm_identity" &&
+      ${bundle_versions[$other_idx]:-} == "$(kernel_json_string "$receipt" version)" ]] \
+      || die 'staged OS install identity unavailable'
+    return 0
+  fi
   [[ $(kernel_json_string "$identity" slot) == "$other" &&
     $(kernel_json_string "$identity" installedAt) == "$stamp" &&
     "$identity" =~ \"installedCount\"[[:space:]]*:[[:space:]]*${count}[[:space:]]*[,}] ]] \
@@ -74,14 +83,14 @@ assert_take_back_receipt() {
 # The pinned RAUC 1.15.2 reports per-slot install/activation timestamps in the detailed
 # shell status. Never source that output: slot metadata may contain bundle text.
 status="$(rauc status --detailed --output-format=shell)" || die 'RAUC status unavailable'
-declare -A bootnames=() states=() installed=() installed_counts=() activated=() install_results=()
+declare -A bootnames=() states=() installed=() installed_counts=() activated=() install_results=() bundle_versions=()
 primary='' booted='' slot_names='' slot_indexes=''
 while IFS= read -r line; do
   key="${line%%=*}"
   value="${line#*=}"
   case "$key" in
     RAUC_BOOT_PRIMARY|RAUC_SYSTEM_BOOTED_BOOTNAME|RAUC_SYSTEM_SLOTS|RAUC_SLOTS|\
-    RAUC_SLOT_BOOTNAME_*|RAUC_SLOT_STATE_*|RAUC_SLOT_STATUS_STATUS_*|\
+    RAUC_SLOT_BOOTNAME_*|RAUC_SLOT_STATE_*|RAUC_SLOT_STATUS_STATUS_*|RAUC_SLOT_STATUS_BUNDLE_VERSION_*|\
     RAUC_SLOT_STATUS_INSTALLED_TIMESTAMP_*|RAUC_SLOT_STATUS_INSTALLED_COUNT_*|RAUC_SLOT_STATUS_ACTIVATED_TIMESTAMP_*) ;;
     *) continue ;;
   esac
@@ -96,6 +105,7 @@ while IFS= read -r line; do
     RAUC_SLOT_BOOTNAME_*) bootnames["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATE_*) states["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_STATUS_*) install_results["${key##*_}"]="$value" ;;
+    RAUC_SLOT_STATUS_BUNDLE_VERSION_*) bundle_versions["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_INSTALLED_TIMESTAMP_*) installed["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_INSTALLED_COUNT_*) installed_counts["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_ACTIVATED_TIMESTAMP_*) activated["${key##*_}"]="$value" ;;
@@ -169,8 +179,9 @@ fi
 if [[ "$action" == --take-back ]]; then
   [[ "$kernel_pending" == 0 ]] || die 'OS take-back cannot disarm a kernel update'
   assert_take_back_receipt
-  rm -f -- "$ARMED" || die 'cannot remove activation marker'
   kernel_atomic_write "$TAKEN_BACK" "$arm_identity" || die 'cannot persist OS take-back'
+  rm -f -- "$ARMED" || die 'cannot remove activation marker'
+  "${SYNC_BIN:-sync}" "$STATE_DIR" || die 'cannot sync activation marker removal'
   log "took back pending $other"
   exit 0
 fi

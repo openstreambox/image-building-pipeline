@@ -402,6 +402,12 @@ rauc_json_fixture ',"installed":{"timestamp":"2026-09-22T00:00:00Z","count":2},"
 out="$(run_check)"
 [[ "$out" == *'"refuse_reason":"other-slot-pending-activation"'* ]] && ok 'check: later install with same timestamp is still pending' || bad "check output: ${out}"
 
+reset_happy_fixtures
+fixture="$(<"${RAUC_JSON_FIXTURE}")"
+printf '%s\n' "${fixture/\"boot_primary\":\"rootfs.0\"/\"boot_primary\":\"rootfs.1\"}" >"${RAUC_JSON_FIXTURE}"
+out="$(run_check)"
+[[ "$out" == *'"refuse_reason":"other-slot-pending-activation"'* ]] && ok 'check: selected factory slot is protected even without an install stamp' || bad "check output: ${out}"
+
 # ===========================================================================
 # 3. Happy path: full run, stubbed mount/rsync/e2fsck, real filesystem ops for
 #    adaptive-index deletion and the sync-receipt.
