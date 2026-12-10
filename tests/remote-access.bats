@@ -72,6 +72,7 @@ module() { # env assignments... -> runs setup_remote_access with stubbed enable_
 
 prepare_support_deb() {
   export T
+  export CERALIVE_POWER_FENCE_DIR="$T/fence.d"
   local package="${1:-ceralive-device}"
   support="$T/data/support"
   installer="$T/ceralive-support-deb-install"
@@ -87,8 +88,9 @@ import sys
 source, target, scratch = map(Path, sys.argv[1:])
 code = source.read_text().replace("/data/support", str(scratch / "data/support"))
 code = code.replace("/run/lock/ceralive-update.lock", str(scratch / "update.lock"))
+code = code.replace("/usr/lib/rauc/ceralive-pre-install", str(source.parent.parent / "rauc/ceralive-pre-install"))
 code = code.replace("os.geteuid()", "0")
-for command in ("systemd-run", "journalctl", "dpkg"):
+for command in ("systemd-run", "systemctl", "journalctl", "dpkg"):
     code = code.replace(f"/usr/bin/{command}\"", f"{scratch}/bin/{command}\"")
 target.write_text(code)
 target.chmod(0o755)
@@ -100,6 +102,9 @@ target.chmod(0o755)
     'shift' \
     'INVOCATION_ID=test "$@" >"$T/journal" 2>&1' >"$T/bin/systemd-run"
   printf '%s\n' '#!/bin/bash' '[[ $1 == --sync ]] || cat "$T/journal"' >"$T/bin/journalctl"
+  printf '%s\n' '#!/bin/bash' \
+    '[[ "$*" == "is-active --quiet ceralive.service" ]] || exit 99' \
+    '[[ ${SERVICE_FAILED:-0} == 0 ]]' >"$T/bin/systemctl"
   printf '%s\n' '#!/bin/bash' \
     'if [[ $1 == --force-confdef && $2 == --force-confold ]]; then shift 2; fi' \
     'printf "%s\n" "$1" >>"$T/dpkg-calls"' \
@@ -199,6 +204,32 @@ target.chmod(0o755)
   [ "$status" -ne 0 ]
   [[ "$output" == *"update lock is busy"* ]]
   [ ! -e "$T/dpkg-calls" ]
+}
+
+@test "support deb is ordered so shutdown drains the writer before stopping it" {
+  prepare_support_deb
+  run "$installer" "$archive"
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--property=Before=ceralive-write-drain.service' "$T/unit-args"
+  grep -Fq 'ceralive-support-deb-*.service' "$SRC/../power/ceralive-power-broker.py"
+}
+
+@test "support deb refuses to start dpkg after the power fence is in place" {
+  prepare_support_deb
+  mkdir "$T/fence.d"
+  touch "$T/fence.d/shutdown"
+  run "$installer" "$archive"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"power-off or reboot is pending"* ]]
+  [ ! -e "$T/dpkg-calls" ]
+}
+
+@test "support deb reports an inactive CeraUI service after a clean install" {
+  prepare_support_deb
+  run env SERVICE_FAILED=1 "$installer" "$archive"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"dpkg --audit is clean"* && "$output" == *"ceralive.service is inactive"* ]]
+  [ "$(cat "$T/state")" = installed ]
 }
 
 @test "Tailscale is refused on images without the FAT /boot (x86)" {

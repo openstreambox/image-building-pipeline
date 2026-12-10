@@ -66,7 +66,13 @@ def install_and_audit(path):
         code = install.returncode if install.returncode > 0 else 128 - install.returncode
         print(f"dpkg install failed (exit {code}). Correct the error before rerunning.", file=sys.stderr)
         return code
-    return int(audit_failed)
+    if audit_failed:
+        return 1
+    service = subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", "ceralive.service"])
+    if service.returncode:
+        print("The package is installed, but ceralive.service is inactive. Check systemctl status ceralive.service.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def install(path):
@@ -90,6 +96,11 @@ def install(path):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ValueError("CeraLive update lock is busy. Retry when the current operation finishes.") from error
+            # Use the same power fence as RAUC. Shutdown either sees this
+            # worker in the drain's writer list or the fence stops it here.
+            admission = subprocess.run(["/usr/lib/rauc/ceralive-pre-install"])
+            if admission.returncode:
+                return admission.returncode
             return install_and_audit(archive)
         finally:
             os.close(lock)
@@ -101,6 +112,7 @@ def run_service(path):
     result = subprocess.run([
         "/usr/bin/systemd-run", "--system", "--wait", "--collect", "--service-type=exec",
         "--expand-environment=no", f"--unit={unit}", "--property=RequiresMountsFor=/data",
+        "--property=Before=ceralive-write-drain.service",
         "--property=StandardOutput=journal", "--property=StandardError=journal",
         "--", Path(__file__).resolve(), "--install", path,
     ])
