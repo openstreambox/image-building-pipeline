@@ -3,6 +3,7 @@ set -uo pipefail
 
 STATE_DIR="${CERALIVE_ACTIVATION_STATE_DIR:-${CERALIVE_UPDATE_STATE_DIR:-/data/ceralive/update-state}}"
 ARMED="${STATE_DIR}/activation-armed"
+TAKEN_BACK="${STATE_DIR}/activation-taken-back"
 STREAMING="${CERALIVE_STREAMING_MARKER:-/run/ceralive/streaming}"
 LOCK="${CERALIVE_ACTIVATION_LOCK:-/run/lock/ceralive-rauc-activate.lock}"
 
@@ -14,9 +15,9 @@ state_lib="$(dirname "${BASH_SOURCE[0]}")/ceralive-kernel-state-lib.sh"
 # shellcheck source=mkosi/runtime/ceralive-kernel-state-lib.sh
 source "${CERALIVE_KERNEL_STATE_LIB:-${state_lib}}"
 
-[[ $# -le 1 ]] || die 'usage: ceralive-rauc-activate [--arm|--disarm|--now]'
+[[ $# -le 1 ]] || die 'usage: ceralive-rauc-activate [--arm|--disarm|--take-back|--now]'
 action="${1:---stop}"
-case "$action" in --arm|--disarm|--now|--stop) ;; *) die "invalid action: $action" ;; esac
+case "$action" in --arm|--disarm|--take-back|--now|--stop) ;; *) die "invalid action: $action" ;; esac
 [[ $(id -u) -eq 0 ]] || die 'root is required (use systemctl start ceralive-rauc-arm@<action>.service)'
 
 exec {lock_fd}>"$LOCK" || die 'cannot open activation lock'
@@ -39,20 +40,57 @@ if [[ -e "$STREAMING" ]]; then
     log 'streaming still present: deferring activation'
     exit 0
   fi
-  [[ "$action" == --arm ]] || die 'streaming still present: activation refused'
+  [[ "$action" == --arm || "$action" == --take-back ]] || die 'streaming still present: activation refused'
 fi
+
+if [[ "$action" == --take-back ]]; then
+  operation=$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation) \
+    || die 'RAUC operation unavailable'
+  [[ "$operation" == 's "idle"' ]] || die 'RAUC operation is busy'
+fi
+
+# The asynchronous unit can outlive its caller. Bind the write-ahead intent
+# to the still-present receipt and the current RAUC install before disarming.
+assert_take_back_receipt() {
+  local receipt intent identity field
+  for field in os-staged.json os-taken-back.json; do
+    [[ -f "${STATE_DIR}/$field" && ! -L "${STATE_DIR}/$field" ]] || die 'invalid OS take-back state file'
+  done
+  receipt=$(<"${STATE_DIR}/os-staged.json") || die 'staged OS receipt unavailable'
+  intent=$(<"${STATE_DIR}/os-taken-back.json") || die 'OS take-back intent unavailable'
+  kernel_json_valid "$receipt" && kernel_json_valid "$intent" || die 'invalid OS take-back state'
+  for field in channel version; do
+    [[ -n $(kernel_json_string "$receipt" "$field") &&
+      $(kernel_json_string "$receipt" "$field") == "$(kernel_json_string "$intent" "$field")" ]] \
+      || die 'take-back intent differs from the staged receipt'
+  done
+  [[ "$receipt" =~ \"stagedAt\"[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*[,}] ]] &&
+    [[ "$intent" =~ \"stagedAt\"[[:space:]]*:[[:space:]]*${BASH_REMATCH[1]}[[:space:]]*[,}] ]] \
+    || die 'take-back intent differs from the staged receipt'
+  identity=$(kernel_json_object "$receipt" installedImage) || true
+  if [[ -z "$identity" ]]; then
+    [[ $(kernel_json_string "$intent" installKey) == "$arm_identity" &&
+      ${bundle_versions[$other_idx]:-} == "$(kernel_json_string "$receipt" version)" ]] \
+      || die 'staged OS install identity unavailable'
+    return 0
+  fi
+  [[ $(kernel_json_string "$identity" slot) == "$other" &&
+    $(kernel_json_string "$identity" installedAt) == "$stamp" &&
+    "$identity" =~ \"installedCount\"[[:space:]]*:[[:space:]]*${count}[[:space:]]*[,}] ]] \
+    || die 'staged OS receipt differs from the pending install'
+}
 
 # The pinned RAUC 1.15.2 reports per-slot install/activation timestamps in the detailed
 # shell status. Never source that output: slot metadata may contain bundle text.
 status="$(rauc status --detailed --output-format=shell)" || die 'RAUC status unavailable'
-declare -A bootnames=() states=() installed=() installed_counts=() activated=() install_results=()
+declare -A bootnames=() states=() installed=() installed_counts=() activated=() install_results=() bundle_versions=()
 primary='' booted='' slot_names='' slot_indexes=''
 while IFS= read -r line; do
   key="${line%%=*}"
   value="${line#*=}"
   case "$key" in
     RAUC_BOOT_PRIMARY|RAUC_SYSTEM_BOOTED_BOOTNAME|RAUC_SYSTEM_SLOTS|RAUC_SLOTS|\
-    RAUC_SLOT_BOOTNAME_*|RAUC_SLOT_STATE_*|RAUC_SLOT_STATUS_STATUS_*|\
+    RAUC_SLOT_BOOTNAME_*|RAUC_SLOT_STATE_*|RAUC_SLOT_STATUS_STATUS_*|RAUC_SLOT_STATUS_BUNDLE_VERSION_*|\
     RAUC_SLOT_STATUS_INSTALLED_TIMESTAMP_*|RAUC_SLOT_STATUS_INSTALLED_COUNT_*|RAUC_SLOT_STATUS_ACTIVATED_TIMESTAMP_*) ;;
     *) continue ;;
   esac
@@ -67,6 +105,7 @@ while IFS= read -r line; do
     RAUC_SLOT_BOOTNAME_*) bootnames["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATE_*) states["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_STATUS_*) install_results["${key##*_}"]="$value" ;;
+    RAUC_SLOT_STATUS_BUNDLE_VERSION_*) bundle_versions["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_INSTALLED_TIMESTAMP_*) installed["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_INSTALLED_COUNT_*) installed_counts["${key##*_}"]="$value" ;;
     RAUC_SLOT_STATUS_ACTIVATED_TIMESTAMP_*) activated["${key##*_}"]="$value" ;;
@@ -113,28 +152,43 @@ if [[ "${kernel_pending}" == 0 ]]; then
   stamp="${installed[$other_idx]:-}"
   previous="${activated[$other_idx]:-}"
   if [[ -z "$stamp" ]]; then
-    [[ "$action" == --arm ]] && die 'no installed other rootfs to arm'
+    [[ "$action" == --arm || "$action" == --take-back ]] && die 'no installed other rootfs'
     log 'no installed other rootfs: activation deferred'
     exit 0
   fi
-  install_epoch="$(date -u -d "$stamp" +%s)" || die 'invalid RAUC installed timestamp'
-  activation_epoch=0
+  install_epoch="$(rauc_activation_stamp "$stamp")" || die 'invalid RAUC installed timestamp'
+  activation_epoch=''
   if [[ -n "$previous" ]]; then
-    activation_epoch="$(date -u -d "$previous" +%s)" || die 'invalid RAUC activated timestamp'
+    activation_epoch="$(rauc_activation_stamp "$previous")" || die 'invalid RAUC activated timestamp'
   fi
-  if (( install_epoch <= activation_epoch )); then
-    [[ "$action" == --arm ]] && die 'other rootfs already activated; no pending install'
+  if [[ -n "$activation_epoch" && ! "$install_epoch" > "$activation_epoch" ]]; then
+    [[ "$action" == --arm || "$action" == --take-back ]] && die 'other rootfs already activated; no pending install'
     log 'other rootfs has no unactivated install'
     exit 0
   fi
   # RAUC timestamps failed writes, and two installs can share a timestamp.
   [[ "${install_results[$other_idx]:-}" == ok ]] || die 'other rootfs has no successful installation result'
   count="${installed_counts[$other_idx]:-}"
-  [[ "$count" =~ ^[0-9]+$ ]] || die 'invalid RAUC installed count'
+  [[ "$count" =~ ^[1-9][0-9]*$ ]] || die 'invalid RAUC installed count'
   arm_identity="$other $stamp $count"
 else
   # Kernel arms keep the attempt and target in their validated state and overlay.
   arm_identity=''
+fi
+
+if [[ "$action" == --take-back ]]; then
+  [[ "$kernel_pending" == 0 ]] || die 'OS take-back cannot disarm a kernel update'
+  assert_take_back_receipt
+  kernel_atomic_write "$TAKEN_BACK" "$arm_identity" || die 'cannot persist OS take-back'
+  rm -f -- "$ARMED" || die 'cannot remove activation marker'
+  "${SYNC_BIN:-sync}" "$STATE_DIR" || die 'cannot sync activation marker removal'
+  log "took back pending $other"
+  exit 0
+fi
+if [[ "$kernel_pending" == 0 && ( -e "$TAKEN_BACK" || -L "$TAKEN_BACK" ) ]]; then
+  [[ -f "$TAKEN_BACK" && ! -L "$TAKEN_BACK" ]] || die 'invalid OS take-back marker'
+  cancelled_identity=$(<"$TAKEN_BACK") || die 'cannot read OS take-back marker'
+  [[ "$cancelled_identity" != "$arm_identity" ]] || die 'the pending install was taken back'
 fi
 
 if [[ "$action" == --arm ]]; then
@@ -146,9 +200,12 @@ if [[ "$action" == --arm ]]; then
   log "armed pending $other"
   exit 0
 fi
-[[ -f "$ARMED" ]] || die 'activation is not armed'
-armed_identity=$(<"$ARMED") || die 'cannot read activation marker'
-[[ "$armed_identity" == "$arm_identity" ]] || die 'activation marker does not match this install; arm it again'
+if [[ -f "$ARMED" ]]; then
+  armed_identity=$(<"$ARMED") || die 'cannot read activation marker'
+  [[ "$armed_identity" == "$arm_identity" ]] || die 'activation marker does not match this install; arm it again'
+elif [[ -e "$ARMED" || -L "$ARMED" || "$action" != --now || "$kernel_pending" != 1 || "$KERNEL_STATE" != armed ]]; then
+  die 'activation is not armed'
+fi
 [[ ! -e "$STREAMING" ]] || die 'streaming began during activation check'
 if [[ "${kernel_pending}" == 1 ]]; then
   boot_id="$(<"${CERALIVE_HEALTHCHECK_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}")" \

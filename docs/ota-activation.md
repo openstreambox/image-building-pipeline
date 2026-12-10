@@ -16,12 +16,13 @@ after its own `rauc install` succeeds and it records `os-staged.json`:
 
 ```sh
 systemctl start ceralive-rauc-arm@arm.service     # after a successful OS install
-systemctl start ceralive-rauc-arm@disarm.service  # cancel activation
-systemctl start ceralive-rauc-arm@now.service     # 7-day escalation, at idle
+systemctl start ceralive-rauc-arm@take-back.service # finish a recorded OS take-back
+systemctl start ceralive-rauc-arm@disarm.service    # disarm without a take-back
+systemctl start ceralive-rauc-arm@now.service       # select the next boot slot at idle
 ```
 
 The template is not enabled at boot, and the helper accepts only `--arm`,
-`--disarm`, and `--now` (plus its no-argument shutdown mode). Calling the helper
+`--disarm`, `--take-back`, and `--now` (plus its no-argument shutdown mode). Calling the helper
 directly requires root. `--arm` checks RAUC's detailed slot status before writing
 `/data/ceralive/update-state/activation-armed`; a stale/no-pending slot cannot be
 armed. Both `--now` and the shutdown hook require that marker, the absence of
@@ -58,6 +59,21 @@ flock prevents two helper calls from racing. The marker directory is on `/data`
 so an armed installation survives an ordinary boot; the streaming sentinel and
 flock are on `/run` and do not.
 
+For `--take-back`, the helper holds that same flock while it checks RAUC is idle,
+checks that the staged receipt and take-back intent name the same pending OS
+installation, durably writes `activation-taken-back`, and removes the arm. The
+record is one line containing the rootfs slot name, RAUC install timestamp and
+install count, in that order. Every OS arm and selection checks it under the
+flock. Slot mirroring can pass the pending-install gate when the record matches
+its inactive install and the booted slot is still primary. The normal health and
+fallback gates still apply. A later installation has its own identity, even when
+it shares the previous install's timestamp.
+
+The image installs `/usr/libexec/ceralive/rauc-take-back-version` beside the helper.
+CeraUI uses it to keep take-back unavailable on images that lack the interface.
+For a receipt without install identity, the intent carries a previously observed
+tuple for the matching release and the helper compares it with live RAUC status.
+
 The registered `tests/systemd-ordering-cycle.test.sh` gate invokes
 `mkosi/runtime/rauc-activation.test.sh`, which stubs RAUC for each
 decision path, renders both platform units through the real installer, runs
@@ -79,6 +95,9 @@ timestamps. The streaming sentinel still prevents selection; no helper requests
 a reboot.
 
 `--arm` durably writes `armed` before creating the shared activation marker.
+If that write is interrupted after the durable transition, `--now` can still
+select the armed kernel using its validated state and pending overlay. A
+shutdown still requires the marker.
 `--disarm` returns an armed kernel to `staged` and removes the marker, preserving
 its overlay. Before `mark-active other`, the helper writes `activating` with the
 current boot ID; after selector success it writes `activated`. A crash before

@@ -323,6 +323,8 @@ setup_rauc_activation() {
   arch="$(dpkg --print-architecture)" || die 'cannot detect target architecture for boot mount'
   case "$arch" in amd64|arm64) ;; *) die "unsupported activation architecture: $arch" ;; esac
   install -D -m 0755 "$src/ceralive-rauc-activate.sh" "$helper_dir/ceralive-rauc-activate"
+  printf '1\n' >"$helper_dir/rauc-take-back-version"
+  chmod 0644 "$helper_dir/rauc-take-back-version"
   install -d -m 0755 "$unit_dir"
   if [[ "$arch" == amd64 ]]; then
     sed 's#RequiresMountsFor=/boot$#RequiresMountsFor=/boot/efi#; s#RequiresMountsFor=/data /boot$#RequiresMountsFor=/data /boot/efi#' \

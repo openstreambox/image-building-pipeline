@@ -183,6 +183,18 @@ assert_state() {
   [ "$(<"$FIXTURE/calls")" = 'mark-active B' ]
 }
 
+@test "immediate kernel selection recovers when the armed state outlives a missing marker" {
+  bash "$ACTIVATE_SCRIPT" --arm
+  mv "$FIXTURE/state/activation-armed" "$FIXTURE/interrupted-arm"
+  run bash "$ACTIVATE_SCRIPT"
+  [ "$status" -eq 0 ]
+  assert_state armed
+  run bash "$ACTIVATE_SCRIPT" --now
+  [ "$status" -eq 0 ]
+  assert_state activated
+  [ "$("$BOOT_STATE_BIN" get-primary)" = B ]
+}
+
 @test "immediate kernel activation refuses an unarmed staged attempt" {
   run bash "$ACTIVATE_SCRIPT" --now
   [ "$status" -ne 0 ]
