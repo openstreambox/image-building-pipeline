@@ -5,7 +5,7 @@ dpkg_verify_filtered() {
   local root="$1" out line path keep prune
   out="$("${DPKG_BIN}" --root="${root}" --verify 2>&1)" || {
     local rc=$?
-    printf 'dpkg --verify exited %s: %s\n' "${rc}" "${out%%$'\n'*}" >&2
+    printf 'dpkg --verify exited %s: %.200s\n' "${rc}" "${out%%$'\n'*}" >&2
     return "${rc}"
   }
   while IFS= read -r line; do
@@ -41,6 +41,7 @@ slot_mirror_copy_verify() {
   target_verify="$(dpkg_verify_filtered "${TARGET_MNT}" | LC_ALL=C sort)" ||
     die "dpkg --verify could not verify target"
   if [[ "${source_verify}" != "${target_verify}" ]]; then
+    # Cap journal output at 24 diff lines, including file and hunk headers.
     diff -U0 --label source --label target \
       <(printf '%s\n' "${source_verify}") <(printf '%s\n' "${target_verify}") |
       head -n 24 >&2
