@@ -3,7 +3,11 @@
 
 dpkg_verify_filtered() {
   local root="$1" out line path keep prune
-  out="$("${DPKG_BIN}" --root="${root}" --verify 2>&1)"
+  out="$("${DPKG_BIN}" --root="${root}" --verify 2>&1)" || {
+    local rc=$?
+    printf 'dpkg --verify exited %s: %s\n' "${rc}" "${out%%$'\n'*}" >&2
+    return "${rc}"
+  }
   while IFS= read -r line; do
     [[ -n "${line}" ]] || continue
     path="${line##* }"
@@ -18,6 +22,7 @@ dpkg_verify_filtered() {
     fi
     [[ "${keep}" -eq 1 ]] && printf '%s\n' "${line}"
   done <<<"${out}"
+  return 0
 }
 
 slot_mirror_copy_verify() {
@@ -31,7 +36,14 @@ slot_mirror_copy_verify() {
   WORKER_PID=""
   [[ "${rc}" -eq 0 ]] || die "rsync mirror failed (rc=${rc})"
   "${SYNC_BIN}" || die "mirror sync failed"
-  source_verify="$(dpkg_verify_filtered "${SOURCE_MNT}" | sort)"
-  target_verify="$(dpkg_verify_filtered "${TARGET_MNT}" | sort)"
-  [[ "${source_verify}" == "${target_verify}" ]] || die "dpkg --verify mismatch between source and target"
+  source_verify="$(dpkg_verify_filtered "${SOURCE_MNT}" | LC_ALL=C sort)" ||
+    die "dpkg --verify could not verify source"
+  target_verify="$(dpkg_verify_filtered "${TARGET_MNT}" | LC_ALL=C sort)" ||
+    die "dpkg --verify could not verify target"
+  if [[ "${source_verify}" != "${target_verify}" ]]; then
+    diff -U0 --label source --label target \
+      <(printf '%s\n' "${source_verify}") <(printf '%s\n' "${target_verify}") |
+      head -n 24 >&2
+    die "dpkg --verify mismatch between source and target"
+  fi
 }
