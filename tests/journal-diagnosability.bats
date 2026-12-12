@@ -343,6 +343,19 @@ journal_dropin_with_size() { # $1=line $2=destination
   done
 }
 
+@test "journald retention: the file count is not set below journald's own default" {
+  # A boot leaves two or three small archived files, so a low count, not the
+  # size budget, decides how many boots stay: at 16 it was about seven.
+  # journald skips white space before a key and around `=` and takes the last
+  # line, so a second line in any spelling would undo the first: one line only.
+  local conf files; conf="$(JOURNALD_DROPIN)"
+  [ "$(grep -c '^[[:space:]]*SystemMaxFiles[[:space:]]*=' "$conf")" -eq 1 ]
+  files="$(sed -n 's/^SystemMaxFiles=\([0-9][0-9]*\)$/\1/p' "$conf")"
+  [ -n "$files" ]
+  # 100 is what journald keeps when the line is absent (journald.conf(5)).
+  [ "$files" -ge 100 ]
+}
+
 @test "journal THP: the flush pulls in a madvise switch that runs before journald maps the journal" {
   local unit flush
   unit="$(JOURNAL_THP_UNIT)"

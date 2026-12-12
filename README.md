@@ -1459,11 +1459,13 @@ I watch". Three independent causes, so three fixes.
 **The journal now has a budget, and it is a budget against `/data`.**
 `/etc/systemd/journald.conf.d/10-ceralive-journal.conf` sets
 `Storage=persistent` with an explicit `SystemMaxUse=256M`, `SystemKeepFree=1G`
-and `SystemMaxFiles=16`. Those three bind; `MaxRetentionSec=100year` never does.
-journald counts a file's age from where the file starts, and without a clock at
-boot that is the fixed build date. With a real age limit, a board with short
-boots lost every earlier boot at each start once the build was a month old.
-`/var/log` is bind-mounted from `/data/log`, so an
+and `SystemMaxFiles=100`, journald's own default. Those three bind;
+`MaxRetentionSec=100year` never does. journald counts a file's age from where
+the file starts, and without a clock at boot that is the fixed build date. With
+a real age limit, a board with short boots lost every earlier boot at each
+start once the build was a month old. From then on a boot leaves two or three
+small archived files, so at 16 files the journal reached back about seven
+boots. `/var/log` is bind-mounted from `/data/log`, so an
 unbounded journal does not merely lose logs — it competes with the OTA download
 directory, the cert store and the CeraUI config for the one partition that
 survives a slot swap. `RateLimitIntervalSec=`/`RateLimitBurst=` are journald's
