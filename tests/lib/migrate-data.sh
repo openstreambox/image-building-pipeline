@@ -6,7 +6,11 @@ migrate() {
   mkdir -p "$d/bin" "$d/etc/ceralive" "$data" "$d/varlog" "$d/nm"
   printf '#!/bin/sh\nexit 1\n' >"$d/bin/mountpoint"
   printf '#!/bin/sh\nexit 0\n' >"$d/bin/logger"
-  chmod +x "$d/bin/mountpoint" "$d/bin/logger"
+  # Fixtures run unprivileged: record ownership changes instead of making them.
+  # MIGRATE_CHOWN_RC lets a test make chown fail.
+  # shellcheck disable=SC2016  # the stub expands these when it runs
+  printf '#!/bin/sh\necho "$*" >>%q\nexit "${MIGRATE_CHOWN_RC:-0}"\n' "$d/chown.log" >"$d/bin/chown"
+  chmod +x "$d/bin/mountpoint" "$d/bin/logger" "$d/bin/chown"
   {
     echo 'set -euo pipefail'
     printf 'DATA=%q\nWORKDIR=%q\nNM_CONN=%q\nCERAUI_HELPERS=%q\n' \

@@ -146,3 +146,29 @@ limited_migrate() { migrate "$box" "$shared" write_limited; }
   [ "$(cat "$box/etc/ceralive/config.json")" = saved ]
   [ "$(cat "$shared/ceralive/config.json")" = other ]
 }
+
+@test "the migrated legacy config becomes root's and keeps its mode" {
+  printf '{"password":"x"}\n' >"$box/etc/ceralive/config.json"
+  chmod 0644 "$box/etc/ceralive/config.json"
+  migrate "$box" "$shared"
+  [ "$(cat "$box/chown.log")" = "-h 0:0 $shared/ceralive/config.json" ]
+  [ "$(stat -c %a "$shared/ceralive/config.json")" = 644 ]
+  [ ! -e "$box/etc/ceralive/config.json" ]
+}
+
+@test "a saved config on /data is never migrated or chowned again" {
+  mkdir -p "$shared/ceralive"
+  printf 'saved\n' >"$shared/ceralive/config.json"
+  printf 'legacy\n' >"$box/etc/ceralive/config.json"
+  migrate "$box" "$shared"
+  [ ! -e "$box/chown.log" ]
+  [ "$(cat "$shared/ceralive/config.json")" = saved ]
+}
+
+@test "a failed chown of the migrated config still finishes the migration" {
+  printf 'legacy\n' >"$box/etc/ceralive/config.json"
+  MIGRATE_CHOWN_RC=1 migrate "$box" "$shared"
+  grep -q 'WARN: could not give .*config.json to root' "$box/migrate.log"
+  [ "$(cat "$shared/ceralive/config.json")" = legacy ]
+  [ ! -e "$box/etc/ceralive/config.json" ]
+}
