@@ -43,7 +43,8 @@ slot_mirror_copy_verify() {
   if [[ "${source_verify}" != "${target_verify}" ]]; then
     # Cap journal output at 24 diff lines, including file and hunk headers.
     diff -U0 --label source --label target \
-      <(printf '%s\n' "${source_verify}") <(printf '%s\n' "${target_verify}") |
+      <(if [[ -n "${source_verify}" ]]; then printf '%s\n' "${source_verify}"; fi) \
+      <(if [[ -n "${target_verify}" ]]; then printf '%s\n' "${target_verify}"; fi) |
       head -n 24 >&2
     die "dpkg --verify mismatch between source and target"
   fi

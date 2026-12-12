@@ -621,6 +621,18 @@ assert_eq "verify diff capped at 24 lines including headers" 24 "$(grep -cE '^[-
 grep -qF 'status mark-good other' "${RAUC_CALLS}" && bad "mark-good called despite a verify mismatch" || ok "mark-good NEVER called on a verify mismatch"
 grep -qF "${CERALIVE_SLOT_SYNC_TARGET}" "${UMOUNT_CALLS}" && ok "target unmounted after an aborted verify comparison" || bad "target was not unmounted: $(<"${UMOUNT_CALLS}")"
 
+reset_happy_fixtures
+printf '??5?????? c /etc/only-on-target.conf\n' >"${WORK}/verify-target.txt"
+export DPKG_VERIFY_TARGET_FIXTURE="${WORK}/verify-target.txt"
+out="$(run_run 2>&1)"; rc=$?
+assert_eq "one-sided dpkg-verify mismatch aborts (exit code)" 1 "${rc}"
+if grep -qxF -- '+??5?????? c /etc/only-on-target.conf' <<<"${out}" &&
+   ! grep -qxF -- '-' <<<"${out}"; then
+  ok "one-sided verify diff shows only the actual finding"
+else
+  bad "one-sided verify diff has a missing or spurious row"
+fi
+
 for side in source target; do
   reset_happy_fixtures
   printf -v diagnostic 'dpkg: error: %0250d' 0
