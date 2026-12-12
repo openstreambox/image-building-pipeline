@@ -99,7 +99,7 @@ launch() { python3 "$LAUNCH"; }
           suppress_unusable_boot_units setup_typec_policy setup_fan_curve setup_fan_kickstart \
           setup_led_status setup_reset_evidence setup_cpu_governor setup_hdmirx_edid \
           setup_pipewire_system_mode setup_power_policy setup_rauc_activation setup_slot_sync \
-          setup_boot_script_sync setup_dpkg_recovery setup_clock_gated_timers; do
+          setup_boot_script_sync setup_dpkg_recovery setup_clock_floor setup_clock_gated_timers; do
         eval "$fn() { :; }"
       done
       enable_service() { printf "enable %s\n" "$1" >>"$ENABLES"; }
