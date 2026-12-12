@@ -80,6 +80,18 @@ empty-`/run` first boot end-to-end in a rootless namespace (runtime).
    store. Operator keys therefore survive an A/B slot change. The factory image
    contains no authorized key.
 
+   Because the link is made on every boot, a key written into a root slot at
+   `/root/.ssh/authorized_keys` is replaced before sshd reads it. Image keys
+   reach the store only through the seed
+   `/usr/share/ceralive/ssh/root_authorized_keys.seed`, which
+   `ceralive-ssh-key-seed.service` appends once per device after this script
+   has created the store. A build sets the seed from
+   `CERALIVE_SSH_ROOT_KEYS_FILE`; for an image that is already built,
+   `tools/reseed-root-keys.sh --keys FILE --image RAW` replaces it on both root
+   slots (and `--show` prints what each slot would seed). The seed flag lives on
+   `/data`, so a new seed takes effect on a freshly written card, not by OTA on
+   a device that was already seeded.
+
 The release gate adds `ceralive.ci_uart=1` for one boot. That condition starts a
 non-restarting UART service with a device-enforced 180-second timeout. It accepts
 one strict signed data record and verifies it with the baked public key, then
