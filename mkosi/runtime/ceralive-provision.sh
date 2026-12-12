@@ -109,7 +109,7 @@
 #   the marker stops new CeraUI activations, but one CeraUI already handed to NM just
 #   before the marker appeared can still be in flight, and only issuing the setup's own
 #   activation after CeraUI has exited makes it the last one on wlan0, so nothing
-#   touches the AP until both units are confirmed inactive. Every path that
+#   touches the AP until all units are confirmed inactive. Every path that
 #   gives wlan0 back removes the marker before CeraUI starts again (failed bring-up,
 #   manual stop, teardown), and only once NM shows no setup AP active and the file is
 #   really gone (release_marker); otherwise the marker stays and the command fails
@@ -688,6 +688,18 @@ write_dns_capture() {
 
 remove_dns_capture() { rm -f "${DNS_CAPTURE_FILE}"; }
 
+# Hold port 80 through the handoff. If provisioning exits early, attention
+# can retry the front door as soon as the lock and portal socket are gone.
+hold_port80() {
+  [ -n "${PORT80_FD:-}" ] && return 0
+  local marker="${CERALIVE_YIELD_MARKER:-/run/ceralive/attention/front-door-yielded}"
+  local lock="${CERALIVE_PORT80_LOCK:-/run/ceralive-port80.lock}"
+  (umask 077; : >>"${lock}") && exec {PORT80_FD}<"${lock}" && flock -x -w "$1" "${PORT80_FD}" ||
+    die "could not lock the web listener for $2"
+  mkdir -p "${marker%/*}" && touch "${marker}" ||
+    die "could not write the web listener hand-back marker for $2"
+}
+
 # Stopping CeraUI and the ingress frees every :80 listener that could cover the
 # portal's 192.168.42.1:80 (CeraUI's own 0.0.0.0:80 on images without the ingress,
 # the ingress's device-bound 192.168.42.1%wlan0:80 with it). An explicit stop is not
@@ -696,13 +708,14 @@ remove_dns_capture() { rm -f "${DNS_CAPTURE_FILE}"; }
 # which leaves a stopped unit stopped. Nothing needs button confirmation while the
 # AP is up: CeraUI itself is stopped.
 #
-# Returns non-zero (logged) unless both units are confirmed inactive afterwards. An
+# Returns non-zero (logged) unless all units are confirmed inactive afterwards. An
 # image without the ingress unit reports it inactive (not loaded), which is fine.
 stop_ceraui() {
-  local unit state rc=0
+  local unit state rc=0 fallback=ceralive-data-diagnostic.socket
+  "${SYSTEMCTL}" stop "${fallback}" >/dev/null 2>&1 || true
   "${SYSTEMCTL}" stop "${INGRESS_SERVICE}" >/dev/null 2>&1 || true
   "${SYSTEMCTL}" stop "${CERAUI_SERVICE}"  >/dev/null 2>&1 || true
-  for unit in "${CERAUI_SERVICE}" "${INGRESS_SERVICE}"; do
+  for unit in "${CERAUI_SERVICE}" "${INGRESS_SERVICE}" "${fallback}"; do
     state="$("${SYSTEMCTL}" show -p ActiveState --value "${unit}" 2>/dev/null)" || state="unknown"
     case "${state}" in
       inactive|failed) ;;
@@ -777,6 +790,7 @@ stop_portal_socket() {
 
 # --- AP bring-up (NetworkManager native AP mode) + portal -----------------------
 bring_up_ap() {
+  hold_port80 30 "setup"
   local ssid; ssid="$(ap_ssid)"
   log "starting provisioning AP '${ssid}' on ${AP_IFACE} (gateway ${AP_GW}/${AP_PREFIX}, WPA2)"
 
@@ -799,7 +813,7 @@ bring_up_ap() {
   # one NM sees for wlan0 and replaces any CeraUI AP still activating there. The ingress
   # never gets to bind the AP gateway either. Nothing touches the AP until both are
   # confirmed stopped. A failed bring-up below restarts both.
-  stop_ceraui || abort_before_ap "CeraUI or the button ingress did not stop"
+  stop_ceraui || abort_before_ap "CeraUI, button ingress or diagnostic listener did not stop"
 
   # Fresh profile for every bring-up, so its settings always match this script: drop
   # earlier setup profiles (by UUID only), then record the new profile's UUID BEFORE
@@ -845,6 +859,7 @@ stop_ap() {
   if [[ "${shutdown}" == 1 ]]; then
     "${SYSTEMCTL}" --no-block stop "${PORTAL_SOCKET}" "${PORTAL_SERVICE_GLOB}" >/dev/null 2>&1 || true
   else
+    hold_port80 3 "setup stop"
     stop_portal_socket
   fi
   remove_dns_capture
@@ -880,6 +895,7 @@ stop_ap() {
 # joined client connection (the `connect` success path). Out-of-band teardown leaves
 # it 0 and releases the radio.
 teardown_ap() {
+  hold_port80 30 "setup teardown"
   local keep_link="${1:-0}"
   log "tearing down provisioning AP (exit provisioning mode; keep_link=${keep_link})"
 
@@ -971,6 +987,7 @@ connect_target() {
   # radio release for the FAILURE path is handled by re-arming, and for out-of-band
   # exits by teardown_ap with keep_link=0. Checked and done under the join lock: once
   # the portal is stopped no newer save can arrive.
+  hold_port80 30 "credential handoff"
   [ "${own}" = 1 ] && hold_if_current "${uuid}"
   stop_portal_socket
   down_setup_aps
