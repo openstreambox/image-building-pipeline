@@ -102,8 +102,8 @@ if [[ "\$1" == "--audit" ]]; then
 fi
 for arg in "\$@"; do
   case "\$arg" in
-    --root=*source*) cat "\${DPKG_VERIFY_SOURCE_FIXTURE:-${WORK}/empty}"; exit 0 ;;
-    --root=*target*) cat "\${DPKG_VERIFY_TARGET_FIXTURE:-${WORK}/empty}"; exit 0 ;;
+    --root=*source*) cat "\${DPKG_VERIFY_SOURCE_FIXTURE:-${WORK}/empty}"; exit "\${DPKG_VERIFY_SOURCE_RC:-0}" ;;
+    --root=*target*) cat "\${DPKG_VERIFY_TARGET_FIXTURE:-${WORK}/empty}"; exit "\${DPKG_VERIFY_TARGET_RC:-0}" ;;
   esac
 done
 exit 0
@@ -250,6 +250,7 @@ EOF
 reset_happy_fixtures() {
   rm -f "${CERALIVE_PARTLABEL_FAILURE}"
   unset DPKG_AUDIT_FIXTURE DPKG_VERIFY_SOURCE_FIXTURE DPKG_VERIFY_TARGET_FIXTURE
+  unset DPKG_VERIFY_SOURCE_RC DPKG_VERIFY_TARGET_RC
   unset RAUC_OPERATION_FIXTURE HAWKBIT_ACTIVE_FIXTURE RAUC_MARK_BAD_FAIL RAUC_MARK_GOOD_FAIL
   unset RSYNC_EXIT RSYNC_SLEEP MOUNT_EXIT E2FSCK_EXIT
   unset UMOUNT_EXIT
@@ -608,13 +609,48 @@ done
 
 reset_happy_fixtures
 printf '??5?????? c /etc/only-on-source.conf\n' >"${WORK}/verify-source.txt"
-printf '\n' >"${WORK}/verify-target.txt"
+printf '??5?????? c /etc/only-on-target-%s.conf\n' {01..30} >"${WORK}/verify-target.txt"
 export DPKG_VERIFY_SOURCE_FIXTURE="${WORK}/verify-source.txt"
 export DPKG_VERIFY_TARGET_FIXTURE="${WORK}/verify-target.txt"
 out="$(run_run 2>&1)"; rc=$?
 assert_eq "dpkg-verify mismatch aborts (exit code)" 1 "${rc}"
+grep -qxF -- '-??5?????? c /etc/only-on-source.conf' <<<"${out}" &&
+  grep -qxF -- '+??5?????? c /etc/only-on-target-01.conf' <<<"${out}" &&
+  ok "verify diff shows source-only and target-only rows" || bad "verify diff missing either side"
+assert_eq "verify diff capped at 24 lines including headers" 24 "$(grep -cE '^[-+@]' <<<"${out}")"
 grep -qF 'status mark-good other' "${RAUC_CALLS}" && bad "mark-good called despite a verify mismatch" || ok "mark-good NEVER called on a verify mismatch"
 grep -qF "${CERALIVE_SLOT_SYNC_TARGET}" "${UMOUNT_CALLS}" && ok "target unmounted after an aborted verify comparison" || bad "target was not unmounted: $(<"${UMOUNT_CALLS}")"
+
+reset_happy_fixtures
+printf '??5?????? c /etc/only-on-target.conf\n' >"${WORK}/verify-target.txt"
+export DPKG_VERIFY_TARGET_FIXTURE="${WORK}/verify-target.txt"
+out="$(run_run 2>&1)"; rc=$?
+assert_eq "one-sided dpkg-verify mismatch aborts (exit code)" 1 "${rc}"
+if grep -qxF -- '+??5?????? c /etc/only-on-target.conf' <<<"${out}" &&
+   ! grep -qxF -- '-' <<<"${out}"; then
+  ok "one-sided verify diff shows only the actual finding"
+else
+  bad "one-sided verify diff has a missing or spurious row"
+fi
+
+for side in source target; do
+  reset_happy_fixtures
+  printf -v diagnostic 'dpkg: error: %0250d' 0
+  printf '%s\n' "${diagnostic}" >"${WORK}/verify-error.txt"
+  # Equal output ensures an ignored exit code would incorrectly pass.
+  export DPKG_VERIFY_SOURCE_FIXTURE="${WORK}/verify-error.txt"
+  export DPKG_VERIFY_TARGET_FIXTURE="${WORK}/verify-error.txt"
+  export "DPKG_VERIFY_${side^^}_RC=2"
+  out="$(run_run 2>&1)"; rc=$?
+  assert_eq "dpkg-verify ${side} nonzero status aborts" 1 "${rc}"
+  grep -qxF "dpkg --verify exited 2: ${diagnostic:0:200}" <<<"${out}" &&
+    grep -qF "dpkg --verify could not verify ${side}" <<<"${out}" &&
+    ok "verify reports ${side} exit status and bounds the error line" ||
+    bad "verify did not report the expected ${side} error"
+  grep -qF 'status mark-good other' "${RAUC_CALLS}" &&
+    bad "mark-good called after ${side} verifier failed" ||
+    ok "mark-good skipped after ${side} verifier failed"
+done
 
 reset_happy_fixtures
 printf '??5?????? c /etc/modified-conffile.conf\n' >"${WORK}/verify-both.txt"
