@@ -5,11 +5,10 @@
 #
 # The clock counts as usable when
 #   1. chronyd reports a synchronised clock, or
-#   2. the clock did not come from systemd's build-date floor: the wall-clock
-#      time of boot (now - uptime) is clearly later than /usr/lib/clock-epoch.
-#      A cold boot without RTC sits right at that floor; a valid RTC or a
-#      clock set by hand is past it.
-# Stamps are not used to decide. Rule 2 trusts an RTC or a hand-set clock
+#   2. the wall-clock time of boot (now - uptime) is clearly later than the build epoch
+#      and any clock floor restored on this boot. A clock set by hand can
+#      move it past those floors.
+# Per-timer stamps are not used to decide. Rule 2 trusts an RTC or a hand-set clock
 # without checking it against a network source; with no network there is
 # nothing to check it against.
 #
@@ -25,6 +24,7 @@ SYSTEMCTL="${CERALIVE_SYSTEMCTL:-systemctl}"
 FLAG="${CERALIVE_CLOCK_FLAG:-/run/ceralive/clock-gate-open}"
 UNIT_DIR="${CERALIVE_CLOCK_GATE_UNIT_DIR:-/etc/systemd/system}"
 EPOCH_FILE="${CERALIVE_CLOCK_GATE_EPOCH_FILE:-/usr/lib/clock-epoch}"
+RESTORED_FLOOR="${CERALIVE_CLOCK_GATE_RESTORED_FLOOR:-/run/ceralive-clock-floor}"
 EPOCH_MARGIN="${CERALIVE_CLOCK_GATE_EPOCH_MARGIN:-300}"
 UPTIME_FILE="${CERALIVE_CLOCK_GATE_UPTIME_FILE:-/proc/uptime}"
 INTERVAL="${CERALIVE_CLOCK_GATE_INTERVAL:-10}"
@@ -62,6 +62,11 @@ boot_state() {
 clock_usable() {
   if "$CHRONYC" -n waitsync 1 1 >/dev/null 2>&1; then why=synced; return 0; fi
   epoch="$(stat -c %Y "$EPOCH_FILE" 2>/dev/null)" || return 1
+  if [ -e "$RESTORED_FLOOR" ]; then
+    read -r restored <"$RESTORED_FLOOR" || return 1
+    case "$restored" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$restored" -le "$epoch" ] || epoch="$restored"
+  fi
   booted_at=$(( $(date +%s) - $(uptime_s) ))
   if [ "$booted_at" -gt $((epoch + EPOCH_MARGIN)) ]; then why=clock; return 0; fi
   return 1

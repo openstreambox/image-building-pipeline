@@ -24,9 +24,9 @@ Documentation=man:systemd.timer(5) man:chronyc(1)
 # Instead the timers carry ConditionPathExists=/run/ceralive/clock-gate-open
 # (50-ceralive-clock-gate.conf), so they are skipped at boot, and this unit
 # starts the enabled ones once the wall clock is usable: chrony reports a
-# synchronised clock, or the boot time is clearly past /usr/lib/clock-epoch
-# (the clock came from the RTC or a person, not from systemd's build-date
-# floor). Each timer then reads its stamp against a real date. While the clock
+# synchronised clock, or the boot time is clearly past both the build epoch
+# and any restored floor (for example after setting the clock by hand).
+# Each timer then reads its stamp against a real date. While the clock
 # is not usable, an enabled dpkg-db-backup still runs after an hour of uptime
 # and then daily; the trim, apt and certificate expiry jobs wait, since
 # without a real date there is no telling whether they are due.

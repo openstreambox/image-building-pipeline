@@ -173,6 +173,7 @@ configure_services() {
   setup_slot_sync
   setup_boot_script_sync
   setup_dpkg_recovery
+  setup_clock_floor
   setup_clock_gated_timers
   setup_srtla_send_unit
 }
@@ -225,8 +226,24 @@ setup_dpkg_recovery() {
   enable_service ceralive-dpkg-recover.service
 }
 
+# Install the local clock checkpoint and wire its restore before journald.
+setup_clock_floor() {
+  local src="${CERALIVE_RUNTIME_SRC:?}/clock"
+  local helper_dir="${CERALIVE_CLOCK_GATE_HELPER_DIR:-/usr/libexec/ceralive}"
+  local unit_dir="${CERALIVE_CLOCK_GATE_UNIT_DIR:-/etc/systemd/system}"
+  local unit
+  install -D -m 0755 "${src}/ceralive-clock-floor.py" "${helper_dir}/ceralive-clock-floor"
+  for unit in ceralive-clock-floor.service ceralive-clock-floor-save.service \
+      ceralive-clock-floor-save.timer ceralive-clock-floor-shutdown.service; do
+    install -D -m 0644 "${src}/${unit}" "${unit_dir}/${unit}"
+  done
+  enable_service ceralive-clock-floor.service
+  enable_service ceralive-clock-floor-save.timer
+  enable_service ceralive-clock-floor-shutdown.service
+}
+
 # Persistent calendar timers start only once the wall clock is usable. The
-# board's RTC has no battery, so every cold boot starts at /usr/lib/clock-epoch;
+# board's RTC has no battery, so a cold boot may start at /usr/lib/clock-epoch;
 # a timer started then drops its stamp as "in the future" and runs its job on
 # every boot (fstrim: ~51 GiB of discard each boot instead of weekly). The
 # measurements, the release rule (chrony synchronised, or the boot time past
