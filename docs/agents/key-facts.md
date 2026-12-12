@@ -4718,6 +4718,22 @@ longer evict every other unit's history — which is how NetworkManager ended up
 six lines. `Audit=no` stops journald asking the kernel for the audit stream that was
 144 of the last ~350 records on the board; `auditd` is not installed, so nothing reads it.
 
+**The journal's age limit must stay out of reach.** journald judges an archived file
+by where it starts: the earliest of the first-entry time in its name and its inode
+times (`journal-vacuum.c::patch_realtime`). PID 1 starts every boot at
+`/usr/lib/clock-epoch`, the build's fixed date, so the first file of a boot is named
+with that date and the last file of the boot before is archived at it. Only a
+file opened and closed with the clock set counts from its real date. The vacuum
+deletes from the oldest file on and stops at the first one inside every limit.
+With `MaxRetentionSec=1month`, from one month after the build date that was the
+first file with a real date under a month old, whenever the clock was set; a
+board with short boots has no such file and kept the running boot only, without
+its first seconds. The line is `100year` and stays as digits plus
+one unit CeraUI's log page reads (`y` or `year`, not `years`): the page takes its
+ceiling from this file and refuses every retention setting without one. Size,
+keep-free and file count are the limits that bind. `journalctl --vacuum-time` applies
+the same rule to the same files.
+
 **The journal-directory cleanup is a ONE-TIME MIGRATION and must never become a
 collector.** `ceralive-journal-gc` retains the live machine-id's directory plus **at
 most one predecessor** (the most recently *modified* other directory — a machine-id
@@ -4731,9 +4747,10 @@ periodic or unstamped**: a fault that quietly cleans up after itself is a fault
 nobody fixes, and the point of the machine-id work above is that there is nothing
 left to collect.
 
-Guards: `tests/journal-diagnosability.bats` (22 cases — installers and their
-fail-closed legs, both audited defects as absence guards, every malformed shape,
-byte-equality across a simulated reboot AND a simulated A/B slot flip, the adopt
+Guards: `tests/journal-diagnosability.bats` (25 cases: installers and their
+fail-closed legs, the age limit out of reach yet readable by the log page, both
+audited defects as absence guards, every malformed shape, byte-equality across a
+simulated reboot AND a simulated A/B slot flip, the adopt
 path, the restart-only-when-changed rule, the unit ordering, and the GC's
 retention/one-time/candidate-shape/refusal legs) plus
 `tests/systemd-ordering-cycle.test.sh` Part D. Mutation-verified: accepting any
