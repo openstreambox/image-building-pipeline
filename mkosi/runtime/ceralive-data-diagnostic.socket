@@ -1,10 +1,13 @@
 [Unit]
 Description=Read-only startup status listener
 PartOf=ceralive-attention.service
-Before=ceralive.service
+# The browser front door binds port 80 on every address. Stop it before this
+# wildcard listener binds; starting the front door again stops this socket.
+Conflicts=ceralive-button-ingress.service
+Before=ceralive.service ceralive-button-ingress.service
 
 [Socket]
-# The normal backend owns IPv4 wildcard port 80. No additional port or IPv6 listener.
+# Port 80 normally belongs to the browser front door. No additional port or IPv6 listener.
 ListenStream=0.0.0.0:80
 Accept=yes
 MaxConnections=8

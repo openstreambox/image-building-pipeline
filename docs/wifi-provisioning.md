@@ -334,6 +334,8 @@ or a failed query restores the application control plane, as do explicit
 also returns nonzero for `stopping`. Shutdown cleanup never starts CeraUI or the
 button ingress. Portal stop jobs are queued without waiting during shutdown, and
 NM link-down is bounded to five seconds (three seconds requested from nmcli). The
-unit has a ten-second stop budget. This avoids blocking behind systemd's shutdown
+unit has a ten-second stop budget. During a Wi-Fi join, a manual stop
+can fail after three seconds of waiting, leaving the join to finish and restore
+either the front door or the setup access point. This avoids blocking behind systemd's shutdown
 transaction until its default 90-second timeout; AP profile and retrigger flags
 remain available next boot.

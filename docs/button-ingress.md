@@ -98,6 +98,9 @@ the public origin. Stop ordering stops the backend before removing the fence.
 The fence is essential because the partner backend binds a wildcard address.
 The existing nginx service is masked to avoid port conflicts. TLS first-boot
 restart propagates to the helper so hostname/certificate changes take effect.
+Two units take port 80 from the helper while the backend is down: the setup
+portal stops and restarts it around the access point, and the storage status
+fallback conflicts with it (see [attention](attention.md#outputs-and-ownership)).
 
 Older backends without the Unix endpoint remain password-only. No backend
 package pin, image build or rollout is implied. Rollback must restore nginx,
