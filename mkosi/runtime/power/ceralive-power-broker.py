@@ -100,7 +100,8 @@ BUTTON_UNIT = 'ceralive-button.service'
 CERAUI_UNIT = 'ceralive.service'
 WRITER_UNITS = ('ceralive-software-update.service', 'ceralive-os-stage-guard.service',
                 'ceralive-slot-sync.service', 'ceralive-boot-script-sync.service')
-WRITER_UNIT_PATTERNS = ('ceralive-kernel-stage-*.service', 'ceralive-rauc-arm@*.service')
+WRITER_UNIT_PATTERNS = ('ceralive-kernel-stage-*.service', 'ceralive-rauc-arm@*.service',
+                        'ceralive-support-deb-*.service')
 ESCALATE_S = 900
 # CeraUI's OS-stage guard (deployment/ceralive-os-stage-guard in CeraUI): it runs
 # as `flock -x <update lock> ceralive-os-stage-guard <token>` in this transient
