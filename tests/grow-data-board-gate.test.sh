@@ -147,7 +147,7 @@ keep_check() {
   (
     export CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT=keep
     # shellcheck disable=SC2329 # replaces the device queries
-    lsblk() { cat "$inventory"; }
+    lsblk() { if [[ "$*" == "-dnro RO /dev/mockdisk0" ]]; then echo 0; else cat "$inventory"; fi; }
     # shellcheck disable=SC2329
     mktemp() { command mktemp -d "$work/run.XXXXXX"; }
     inventory="$1"

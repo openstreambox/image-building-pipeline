@@ -28,7 +28,7 @@ inventory() {
   case "$*" in
     '-bdnro SIZE /dev/mockdisk0') if [[ $scenario == too-small || $scenario == *small-* ]]; then echo 14999999999; else echo 20000000000; fi ;;
     '-bdnro SIZE /dev/mockdisk0p'[23]) echo "$fixture_root_bytes" ;;
-    '-dnro RO /dev/mockdisk0') if [[ $scenario == readonly ]]; then echo 1; else echo 0; fi ;;
+    '-dnro RO /dev/mockdisk0') if [[ $scenario == readonly || $scenario == small-single-readonly-keep ]]; then echo 1; else echo 0; fi ;;
     '-dnro PARTLABEL /dev/mockdisk0p'[23])
       if [[ "$scenario" == wrong-root ]]; then echo data; else echo "${prefix}rootfs_${slot}"; fi ;;
     '-dnro PKNAME /dev/mockdisk0p'[23])
@@ -68,7 +68,13 @@ lsblk() {
     esac
   else inventory "$@"; fi
 }
-mktemp() { [[ "$*" == '-d /run/ceralive-grow-data.XXXXXX' ]]; command mktemp -d "$GROW_TEST_WORK/run.XXXXXX"; }
+mktemp() {
+  [[ "$*" == '-d /run/ceralive-grow-data.XXXXXX' ]]
+  local dir; dir=$(command mktemp -d "$GROW_TEST_WORK/run.XXXXXX")
+  # A definition that cannot be written must refuse, not read as a missing slot.
+  [[ "$scenario" != small-ab-nowrite-keep ]] || ln -s "$GROW_TEST_WORK/missing/04.conf" "$dir/04.conf"
+  echo "$dir"
+}
 systemd-repart() {
   [[ $# -eq 5 && "$1" == --definitions=* && "$2" == --empty=refuse && "$3" == --dry-run=no && "$4" == --discard=no && "$5" == /dev/mockdisk0 ]]
   printf '%s\n' "$@" >"$GROW_TEST_WORK/invoked"
@@ -104,8 +110,9 @@ for scenario in small-single-keep bench-small-single-keep; do
   [[ -z "$(find "$GROW_TEST_WORK" -maxdepth 1 -name 'run.*' -print)" ]]
   echo "$scenario keeps the card as built without repart"
 done
-# A/B below the minimum, an unvalidated layout, or a unit without the opt-in still refuse.
-for scenario in small-ab-keep small-single-malformed-keep small-single; do
+# A/B below the minimum (even if a definition cannot be written), read-only media,
+# an unvalidated layout, or a unit without the opt-in still refuse.
+for scenario in small-ab-keep small-ab-nowrite-keep small-single-readonly-keep small-single-malformed-keep small-single; do
   GROW_TEST_WORK="$work/$scenario"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
   rc=0; bash "$work/harness" "$scenario" 2>"$GROW_TEST_WORK/stderr" || rc=$?
   [[ "$rc" -eq 78 ]] || { echo "$scenario exited $rc, not 78"; exit 1; }

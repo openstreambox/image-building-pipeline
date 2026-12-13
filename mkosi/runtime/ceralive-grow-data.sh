@@ -38,7 +38,7 @@ grow_data_definitions() {
       printf '[Partition]\nType=%s\nSizeMinBytes=%s\n' "$type" "$bytes"
       if [[ "$label" != "$data_label" ]]; then printf 'SizeMaxBytes=%s\n' "$bytes"; fi
       # No Format, CopyFiles or Label: preserve existing contents and identity.
-    } >"$conf"
+    } >"$conf" || return 1
   done < <(LC_ALL=C sort -k5,5n)
   [[ "$names" == "${prefix}boot ${prefix}rootfs_a ${prefix}rootfs_b ${data_label} " \
     || "$names" == "${prefix}boot ${prefix}rootfs_a ${data_label} " ]]
@@ -47,15 +47,18 @@ grow_data_definitions() {
 grow_data_is_block_device() { [[ -b "$1" ]]; }
 
 # Below the A/B media minimum, a unit that opts in keeps a validated single-slot
-# card as built, so /data still mounts at its built size. A/B stays refused.
+# card as built, so /data still mounts at its built size. A/B, read-only or
+# unknown media stay refused.
 grow_data_keep_small_single_slot() {
-  local disk="$1" data_label="$2" table defs kept=1
+  local disk="$1" data_label="$2" prefix table labels defs kept=1
   [[ "${CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT:-}" == keep ]] || return 1
+  case "$data_label" in data) prefix="" ;; xdata) prefix=x ;; *) return 1 ;; esac
+  [[ "$(lsblk -dnro RO "$disk")" == 0 ]] || return 1
   table="$(lsblk --bytes --noheadings --raw --paths --sort PARTN --output TYPE,PARTLABEL,PARTTYPE,SIZE,PARTN,START "$disk")" || return 1
+  labels="$(awk '$1 == "part" {print $5, $2}' <<<"$table" | LC_ALL=C sort -n | awk '{printf "%s ", $2}')"
+  [[ "$labels" == "${prefix}boot ${prefix}rootfs_a ${data_label} " ]] || return 1
   defs="$(mktemp -d /run/ceralive-grow-data.XXXXXX)" || return 1
-  if grow_data_definitions "$defs" "$data_label" <<<"$table" && [[ -e "$defs/03.conf" && ! -e "$defs/04.conf" ]]; then
-    kept=0
-  fi
+  if grow_data_definitions "$defs" "$data_label" <<<"$table"; then kept=0; fi
   rm -rf -- "$defs"
   (( kept == 0 )) || return 1
   echo 'Not growing data: single-slot card below the A/B minimum keeps its data partition as built' >&2
