@@ -13,6 +13,9 @@ scenario=$1
 prefix=""; slot=a; fixture_root_bytes=4294967296
 case "$scenario" in bench-*) prefix=x ;; esac
 case "$scenario" in *-b) slot=b ;; esac
+# Only the Orange Pi unit opts in to keeping small single-slot cards as built.
+case "$scenario" in *-keep) export CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT=keep ;; esac
+single=0; case "$scenario" in single-a|*small-single*) single=1 ;; esac
 root_node="/dev/mockdisk0p2"; [[ "$slot" != b ]] || root_node="/dev/mockdisk0p3"
 findmnt() { [[ "$*" == '-nro SOURCE /' ]]; [[ "$scenario" != findmnt-fail ]] || return 1; echo /dev/root; }
 readlink() { [[ "$*" == '-f /dev/root' ]]; echo "$root_node"; }
@@ -23,7 +26,7 @@ grow_data_is_block_device() {
 }
 inventory() {
   case "$*" in
-    '-bdnro SIZE /dev/mockdisk0') if [[ $scenario == too-small ]]; then echo 14999999999; else echo 20000000000; fi ;;
+    '-bdnro SIZE /dev/mockdisk0') if [[ $scenario == too-small || $scenario == *small-* ]]; then echo 14999999999; else echo 20000000000; fi ;;
     '-bdnro SIZE /dev/mockdisk0p'[23]) echo "$fixture_root_bytes" ;;
     '-dnro RO /dev/mockdisk0') if [[ $scenario == readonly ]]; then echo 1; else echo 0; fi ;;
     '-dnro PARTLABEL /dev/mockdisk0p'[23])
@@ -37,7 +40,7 @@ inventory() {
       echo "part ${prefix}rootfs_a 0fc63daf-8483-4772-8e79-3d69d8477de4 $fixture_root_bytes 2 557056"
       b_start=$((557056 + fixture_root_bytes / 512))
       data_start=$((b_start + fixture_root_bytes / 512))
-      [[ "$scenario" != single-a ]] || data_start=$b_start
+      (( ! single )) || data_start=$b_start
       case "$scenario" in
         physical-reordered) b_start=$((data_start + 524288)); data_start=$((557056 + fixture_root_bytes / 512)) ;;
         overlap) data_start=$((data_start - 8)) ;;
@@ -45,12 +48,12 @@ inventory() {
         invalid-start) data_start=unknown ;;
         missing-start) data_start="" ;;
       esac
-      if [[ "$scenario" != single-a ]]; then
+      if (( ! single )); then
         echo "part ${prefix}rootfs_b 0fc63daf-8483-4772-8e79-3d69d8477de4 $fixture_root_bytes 3 $b_start"
       fi
       [[ "$scenario" != missing-data ]] || return 0
-      n=4; [[ "$scenario" != single-a ]] || n=3
-      label="${prefix}data"; [[ "$scenario" != malformed ]] || label=unknown
+      n=4; (( ! single )) || n=3
+      label="${prefix}data"; [[ "$scenario" != malformed && "$scenario" != small-single-malformed-keep ]] || label=unknown
       echo "part $label 0fc63daf-8483-4772-8e79-3d69d8477de4 268435456 $n $data_start"
       [[ "$scenario" != duplicate ]] || echo "part $label 0fc63daf-8483-4772-8e79-3d69d8477de4 268435456 5 $((data_start + 524288))" ;;
     *) echo "unexpected lsblk invocation: $*" >&2; return 1 ;;
@@ -91,6 +94,25 @@ for scenario in too-small readonly nonblock wrong-root wrong-parent findmnt-fail
   [[ ! -e "$GROW_TEST_WORK/invoked" ]]
   [[ -z "$(find "$GROW_TEST_WORK" -maxdepth 1 -name 'run.*' -print)" ]]
   echo "$scenario rejected before repart"
+done
+# Below the media minimum, an opted-in single-slot card mounts /data as built.
+for scenario in small-single-keep bench-small-single-keep; do
+  GROW_TEST_WORK="$work/$scenario"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
+  bash "$work/harness" "$scenario" 2>"$GROW_TEST_WORK/stderr"
+  grep -q 'keeps its data partition as built' "$GROW_TEST_WORK/stderr"
+  [[ ! -e "$GROW_TEST_WORK/invoked" ]]
+  [[ -z "$(find "$GROW_TEST_WORK" -maxdepth 1 -name 'run.*' -print)" ]]
+  echo "$scenario keeps the card as built without repart"
+done
+# A/B below the minimum, an unvalidated layout, or a unit without the opt-in still refuse.
+for scenario in small-ab-keep small-single-malformed-keep small-single; do
+  GROW_TEST_WORK="$work/$scenario"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
+  rc=0; bash "$work/harness" "$scenario" 2>"$GROW_TEST_WORK/stderr" || rc=$?
+  [[ "$rc" -eq 78 ]] || { echo "$scenario exited $rc, not 78"; exit 1; }
+  grep -q 'card too small' "$GROW_TEST_WORK/stderr"
+  [[ ! -e "$GROW_TEST_WORK/invoked" ]]
+  [[ -z "$(find "$GROW_TEST_WORK" -maxdepth 1 -name 'run.*' -print)" ]]
+  echo "$scenario refused with 78 before repart"
 done
 GROW_TEST_WORK="$work/repart-fail"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
 if bash "$work/harness" repart-fail; then echo 'swallowed repart failure'; exit 1; fi

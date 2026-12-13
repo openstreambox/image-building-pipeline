@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Which boards install first-boot /data growth, and whether the Orange Pi 5 Plus
-# factory layout passes the growth validator and grows to the full card.
+# Which boards install first-boot /data growth, whether the Orange Pi 5 Plus
+# factory layout passes the growth validator and grows to the full card, and
+# whether its 8 GB single-slot fallback is kept as built while A/B is not.
 # Renders the real installer into a private tree; no host filesystem is modified.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -78,6 +79,14 @@ for board in rock-5b-plus orange-pi-5-plus x86-minipc; do
       # shellcheck disable=SC2016 # literal source line
       grep -Fq 'source "$(dirname "${BASH_SOURCE[0]}")/ceralive-data-capacity-lib.sh"' "$S/usr/libexec/ceralive/ceralive-grow-data" \
         || fail "$board growth helper no longer sources its library from its own directory"
+      keep="$S/etc/systemd/system/ceralive-grow-data.service.d/small-single-slot.conf"
+      if [[ "$board" == orange-pi-5-plus ]]; then
+        grep -Fxq 'Environment=CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT=keep' "$keep" \
+          || fail 'Orange Pi growth unit does not keep its small single-slot fallback'
+      else
+        [[ ! -e "$keep" ]] || fail "$board keeps small single-slot cards"
+        ! grep -q '^Environment=' "$S/etc/systemd/system/ceralive-grow-data.service" || fail "$board growth unit gained an environment"
+      fi
       ;;
     *)
       for f in "${growth[@]}"; do [[ ! -e "$S/$f" ]] || fail "$board installs $f"; done
@@ -122,4 +131,37 @@ sgdisk -v "$work/disk" | grep -q 'No problems found' || { sgdisk -v "$work/disk"
 last=$(sgdisk -i 4 "$work/disk" | awk '/Last sector:/{print $3}')
 # Data ends within the 1 MiB alignment grain before the backup GPT.
 (( last * 512 >= card - 2 * 1048576 )) || fail "data ends at sector $last, short of the card"
-echo 'growth installs on both RK3588 boards, readiness stays ROCK-only, Orange Pi layout grows to the card'
+
+# partition_table <image> <count>: the lsblk inventory rows the helper reads.
+partition_table() {
+  local n info
+  for (( n = 1; n <= $2; n++ )); do
+    info=$(sgdisk -i "$n" "$1")
+    printf 'part %s %s %s %s %s\n' "$(sed -n "s/Partition name: '\(.*\)'/\1/p" <<<"$info")" \
+      "$(sed -n 's/Partition GUID code: \([^ ]*\).*/\1/p' <<<"$info")" \
+      "$(( $(awk '/Partition size:/{print $3}' <<<"$info") * 512 ))" "$n" "$(awk '/First sector:/{print $3}' <<<"$info")"
+  done
+}
+# keep_check <table>: the helper's below-minimum decision for one inventory.
+keep_check() {
+  (
+    export CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT=keep
+    # shellcheck disable=SC2329 # replaces the device queries
+    lsblk() { cat "$inventory"; }
+    # shellcheck disable=SC2329
+    mktemp() { command mktemp -d "$work/run.XXXXXX"; }
+    inventory="$1"
+    grow_data_keep_small_single_slot /dev/mockdisk0 data 2>/dev/null
+  )
+}
+# The contract's 8 GB single-slot medium is below the A/B minimum: kept as built.
+bash lib/assemble-disk.sh build --board orange-pi-5-plus --output "$work/single" --total-mb 7400 --single-slot --no-format \
+  >"$work/assemble-single.log" 2>&1 || { cat "$work/assemble-single.log" >&2; fail 'Orange Pi single-slot assembly failed'; }
+(( $(stat -c %s "$work/single") < CERALIVE_MIN_MEDIA_BYTES )) || fail 'single-slot reference medium is not below the media minimum'
+partition_table "$work/single" 3 >"$work/single-table"
+[[ "$(awk '{print $2}' "$work/single-table" | tr '\n' ' ')" == 'boot rootfs_a data ' ]] || fail 'single-slot layout is not boot, rootfs_a, data'
+keep_check "$work/single-table" || fail 'small single-slot card is not kept as built'
+# The A/B factory layout below the minimum is not single-slot and stays refused.
+keep_check "$work/table" && fail 'small A/B card was kept instead of refused'
+[[ -z "$(find "$work" -maxdepth 1 -name 'run.*' -print)" ]] || fail 'keep check left its definitions behind'
+echo 'growth installs on both RK3588 boards, readiness stays ROCK-only, Orange Pi layout grows to the card, its small single-slot fallback is kept'

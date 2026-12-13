@@ -83,8 +83,9 @@ setup_data_persistence() {
 
   log "persisting CeraLive state on ${data_root} (config/logs/wifi/srtla)"
 
-  # Both RK3588 boards ship the same small factory image, so both grow /data to
-  # the card on first boot. The readiness and update gates below stay ROCK-only.
+  # Both RK3588 factory images are smaller than the cards they ship on (14,800 MiB
+  # on the Orange Pi, 10,240 MiB on ROCK), so both grow /data to the card on first
+  # boot. The readiness and update gates below stay ROCK-only.
   local grow_data=0 grow_order=""
   case "${BOARD_ID:-}" in rock-5b-plus|orange-pi-5-plus) grow_data=1 ;; esac
   (( ! grow_data )) || grow_order=",x-systemd.after=ceralive-grow-data.service,x-systemd.requires=ceralive-grow-data.service"
@@ -124,6 +125,15 @@ ExecStart=/usr/libexec/ceralive/ceralive-grow-data ${data_partlabel}
 RemainAfterExit=yes
 UNIT
     ln -sfn ../ceralive-grow-data.service /etc/systemd/system/local-fs-pre.target.wants/ceralive-grow-data.service
+    if [[ "${BOARD_ID:-}" == orange-pi-5-plus ]]; then
+      # The Orange Pi's 8 GB single-slot fallback sits below the A/B media minimum.
+      # Growth leaves it as built, so /data still mounts there; A/B still refuses.
+      mkdir -p /etc/systemd/system/ceralive-grow-data.service.d
+      cat >/etc/systemd/system/ceralive-grow-data.service.d/small-single-slot.conf <<'UNIT'
+[Service]
+Environment=CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT=keep
+UNIT
+    fi
     # fstab starts fsck as a sibling of the mount. It must not repair-write a
     # refused card while the mount itself is still waiting for partition growth.
     local data_fsck

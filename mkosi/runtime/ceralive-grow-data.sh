@@ -46,6 +46,21 @@ grow_data_definitions() {
 
 grow_data_is_block_device() { [[ -b "$1" ]]; }
 
+# Below the A/B media minimum, a unit that opts in keeps a validated single-slot
+# card as built, so /data still mounts at its built size. A/B stays refused.
+grow_data_keep_small_single_slot() {
+  local disk="$1" data_label="$2" table defs kept=1
+  [[ "${CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT:-}" == keep ]] || return 1
+  table="$(lsblk --bytes --noheadings --raw --paths --sort PARTN --output TYPE,PARTLABEL,PARTTYPE,SIZE,PARTN,START "$disk")" || return 1
+  defs="$(mktemp -d /run/ceralive-grow-data.XXXXXX)" || return 1
+  if grow_data_definitions "$defs" "$data_label" <<<"$table" && [[ -e "$defs/03.conf" && ! -e "$defs/04.conf" ]]; then
+    kept=0
+  fi
+  rm -rf -- "$defs"
+  (( kept == 0 )) || return 1
+  echo 'Not growing data: single-slot card below the A/B minimum keeps its data partition as built' >&2
+}
+
 grow_data_main() {
   local data_label="$1" root parent disk table root_label prefix media root_bytes minimum ro
   case "$data_label" in data) prefix="" ;; xdata) prefix=x ;; *) return 1 ;; esac
@@ -64,7 +79,11 @@ grow_data_main() {
   minimum=$CERALIVE_MIN_MEDIA_BYTES
   media=$(lsblk -bdnro SIZE "$disk")
   [[ "$media" =~ ^[1-9][0-9]{0,14}$ ]] || return 1
-  (( media >= minimum )) || { echo 'Refusing to grow data: card too small' >&2; return 78; }
+  if (( media < minimum )); then
+    if grow_data_keep_small_single_slot "$disk" "$data_label"; then return 0; fi
+    echo 'Refusing to grow data: card too small' >&2
+    return 78
+  fi
   ro=$(lsblk -dnro RO "$disk")
   [[ "$ro" == 0 ]] || { echo 'Refusing to grow data: card read-only or unknown' >&2; return 78; }
   table="$(lsblk --bytes --noheadings --raw --paths --sort PARTN --output TYPE,PARTLABEL,PARTTYPE,SIZE,PARTN,START "$disk")"
