@@ -21,7 +21,8 @@ the shared non-cancelling `ceralive-kernel-floor` job group. Strict channel JSON
 is unchanged.
 See [kernel reuse](../kernel-build-from-source.md#released-kernel-reuse-exists)
 and [release admission](../RELEASE-PROCESS.md#signed-channel-publishing-ceraui-os-agent).
-The fork candidate source revision is `7.2.0-ceralive11`, adding explicit rfkill
+The fork candidate source revision is `7.2.0-ceralive15`, adding the rtw89 leaving
+flush to revision 11, which added explicit rfkill
 requirements to revision 9 (the ramoops reservation) on top of revision 8 (nftables
 reject for NetworkManager shared mode and the Rock 5B+ sink-first Type-C default
 through the kernel-patches PR #28 pin). Revision 10 (with the refuted 0052) was an
