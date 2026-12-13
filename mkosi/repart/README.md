@@ -81,6 +81,11 @@ the contract. dm-verity remains future hardening, not a current install dependen
 
 ### First-boot data growth safety
 
+Both RK3588 boards (`rock-5b-plus`, `orange-pi-5-plus`) install
+`ceralive-grow-data.service`, and their `/data` mount and its filesystem check
+wait for it. The readiness check that gates health confirmation and updates
+(`ceralive-data-ready`) is ROCK-only.
+
 The runtime growth helper explicitly sorts the inventory numerically by partition
 number before validating labels, types, sizes and physical START/non-overlap.
 Inventory display order is not a partition geometry guarantee. Invalid layouts
