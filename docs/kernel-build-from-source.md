@@ -508,7 +508,7 @@ module/path-bound exceptions remain the reviewed image policy, not a new
 all-module compatibility allowlist.
 
 `tests/fixtures/kernel-firmware-v7.2.json` contains all 990 real module metadata
-records, built-in dependencies, and the pinned archive's 7,653 file/link names
+records, built-in dependencies, and the pinned archive's file/link names
 and targets, not payload blobs. Its revision-1 archive provenance is preserved;
 the regression checks the current source, patch and firmware pins and explicitly
 binds the packaging-only revision-2 transition. It reconstructs
@@ -516,6 +516,18 @@ that namespace, checks the image-equivalent closure and removes required
 Bluetooth payloads to prove the gate still rejects them.
 The build-inventory checksum includes both source-tree module paths and
 `bindeb-pkg` staging copies; those copies are not additional drivers.
+
+Refresh the kernel metadata only from a successful local kernel-only build. Extract its
+named `.deb` with `dpkg-deb -x` into private scratch, collect sorted module paths
+with `modinfo -F depends` and `modinfo -F firmware`, and copy that package's
+`modules.builtin`. Record the actual package SHA-256 and `built-modules.txt`
+SHA-256 with the resolved source/patch/version pins. Retain the firmware namespace
+only when its package, version and archive SHA-256 still match
+`manifests/armbian-firmware-content.json`; otherwise recapture the authenticated
+archive's names and link targets. If only firmware changed, keep the existing
+kernel provenance, modules and built-in records unchanged. Never remove fixture
+rows by policy alone.
+Run `bash tests/kernel-only-build.test.sh` against the refreshed fixture.
 
 ## 3. The build backend — and what it is not
 
