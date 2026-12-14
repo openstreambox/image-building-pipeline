@@ -649,13 +649,13 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
   local partition="$PIPELINE_DIR/lib/stages/partition.sh"
   local runtime_line names pkg
-  # Debian trixie 1.52.1-1 and 2:2.10-24 plus the roaming patches, built from the same
+  # Debian trixie 1.52.1-1 and trixie-security 2:2.10-24+deb13u1 plus the roaming patches, built from the same
   # source packages. Not on apt.ceralive.tv: a build supplies them through --first-party-local-debs.
   [ "$(awk '$1 !~ /^#/ && NF' "$manifest" | wc -l)" -eq 3 ]
   [ "$(awk '$1 !~ /^#/ && NF && !(NF == 4 && $3 == "arm64" && $4 ~ /^[0-9a-f]{64}$/)' "$manifest" | wc -l)" -eq 0 ]
   [ "$(awk '$1=="network-manager"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
   [ "$(awk '$1=="libnm0"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
-  [ "$(awk '$1=="wpasupplicant"{print $2}' "$manifest")" = "2:2.10-24+ceralive.1" ]
+  [ "$(awk '$1=="wpasupplicant"{print $2}' "$manifest")" = "2:2.10-24+deb13u1+ceralive.1" ]
   # The stock packages they replace stay in shared.list; the app layer upgrades them in place.
   grep -qE '^network-manager( |$)' "$PIPELINE_DIR/manifests/packages/shared.list"
   grep -qE '^wpasupplicant( |$)' "$PIPELINE_DIR/manifests/packages/shared.list"
