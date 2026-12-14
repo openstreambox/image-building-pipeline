@@ -150,6 +150,8 @@ wireless-regdb           # wireless regulatory DB (/lib/firmware/regulatory.db +
                          # --no-install-recommends); named explicitly or cfg80211 boots with
                          # "Direct firmware load for regulatory.db failed with error -2" and
                          # NetworkManager finds no usable WiFi interface (real-HW UART, 2026-07-16).
+                         # The runtime layer selects its upstream-signed pair: the kernel rejects
+                         # Debian's default signature (select_upstream_regdb, postinst.d/networking.sh).
 
 # --- Bluetooth ----------------------------------------------------------------
 bluez                    # the Bluetooth userspace stack: bluetoothd + bluetoothctl/btmgmt.

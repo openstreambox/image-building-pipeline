@@ -990,3 +990,206 @@ YAML
     grep -Eq "^PassEnvironment=.*$var" "$mkosi_conf" || { echo "$var missing from PassEnvironment"; false; }
   done
 }
+
+# ===========================================================================
+# 24. Upstream-signed regulatory.db. The kernel trusts only the upstream regdb
+#     keys; Debian's wireless-regdb defaults to its own signature, which the
+#     kernel rejects (world domain 00, `iw reg set` ignored). The fixtures run the
+#     real update-alternatives against a scratch root and sign scratch databases
+#     with throwaway keys, so the gate's logic is exercised without the archive.
+# ===========================================================================
+
+REGDB_LIB_REL="mkosi/runtime/regdb-upstream.sh"
+
+# regdb_fixture <root>: a scratch root with Debian's two alternatives registered
+# exactly as wireless-regdb's postinst does. The "upstream" pair is signed by the
+# test key that REGDB_CERTS trusts, the "debian" pair by a different key that
+# embeds its own certificate (as Debian's .p7s does).
+regdb_fixture() {
+  command -v update-alternatives >/dev/null || skip "update-alternatives not installed"
+  command -v openssl >/dev/null || skip "openssl not installed"
+  local root="$1" keys="$BATS_TEST_TMPDIR/regdb-keys" fw
+  fw="$root/lib/firmware"
+  mkdir -p "$fw" "$root/etc/alternatives" "$root/var/lib/dpkg/alternatives" "$keys"
+  local who
+  for who in upstream debian; do
+    [ -f "$keys/$who.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$who" \
+      -keyout "$keys/$who.key" -out "$keys/$who.pem" >/dev/null 2>&1
+  done
+  printf 'RGDB-scratch-database\n' >"$fw/regulatory.db-upstream"
+  cp "$fw/regulatory.db-upstream" "$fw/regulatory.db-debian"
+  regdb_sign "$keys/upstream" "$fw/regulatory.db-upstream" "$fw/regulatory.db.p7s-upstream"
+  regdb_sign "$keys/debian" "$fw/regulatory.db-debian" "$fw/regulatory.db.p7s-debian" embed
+  regdb_postinst_configure "$root"
+  export REGDB_ROOT="$root" REGDB_CERTS="$keys/upstream.pem"
+}
+
+# regdb_sign <keybase> <db> <p7s> [embed]
+regdb_sign() {
+  local -a nocerts=(-nocerts)
+  [ "${4:-}" = embed ] && nocerts=()
+  openssl smime -sign -binary -in "$2" -signer "$1.pem" -inkey "$1.key" \
+    -outform DER -out "$3" -nosmimecap -noattr "${nocerts[@]}"
+}
+
+# The two --install lines of wireless-regdb's postinst (configure), run on every
+# install AND upgrade of the package.
+regdb_postinst_configure() {
+  local root="$1"
+  update-alternatives --root "$root" --install /lib/firmware/regulatory.db regulatory.db \
+    /lib/firmware/regulatory.db-debian 100 \
+    --slave /lib/firmware/regulatory.db.p7s regulatory.db.p7s /lib/firmware/regulatory.db.p7s-debian >/dev/null
+  update-alternatives --root "$root" --install /lib/firmware/regulatory.db regulatory.db \
+    /lib/firmware/regulatory.db-upstream 50 \
+    --slave /lib/firmware/regulatory.db.p7s regulatory.db.p7s /lib/firmware/regulatory.db.p7s-upstream >/dev/null
+}
+
+regdb_run() {
+  run bash -c "source '$PIPELINE_DIR/$REGDB_LIB_REL'; $*"
+}
+
+@test "regdb: the gate rejects Debian's default (auto mode on the Debian-signed pair)" {
+  regdb_fixture "$BATS_TEST_TMPDIR/root"
+  [ "$(readlink "$BATS_TEST_TMPDIR/root/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-debian ]
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is 'auto' on '/lib/firmware/regulatory.db-debian'"* ]]
+}
+
+@test "regdb: selection switches both links to the upstream pair in manual mode and passes the gate" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  regdb_run 'regdb_select_upstream && regdb_verify_upstream'
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-upstream ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db.p7s")" = /lib/firmware/regulatory.db.p7s-upstream ]
+  update-alternatives --root "$root" --query regulatory.db | grep -Fxq 'Status: manual'
+}
+
+@test "regdb: a package upgrade (postinst --install again) keeps the upstream selection" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  regdb_postinst_configure "$root"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db.p7s")" = /lib/firmware/regulatory.db.p7s-upstream ]
+}
+
+@test "regdb: a manual selection of the Debian pair fails the gate" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  update-alternatives --root "$root" --set regulatory.db /lib/firmware/regulatory.db-debian >/dev/null
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"expected manual on /lib/firmware/regulatory.db-upstream"* ]]
+}
+
+@test "regdb: an upstream file the kernel keys cannot verify fails the gate" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  # Debian's signature (with its embedded certificate) under the upstream name:
+  # -nointern must refuse the embedded signer.
+  cp "$root/lib/firmware/regulatory.db.p7s-debian" "$root/lib/firmware/regulatory.db.p7s-upstream"
+  regdb_run 'regdb_select_upstream && regdb_verify_upstream'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not verify against the kernel's regdb certificates"* ]]
+}
+
+@test "regdb: a shadowing copy in updates/ fails unless it verifies as a pair" {
+  local root="$BATS_TEST_TMPDIR/root" fw
+  regdb_fixture "$root"
+  fw="$root/lib/firmware"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  mkdir -p "$fw/updates"
+  cp "$fw/regulatory.db-debian" "$fw/updates/regulatory.db"
+  cp "$fw/regulatory.db.p7s-debian" "$fw/updates/regulatory.db.p7s"
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/lib/firmware/updates holds a regulatory.db"* ]]
+  rm "$fw/updates/regulatory.db.p7s"
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  cp "$fw/regulatory.db.p7s-upstream" "$fw/updates/regulatory.db.p7s"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+}
+
+@test "regdb: per-release shadow checks follow the installed kernels, every subdirectory without one" {
+  local root="$BATS_TEST_TMPDIR/root" fw
+  regdb_fixture "$root"
+  fw="$root/lib/firmware"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  mkdir -p "$fw/vendor"
+  cp "$fw/regulatory.db-debian" "$fw/vendor/regulatory.db"
+  # No kernel installed: an unverified copy in any subdirectory fails.
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/lib/firmware/vendor holds a regulatory.db"* ]]
+  # With a kernel installed, a directory the loader never searches is ignored...
+  mkdir -p "$root/lib/modules/9.9.9-test"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+  # ...but that kernel's <kver>/ and updates/<kver>/ are still checked.
+  local d
+  for d in "$fw/9.9.9-test" "$fw/updates/9.9.9-test"; do
+    mkdir -p "$d"
+    cp "$fw/regulatory.db.p7s-debian" "$d/regulatory.db.p7s"
+    regdb_run regdb_verify_upstream
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"${d#"$root"} holds a regulatory.db"* ]]
+    rm -r "$d"
+  done
+}
+
+@test "regdb: selection refuses when the upstream pair is not installed" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  rm "$root/lib/firmware/regulatory.db.p7s-upstream"
+  regdb_run regdb_select_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is missing (is wireless-regdb installed?)"* ]]
+}
+
+@test "regdb: the runtime postinst helper selects and gates through the library" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  run env CERALIVE_RUNTIME_SRC="$PIPELINE_DIR/mkosi/runtime" \
+    bash -c "source '$POSTINST_ENTRY'; select_upstream_regdb"
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-upstream ]
+  run env CERALIVE_RUNTIME_SRC="$BATS_TEST_TMPDIR/empty-src" \
+    bash -c "source '$POSTINST_ENTRY'; select_upstream_regdb"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"regdb selection not found"* ]]
+}
+
+@test "regdb: the trusted certificates are exactly the kernel's two regdb keys" {
+  command -v openssl >/dev/null || skip "openssl not installed"
+  local certs="$PIPELINE_DIR/mkosi/runtime/regdb/kernel-regdb-certs.pem"
+  run bash -c "openssl crl2pkcs7 -nocrl -certfile '$certs' | openssl pkcs7 -print_certs | awk '/BEGIN CERT/{n++} {print > (\"$BATS_TEST_TMPDIR/c\" n \".pem\")}'
+    for f in '$BATS_TEST_TMPDIR'/c[0-9]*.pem; do openssl x509 -in \"\$f\" -noout -fingerprint -sha256; done"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'Fingerprint=' <<<"$output")" -eq 2 ]
+  [[ "$output" == *"CA:D3:DD:C5:F2:74:B8:21:3C:99:56:E2:61:1A:41:52:52:FD:36:19:CA:67:00:DC:8E:D3:96:ED:23:AC:F6:B0"* ]]
+  [[ "$output" == *"EE:B0:49:59:4E:B3:A8:3E:50:BF:B6:78:2E:7F:DF:9E:96:FB:D5:C2:95:4A:0B:BB:09:31:CD:55:32:1D:0B:CF"* ]]
+}
+
+@test "regdb: the runtime executor selects after the package install and the app layer gates the sealed rootfs" {
+  local runtime="$REPO_ROOT/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+  local app="$REPO_ROOT/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+  local install_line select_line
+  install_line="$(grep -nE '^[[:space:]]+install_runtime_packages([[:space:]]|$)' "$runtime" | cut -d: -f1)"
+  select_line="$(grep -nE '^[[:space:]]+select_upstream_regdb([[:space:]]|$)' "$runtime" | cut -d: -f1)"
+  [ -n "$install_line" ] && [ -n "$select_line" ]
+  [ "$select_line" -gt "$install_line" ]
+  local main_body
+  main_body="$(sed -n '/^main() {/,/^}/p' "$app")"
+  grep -Eq '^[[:space:]]+verify_regdb_selection([[:space:]]|$)' <<<"$main_body"
+  # After the layer's last package transaction (finalize_image_apt_source).
+  [ "$(grep -nE '^[[:space:]]+verify_regdb_selection' <<<"$main_body" | cut -d: -f1)" -gt \
+    "$(grep -nE '^[[:space:]]+finalize_image_apt_source' <<<"$main_body" | cut -d: -f1)" ]
+}

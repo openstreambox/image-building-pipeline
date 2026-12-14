@@ -729,6 +729,26 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   2026-07-16; the RTL8852BE `rtw89_8852be` chip enumerates + trains PCIe fine — the
   missing DB is a distinct gap). Guard: `mkosi-image-contract.bats` "wireless-regdb is installed
   so cfg80211 loads regulatory.db".
+- **The image ships the upstream-signed regulatory.db, not Debian's default.** The
+  kernel is built with `CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y` and trusts only the
+  upstream regdb keys. `wireless-regdb` registers two copies of the same database
+  behind one alternative, `regulatory.db-debian` (priority 100, Debian's signature)
+  and `regulatory.db-upstream` (priority 50), with the `.p7s` as a slave link. On auto
+  the Debian pair wins, the kernel logs "loaded regulatory.db is malformed or
+  signature is missing/invalid", cfg80211 stays on the world domain 00 and every
+  `iw reg set` (the operator's country setting) is silently ignored. On 00 the 5 GHz
+  bands are no-IR, so a 5 GHz AP cannot count on starting and scans there are passive.
+  `select_upstream_regdb` (postinst.d/networking.sh, runtime layer) sets the
+  alternative to manual on the upstream pair; dpkg keeps a manual choice across
+  package upgrades. `runtime/regdb-upstream.sh` holds the selection and the build
+  gate, which runs in the runtime layer and again on the sealed rootfs at the end of
+  the app layer: manual mode on the upstream value, both links resolving to the
+  upstream pair, the signature verifying against the kernel's own two regdb
+  certificates (`runtime/regdb/kernel-regdb-certs.pem`, `-nointern` so a certificate
+  embedded in the `.p7s` cannot pass), and no unverified copy in a directory the
+  firmware loader searches first (`updates/`, `updates/<kver>/`, `<kver>/`). Guard:
+  `postinst-wiring.bats` section 24. The alternative, shipping Debian's certificate
+  through `CONFIG_CFG80211_EXTRA_REGDB_KEYDIR`, would need a kernel rebuild.
 - **Captive portal (Task 14):** while the AP is up, `ceralive-provision` stops the
   CeraUI backend (`ceralive.service`) to free port 80 and starts
   `ceralive-portal.socket` — a systemd socket-activated (`Accept=yes`) **bash** HTTP

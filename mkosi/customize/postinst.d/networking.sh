@@ -10,6 +10,8 @@
 #                               probes in shared mode and this kernel lacks
 #   * setup_nm_modem_ordering   NetworkManager after ModemManager, so shutdown
 #                               stops NetworkManager first
+#   * select_upstream_regdb     the upstream-signed regulatory.db, the only one the
+#                               kernel accepts, so the Wi-Fi country can apply
 #   * install_interface_naming  the eth0/eth1/wlan0 .link units SRTLA bonding globs
 #     (+ link_path_match)       depend on, and the loose rp_filter multi-WAN needs
 #   * setup_provisioning        the first-boot WiFi AP + captive portal, i.e. how a
@@ -68,6 +70,21 @@ setup_nm_modem_ordering() {
   local dir="${CERALIVE_NM_DROPIN_DIR:-/etc/systemd/system/NetworkManager.service.d}"
   log "ordering NetworkManager after ModemManager (shutdown stops NetworkManager first)"
   install -D -m 0644 "${src}/ceralive-nm-after-modemmanager.dropin.conf" "${dir}/20-ceralive-after-modemmanager.conf"
+}
+
+# The kernel trusts only the upstream regdb signing keys, and Debian's
+# wireless-regdb defaults to its own signature, which leaves cfg80211 on the world
+# domain and makes every `iw reg set` a silent no-op. The selection and its build
+# gate live in runtime/regdb-upstream.sh, which the app layer reuses to check the
+# sealed rootfs. REGDB_ROOT redirects both for the offline test.
+select_upstream_regdb() {
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/regdb-upstream.sh" ]] \
+    || die "regdb selection not found: ${src}/regdb-upstream.sh (is \$SRCDIR/runtime mounted?)"
+  # shellcheck source=mkosi/runtime/regdb-upstream.sh
+  source "${src}/regdb-upstream.sh"
+  regdb_select_upstream || die "could not select the upstream-signed regulatory.db"
+  regdb_verify_upstream || die "the selected regulatory.db is not the upstream-signed one the kernel accepts"
 }
 
 configure_networking() {

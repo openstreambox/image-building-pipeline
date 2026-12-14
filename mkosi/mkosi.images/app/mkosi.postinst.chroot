@@ -587,6 +587,16 @@ finalize_image_apt_source() {
     || die "update capabilities do not accept the single image apt source"
 }
 
+# verify_regdb_selection: the runtime layer selected the upstream-signed
+# regulatory.db (customize/postinst.d/networking.sh::select_upstream_regdb). This
+# layer's dpkg and apt transactions run after that, so the sealed rootfs is
+# checked again with the same gate. Read-only: it never re-selects.
+verify_regdb_selection() {
+  # shellcheck source=mkosi/runtime/regdb-upstream.sh
+  source "${SRCDIR:?}/runtime/regdb-upstream.sh"
+  regdb_verify_upstream || die "the final image does not ship the upstream-signed regulatory.db the kernel accepts"
+}
+
 main() {
   log "APPLICATION layer (Stage 3) — installing first-party CeraLive apps"
   install_chroot_service_policy
@@ -610,6 +620,7 @@ main() {
   finalize_image_apt_source
   clean_package_download_metadata
   prune_final_image_payload
+  verify_regdb_selection
   remove_chroot_service_policy
 
   log "APPLICATION layer complete"
