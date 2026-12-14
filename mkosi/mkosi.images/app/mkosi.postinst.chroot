@@ -434,24 +434,26 @@ prune_package_docs() {
 # the /data bind, with the package version they belong to.
 #
 # CeraUI reads `revision` (its commit) and `version` (its CalVer) relative to its
-# WorkingDirectory, /opt/ceralive, to build the CeraUI row in Settings -> Versions.
-# On the device /data/ceralive is bind-mounted over /opt/ceralive
-# (customize/postinst.d/persistence.sh), so the .deb's copies are hidden and
-# whatever /data holds is what CeraUI reads. ceralive-migrate-data links the two
-# names to the copies kept here on every boot while the slot's installed
-# ceralive-device is still the version recorded in package-version, so after an
-# OTA the row names the new slot's CeraUI instead of the first image's.
+# WorkingDirectory, /opt/ceralive, to build the CeraUI row in Settings -> Versions,
+# and `build-id` (newer ceralive-device only) to refuse Live writes from a page
+# of another UI build. On the device /data/ceralive is bind-mounted over
+# /opt/ceralive (customize/postinst.d/persistence.sh), so the .deb's copies are
+# hidden and whatever /data holds is what CeraUI reads. ceralive-migrate-data
+# links these names to the copies kept here on every boot while the slot's
+# installed ceralive-device is still the version recorded in package-version, so
+# after an OTA they name the new slot's CeraUI instead of an older build.
 # ---------------------------------------------------------------------------
-CERAUI_BUILD_STAMPS=(revision version)
+CERAUI_BUILD_STAMPS=(revision version build-id)
 CERAUI_BUILD_STAMPS_DIR="/usr/libexec/ceralive/ceraui-stamps"
-# NON-FATAL, like the boot side: a failure costs the Versions label, not the
-# image. package-version is what lets the boot side link the copies, so the old
-# one goes first, then every old copy, and the new one is written last
-# (atomically) after this run's copies succeeded. Whatever a failure leaves has
-# no package-version, so at boot that slot only removes stale links. If an old
-# package-version cannot be removed, capture is skipped and it stays.
+# NON-FATAL, like the boot side: a failure costs the Versions label and can cost
+# the backend's UI build check, not the image. package-version is what lets the
+# boot side link the copies, so the old one goes first, then every old copy, and
+# the new one is written last (atomically) after this run's copies succeeded.
+# Whatever a failure leaves has no package-version, so at boot that slot only
+# removes stale links. If an old package-version cannot be removed, capture is
+# skipped and it stays.
 drop_ceraui_build_stamps() { # $1=dir $2=reason
-  log "WARN: $2; the Versions row will show the dpkg version"
+  log "WARN: $2; the Versions row will show the dpkg version and the UI build check may be off"
   rm -rf -- "$1" 2>/dev/null || log "WARN: could not remove $1; it has no package-version, so it is never linked"
 }
 keep_ceraui_build_stamps() {
