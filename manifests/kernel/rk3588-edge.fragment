@@ -223,6 +223,12 @@ CONFIG_R8169=m
 CONFIG_RTW89=m
 CONFIG_RTW89_8852BE=m
 
+# The dummy network driver. The roaming change counter is a NetworkManager dummy
+# device without an address, so it needs the driver and nothing else. A module is
+# enough: NetworkManager loads it on demand, and systemd's numdummies=0 keeps the
+# load from creating a dummy0.
+CONFIG_DUMMY=m
+
 # --- Wireless: broad adapter coverage --------------------------------------
 # WHY THIS BLOCK EXISTS. Everything above this line is a symbol for silicon
 # soldered to one of the two shipped boards. This block is different: it covers
@@ -279,6 +285,16 @@ CONFIG_MT7921E=m
 # pin — without this line that board has no wireless driver at all. Firmware is
 # present: mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin + WIFI_MT7925_PATCH_MCU.
 CONFIG_MT7925E=m
+# MT7921U (USB, Wi-Fi 6E): MT7961-based USB adapters (0e8d:7961), the common
+# tri-band USB 3 sticks. Same silicon and the same firmware as MT7921E above
+# (mediatek/WIFI_RAM_CODE_MT7961_1.bin + WIFI_MT7961_patch_mcu_1_2_hdr.bin), so no
+# new blob. Selects the promptless MT76_USB and MT792x_USB helpers (no entry).
+CONFIG_MT7921U=m
+# MT7925U (USB, Wi-Fi 7): MT7925-based USB adapters (0e8d:7925), with the same
+# firmware as MT7925E above. Both USB leaves need the two mt76 USB transmit fixes
+# in the patch series: without them every frame refused by a full transmit queue
+# leaks its buffer. Do not enable a MediaTek USB leaf on a series without them.
+CONFIG_MT7925U=m
 # MT7915E (PCIe, Wi-Fi 6 4x4): the common AP-class mt76 part in M.2 adapters.
 # Firmware present: mediatek/mt7915_{rom_patch,wm,wa}.bin + the two eeprom blobs.
 CONFIG_MT7915E=m
