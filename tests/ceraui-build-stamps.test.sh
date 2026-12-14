@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# ceraui-build-stamps.test.sh — CeraUI's `revision` and `version` stamps follow
-# the booted slot through the /data bind over /opt/ceralive.
+# ceraui-build-stamps.test.sh: CeraUI's `revision`, `version` and `build-id`
+# stamps follow the booted slot through the /data bind over /opt/ceralive.
 #
 # THE BUG. CeraUI reads `revision` (its commit) and `version` (its CalVer) from
 # its working dir, /opt/ceralive, for the CeraUI row in Settings -> Versions. On
@@ -10,10 +10,15 @@
 # the first image's commit next to the new slot's package version. `version` was
 # never seeded, so the stamp CeraUI prefers was hidden on bind-mounted images.
 #
+# `build-id` names the UI build the backend accepts Live writes from. It was not
+# handled at all: an in-place package upgrade writes it through the bind, the
+# next image's copy stays hidden, and the backend refuses every Live write from
+# the newer page until /data is fixed by hand.
+#
 # THE FIX. The app layer keeps both stamps in /usr/libexec/ceralive/ceraui-stamps/
 # together with the ceralive-device version they came from
 # (keep_ceraui_build_stamps, non-fatal, old copies cleared, marker written
-# last). On every boot ceralive-migrate-data links /data/ceralive/{revision,version}
+# last). On every boot ceralive-migrate-data links /data/ceralive/{revision,version,build-id}
 # to them while the slot's installed ceralive-device is still that version.
 # Otherwise (in-place package upgrade) links to the kept stamps are removed, and
 # regular files are kept or removed by the md5sums dpkg-query reports for the
@@ -23,6 +28,7 @@
 # Part A — the app layer keeps the stamps (sourced function, stubbed dpkg-query).
 # Part B — the migrate-data block, extracted verbatim and run on synthetic trees.
 # Part C — both halves name the same directory and stamps.
+# Part D: build-id, which older ceralive-device packages do not ship.
 #
 # shellcheck disable=SC2016
 
@@ -82,6 +88,7 @@ for name in revision version; do
     || fail "A1: /${STAMPS_REL}/${name} is not world-readable"
   [[ -f "${A1}/opt/ceralive/${name}" ]] || fail "A1: the .deb's own ${name} was moved"
 done
+[[ ! -e "${A1}/${STAMPS_REL}/build-id" ]] || fail "A1: a build-id was kept although the .deb ships none"
 [[ "$(<"${A1}/${STAMPS_REL}/package-version")" == 2026.11.3-20261101T120000.3333333 ]] \
   || fail "A1: package-version is '$(<"${A1}/${STAMPS_REL}/package-version")'"
 grep -Fq -- "--admindir=${A1}/var/lib/dpkg" "${TMP}/dpkg.log" \
@@ -152,6 +159,21 @@ run_keep "${A7}" STUB_DPKG_VERSION=2026.11.3-20261101T120000.3333333 \
 [[ "$(<"${A7}/${STAMPS_REL}/package-version")" == 2026.11.3-20261101T120000.3333333 ]] \
   || fail "A7: the marker does not name this capture's package"
 echo "ceraui-build-stamps: A7 a reused directory keeps only this capture's copies OK"
+
+# A .deb that ships build-id: it is kept with the other two.
+A8="${TMP}/a8"; mkdir -p "${A8}/opt/ceralive"
+printf '3333333\n' >"${A8}/opt/ceralive/revision"
+printf '2026.11.3\n' >"${A8}/opt/ceralive/version"
+printf 'ceraui-build-3333\n' >"${A8}/opt/ceralive/build-id"
+run_keep "${A8}" STUB_DPKG_VERSION=2026.11.3-20261101T120000.3333333 \
+  || fail "A8: keep_ceraui_build_stamps failed: $(<"${TMP}/keep.log")"
+for name in revision version build-id; do
+  cmp -s "${A8}/opt/ceralive/${name}" "${A8}/${STAMPS_REL}/${name}" \
+    || fail "A8: no faithful copy of ${name} at /${STAMPS_REL}"
+  [[ "$(stat -c '%a' "${A8}/${STAMPS_REL}/${name}")" == 644 ]] \
+    || fail "A8: /${STAMPS_REL}/${name} is not world-readable"
+done
+echo "ceraui-build-stamps: A8 app layer keeps build-id too OK"
 
 # ---------------------------------------------------------------------------
 # Part B — the migrate-data block
@@ -393,14 +415,125 @@ run_block "${B12}" STUB_DPKG_VERSION="${PKG5}"
 echo "ceraui-build-stamps: B12 only one valid entry of the installed instance decides OK"
 
 # ---------------------------------------------------------------------------
+# Part D: build-id
+# ---------------------------------------------------------------------------
+# The backend compares the build-id in its working dir with the build the page
+# announces and refuses Live writes on a mismatch; without a build-id the check
+# is off. So a stale build-id on /data is worse than none.
+id_box() { # $1=dir: new_box whose CeraUI 4 also ships and kept a build-id
+  new_box "$1"
+  printf 'ceraui-build-4444\n' >"$1/${STAMPS_REL}/build-id"
+  id_sums "$1" 4444444 2026.11.4 ceraui-build-4444
+}
+id_sums() { # $1=box $2=revision $3=version $4=build-id: md5sums with a build-id entry
+  pkg_sums "$1" "$2" "$3"
+  printf '%s  opt/ceralive/build-id\n' "$(printf '%s\n' "$4" | md5sum | awk '{print $1}')" \
+    >>"$1/dpkg-info/ceralive-device.md5sums"
+}
+reads_id() { # $1=box -> the build-id the backend would read ("-" = absent)
+  if [[ -r "$1/data/ceralive/build-id" ]]; then printf '%s' "$(<"$1/data/ceralive/build-id")"; else printf -- -; fi
+}
+
+# D1: the field case. An in-place upgrade under the older image wrote its
+# build-id through the bind as a regular file. After the OTA the new slot's
+# kept build-id must win, or the backend refuses every Live write from the new
+# page. revision and version are linked as before.
+D1="${TMP}/d1"; id_box "${D1}"
+printf '3333333\n' >"${D1}/data/ceralive/revision"
+printf 'ceraui-build-3333\n' >"${D1}/data/ceralive/build-id"
+run_block "${D1}" STUB_DPKG_VERSION="${PKG4}"
+[[ -L "${D1}/data/ceralive/build-id" && "$(readlink "${D1}/data/ceralive/build-id")" == "${D1}/${STAMPS_REL}/build-id" ]] \
+  || fail "D1: /data/ceralive/build-id is not a link to this slot's stamp; the backend reads $(reads_id "${D1}")"
+assert_linked "${D1}" D1
+echo "ceraui-build-stamps: D1 a stale build-id is replaced after an OTA OK"
+
+# D2: dpkg names another version than the kept stamps (in-place upgrade on this
+# slot). A regular build-id that differs from the installed package's md5sums
+# goes; revision and version that match it stay.
+D2="${TMP}/d2"; id_box "${D2}"
+printf '5555555\n' >"${D2}/data/ceralive/revision"
+printf '2026.11.5\n' >"${D2}/data/ceralive/version"
+printf 'ceraui-build-3333\n' >"${D2}/data/ceralive/build-id"
+id_sums "${D2}" 5555555 2026.11.5 ceraui-build-5555
+run_block "${D2}" STUB_DPKG_VERSION="${PKG5}"
+[[ "$(reads_id "${D2}")" == - && ! -L "${D2}/data/ceralive/build-id" ]] \
+  || fail "D2: a build-id that is not the installed package's survived: $(reads_id "${D2}")"
+[[ "$(reads "${D2}")" == '5555555|2026.11.5' ]] || fail "D2: revision or version changed: $(reads "${D2}")"
+echo "ceraui-build-stamps: D2 a build-id that differs from the package's md5sums goes OK"
+
+# D3: a regular build-id that matches the installed package's md5sums stays.
+D3="${TMP}/d3"; id_box "${D3}"
+printf 'ceraui-build-5555\n' >"${D3}/data/ceralive/build-id"
+id_sums "${D3}" 5555555 2026.11.5 ceraui-build-5555
+run_block "${D3}" STUB_DPKG_VERSION="${PKG5}"
+[[ ! -L "${D3}/data/ceralive/build-id" && "$(reads_id "${D3}")" == ceraui-build-5555 ]] \
+  || fail "D3: the installed package's build-id was replaced: $(reads_id "${D3}")"
+echo "ceraui-build-stamps: D3 the package's own build-id stays OK"
+
+# D4: no build-id on /data. With matching kept stamps it is linked (first boot
+# of a fresh card); after an in-place upgrade nothing is created.
+D4="${TMP}/d4"; id_box "${D4}"
+run_block "${D4}" STUB_DPKG_VERSION="${PKG4}"
+[[ -L "${D4}/data/ceralive/build-id" && "$(reads_id "${D4}")" == ceraui-build-4444 ]] \
+  || fail "D4: a fresh /data did not get this slot's build-id: $(reads_id "${D4}")"
+D4b="${TMP}/d4b"; id_box "${D4b}"
+id_sums "${D4b}" 5555555 2026.11.5 ceraui-build-5555
+run_block "${D4b}" STUB_DPKG_VERSION="${PKG5}"
+[[ ! -e "${D4b}/data/ceralive/build-id" && ! -L "${D4b}/data/ceralive/build-id" ]] \
+  || fail "D4: a build-id appeared after an in-place upgrade"
+echo "ceraui-build-stamps: D4 a missing build-id is linked or left missing OK"
+
+# D5: an older ceralive-device ships no build-id. Its image kept none, so no
+# link is made while revision and version still are; with md5sums that have no
+# build-id entry, a regular build-id is left alone (nothing to decide with).
+D5="${TMP}/d5"; new_box "${D5}"
+run_block "${D5}" STUB_DPKG_VERSION="${PKG4}"
+[[ ! -e "${D5}/data/ceralive/build-id" && ! -L "${D5}/data/ceralive/build-id" ]] \
+  || fail "D5: a build-id link was made although the image kept none"
+assert_linked "${D5}" D5
+D5b="${TMP}/d5b"; new_box "${D5b}"
+printf 'ceraui-build-3333\n' >"${D5b}/data/ceralive/build-id"
+printf '3333333\n' >"${D5b}/data/ceralive/revision"
+pkg_sums "${D5b}" 5555555 2026.11.5
+run_block "${D5b}" STUB_DPKG_VERSION="${PKG5}"
+[[ ! -L "${D5b}/data/ceralive/build-id" && "$(reads_id "${D5b}")" == ceraui-build-3333 ]] \
+  || fail "D5: a build-id was removed without an md5sums entry to compare: $(reads_id "${D5b}")"
+[[ "$(reads "${D5b}")" == '-|-' ]] || fail "D5: revision or version no longer follow the md5sums: $(reads "${D5b}")"
+echo "ceraui-build-stamps: D5 a package without build-id changes nothing else OK"
+
+# D6: two slots on one /data, as in B8, followed for build-id.
+D6="${TMP}/d6"; id_box "${D6}"
+run_block "${D6}" STUB_DPKG_VERSION="${PKG4}"
+[[ "$(reads_id "${D6}")" == ceraui-build-4444 ]] || fail "D6 step 1: slot A reads $(reads_id "${D6}")"
+# In-place upgrade to CeraUI 5 on slot A: dpkg replaces the link with a file.
+rm -f "${D6}/data/ceralive/build-id"
+printf 'ceraui-build-5555\n' >"${D6}/data/ceralive/build-id"
+id_sums "${D6}" 5555555 2026.11.5 ceraui-build-5555
+run_block "${D6}" STUB_DPKG_VERSION="${PKG5}"
+[[ "$(reads_id "${D6}")" == ceraui-build-5555 ]] || fail "D6 step 2: upgraded slot A reads $(reads_id "${D6}")"
+# OTA to slot B, whose image carries CeraUI 6.
+slot_stamps "${D6}" 6666666 2026.11.6 "${PKG6}"
+printf 'ceraui-build-6666\n' >"${D6}/${STAMPS_REL}/build-id"
+id_sums "${D6}" 6666666 2026.11.6 ceraui-build-6666
+run_block "${D6}" STUB_DPKG_VERSION="${PKG6}"
+[[ "$(reads_id "${D6}")" == ceraui-build-6666 ]] || fail "D6 step 3: slot B reads $(reads_id "${D6}")"
+# Rollback to slot A with CeraUI 5 installed: never 4's or 6's build-id.
+slot_stamps "${D6}" 4444444 2026.11.4 "${PKG4}"
+printf 'ceraui-build-4444\n' >"${D6}/${STAMPS_REL}/build-id"
+id_sums "${D6}" 5555555 2026.11.5 ceraui-build-5555
+run_block "${D6}" STUB_DPKG_VERSION="${PKG5}"
+[[ "$(reads_id "${D6}")" == - ]] || fail "D6 step 4: rolled-back slot A reads $(reads_id "${D6}") with ${PKG5} installed"
+echo "ceraui-build-stamps: D6 upgrade, OTA, rollback never name another build-id OK"
+
+# ---------------------------------------------------------------------------
 # Part C — both halves agree
 # ---------------------------------------------------------------------------
 grep -Fq "CERAUI_BUILD_STAMPS_DIR=\"/${STAMPS_REL}\"" "${APP_POSTINST}" \
   || fail "C: the app layer no longer keeps stamps in /${STAMPS_REL}"
-grep -Fxq 'CERAUI_BUILD_STAMPS=(revision version)' "${APP_POSTINST}" \
-  || fail "C: the app layer's stamp list changed; update the migrate-data loop with it"
-grep -Fq 'for name in revision version; do' <<<"${block}" \
-  || fail "C: the migrate-data loop no longer links revision and version"
+grep -Fxq 'CERAUI_BUILD_STAMPS=(revision version build-id)' "${APP_POSTINST}" \
+  || fail "C: the app layer's stamp list changed; update the migrate-data loops with it"
+[[ "$(grep -Fc 'for name in revision version build-id; do' <<<"${block}")" == 2 ]] \
+  || fail "C: the migrate-data loops no longer both handle revision, version and build-id"
 awk '/^main\(\) \{/{m=1} m && /install_first_party_apps$/{getline; print; exit}' "${APP_POSTINST}" \
   | grep -Fq 'keep_ceraui_build_stamps' \
   || fail "C: main() no longer keeps the stamps right after installing the first-party apps"
