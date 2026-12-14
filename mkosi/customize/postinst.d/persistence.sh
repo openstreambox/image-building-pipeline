@@ -444,11 +444,13 @@ if [ -d "$NM_CONN" ] && ! mountpoint -q "$NM_CONN"; then
         || log "WARN: could not seed all NetworkManager profiles; will retry missing files next boot"
 fi
 
-# CeraUI's build stamps (`revision` = its commit, `version` = its CalVer). CeraUI
-# reads them from its working dir, which the bind replaces with $DATA/ceralive, so
-# a copy seeded there once would name the first image's CeraUI forever, even after
-# OTAs. While the installed ceralive-device is the one this slot's image was built
-# with, link both to the copies its app layer kept
+# CeraUI's build stamps (`revision` = its commit, `version` = its CalVer,
+# `build-id` = the UI build its backend accepts Live writes from). CeraUI reads
+# them from its working dir, which the bind replaces with $DATA/ceralive, so a
+# copy left there once would name an older CeraUI forever, even after OTAs; a
+# stale build-id makes the backend refuse every Live write from the new page.
+# While the installed ceralive-device is the one this slot's image was built
+# with, link them to the copies its app layer kept
 # (mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_build_stamps), replacing
 # any older file. Both slots use the same link target path, so a link is only
 # right on a slot whose installed package matches its kept copies.
@@ -460,13 +462,14 @@ fi
 # and one that differs is a stale seed or another slot's and goes. When dpkg
 # cannot name one installed instance, or its md5sums lack a valid entry for the
 # file, regular files are left alone. Without stamps CeraUI shows the dpkg
-# version.
-# NON-FATAL: a problem here costs a version label, never the binds below.
+# version, and without a build-id its backend skips the UI build check.
+# NON-FATAL: a problem here costs a version label or that check, never the binds
+# below.
 CERAUI_STAMPS=/usr/libexec/ceralive/ceraui-stamps
 installed="$(dpkg-query -W -f='${Version}' ceralive-device 2>/dev/null || true)"
 stamped_for="$(cat "$CERAUI_STAMPS/package-version" 2>/dev/null || true)"
 if [ -n "$installed" ] && [ "$installed" = "$stamped_for" ]; then
-    for name in revision version; do
+    for name in revision version build-id; do
         src="$CERAUI_STAMPS/$name"
         dest="$DATA/ceralive/$name"
         [ -f "$src" ] || continue
@@ -482,7 +485,7 @@ else
     if [ -n "$installed" ]; then
         sums="$(dpkg-query --control-show ceralive-device md5sums 2>/dev/null || true)"
     fi
-    for name in revision version; do
+    for name in revision version build-id; do
         dest="$DATA/ceralive/$name"
         case "$(readlink "$dest" 2>/dev/null || true)" in
             "$CERAUI_STAMPS"/*)
