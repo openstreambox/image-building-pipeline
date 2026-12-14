@@ -291,7 +291,8 @@ variants:
       # PIN HYGIENE — pin a SHA a fresh clone can reach, never a PR-head SHA. A
       # squash-merge orphans the pre-merge branch head, so pinning that would pin
       # a commit no ref reaches; #4, #8 and #11 were all squash-merged, which is
-      # why this pin is the RESULTING `main` commit and not the branch tip.
+      # why those pins were the RESULTING `main` commit and not the branch tip.
+      # The current pin is the exception described below until its branch merges.
       # The 32-entry base is the CERALIVE/rk3588-kernel-patches `main` commit
       # bc7e44fa35d3eded23567dd48e65f6dc799f4b34 (PR #28). Patch 0029's Rock
       # Try.SRC preference is retired: the Rock connector defaults to sink; the
