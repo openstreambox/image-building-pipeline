@@ -434,15 +434,16 @@ prune_package_docs() {
 # the /data bind, with the package version they belong to.
 #
 # CeraUI reads `revision` (its commit) and `version` (its CalVer) relative to its
-# WorkingDirectory, /opt/ceralive, to build the CeraUI row in Settings -> Versions.
-# On the device /data/ceralive is bind-mounted over /opt/ceralive
-# (customize/postinst.d/persistence.sh), so the .deb's copies are hidden and
-# whatever /data holds is what CeraUI reads. ceralive-migrate-data links the two
-# names to the copies kept here on every boot while the slot's installed
-# ceralive-device is still the version recorded in package-version, so after an
-# OTA the row names the new slot's CeraUI instead of the first image's.
+# WorkingDirectory, /opt/ceralive, to build the CeraUI row in Settings -> Versions,
+# and `build-id` (newer ceralive-device only) to refuse Live writes from a page
+# of another UI build. On the device /data/ceralive is bind-mounted over
+# /opt/ceralive (customize/postinst.d/persistence.sh), so the .deb's copies are
+# hidden and whatever /data holds is what CeraUI reads. ceralive-migrate-data
+# links these names to the copies kept here on every boot while the slot's
+# installed ceralive-device is still the version recorded in package-version, so
+# after an OTA they name the new slot's CeraUI instead of an older build.
 # ---------------------------------------------------------------------------
-CERAUI_BUILD_STAMPS=(revision version)
+CERAUI_BUILD_STAMPS=(revision version build-id)
 CERAUI_BUILD_STAMPS_DIR="/usr/libexec/ceralive/ceraui-stamps"
 # NON-FATAL, like the boot side: a failure costs the Versions label, not the
 # image. package-version is what lets the boot side link the copies, so the old

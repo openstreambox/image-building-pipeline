@@ -4368,19 +4368,23 @@ seeds the exact 0-byte-regular-file bug state, runs the real function, and prove
 the result is the stub symlink — resolves through it, is idempotent, and
 force-replaces a stale link). Wired into `run-tests`.
 
-**CeraUI's `revision`/`version` stamps follow the booted slot** [EXISTS]
+**CeraUI's `revision`/`version`/`build-id` stamps follow the booted slot** [EXISTS]
 
 CeraUI reads `revision` (its commit) and `version` (its CalVer) from
 `/opt/ceralive`, which the `/data/ceralive` bind replaces on the device. Seeding
 `revision` once left the first image's commit on screen after every OTA, next to
-the new package version, and `version` was never seeded. The app layer
-(`mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_build_stamps`) keeps both in
+the new package version, and `version` was never seeded. Newer `ceralive-device`
+builds also ship `build-id`, the UI build the backend accepts Live writes from
+(without the file the check is off). An in-place package upgrade writes it through the
+bind as a regular file, so after the next OTA the backend kept the older build's
+id and refused every Live write from the new page. The app layer
+(`mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_build_stamps`) keeps all three in
 `/usr/libexec/ceralive/ceraui-stamps/` with the `ceralive-device` version they came
 from (`package-version`). Each capture removes the old marker, then every old
 copy, and writes the new marker last, so a new marker only covers that capture's
 copies. Failures log a warning and the build goes on; a failed capture leaves no
 new marker, and if an old marker cannot be removed it stays and capture is
-skipped. `ceralive-migrate-data` links `/data/ceralive/{revision,version}` to the
+skipped. `ceralive-migrate-data` links `/data/ceralive/{revision,version,build-id}` to the
 kept copies on every boot while the slot's installed `ceralive-device` is still
 that version. Both slots use the same link target, so otherwise (an in-place
 package upgrade) the links are removed, and each regular file is checked against
