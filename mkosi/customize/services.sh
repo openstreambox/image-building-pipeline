@@ -49,6 +49,7 @@ source "${SERVICES_DIR}/postinst-lib.sh"
 # postinst-lib.sh (the single source shared with the runtime postinst).
 configure_network_services() {
   configure_networking          # static hostname/hosts, mDNS, NetworkManager conf
+  setup_roaming_counter_connection # Wi-Fi roaming coordinator's counter connection (address-less dummy profile)
   configure_services            # enable required services, disable unneeded
   setup_hostname_service        # first-boot unique-hostname service
   setup_boot_healthcheck        # task 29: gate rauc mark-good on streaming health

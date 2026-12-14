@@ -988,6 +988,7 @@ main() {
   configure_networking
   setup_nm_share_helper_shims  # NM's shared-mode probes for NAT helpers this kernel lacks: no-op, not <error>
   setup_nm_modem_ordering      # NetworkManager After=ModemManager: shutdown stops NM (and CeraUI) before MM
+  setup_roaming_counter_connection # Wi-Fi roaming coordinator's counter connection: address-less dummy profile in /usr/lib/NetworkManager/system-connections
   configure_services
   pin_system_locale            # /etc/locale.conf = C.UTF-8; Debian links /etc/default/locale to it at boot
   setup_hostname_service

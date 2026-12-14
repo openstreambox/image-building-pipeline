@@ -10,6 +10,9 @@
 #                               probes in shared mode and this kernel lacks
 #   * setup_nm_modem_ordering   NetworkManager after ModemManager, so shutdown
 #                               stops NetworkManager first
+#   * setup_roaming_counter_connection
+#                               the Wi-Fi roaming coordinator's counter connection
+#                               (an address-less dummy-device profile)
 #   * install_interface_naming  the eth0/eth1/wlan0 .link units SRTLA bonding globs
 #     (+ link_path_match)       depend on, and the loose rp_filter multi-WAN needs
 #   * setup_provisioning        the first-boot WiFi AP + captive portal, i.e. how a
@@ -68,6 +71,24 @@ setup_nm_modem_ordering() {
   local dir="${CERALIVE_NM_DROPIN_DIR:-/etc/systemd/system/NetworkManager.service.d}"
   log "ordering NetworkManager after ModemManager (shutdown stops NetworkManager first)"
   install -D -m 0644 "${src}/ceralive-nm-after-modemmanager.dropin.conf" "${dir}/20-ceralive-after-modemmanager.conf"
+}
+
+# The Wi-Fi roaming coordinator's counter connection: a dummy-device profile with
+# no addresses that NetworkManager activates at boot (reasons in the keyfile).
+# It goes to NetworkManager's read-only /usr/lib profile directory, not to
+# /etc/NetworkManager/system-connections, which the /data bind mount shadows at
+# boot (setup_data_persistence). NetworkManager ignores a keyfile that is not
+# owned by root or that the group or others can read, hence 0:0 and 0600.
+# CERALIVE_NM_LIB_CONN_DIR overrides the target directory for the offline tests.
+setup_roaming_counter_connection() {
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/ceralive-roaming-counter.nmconnection" ]] \
+    || die "roaming counter profile not found: ${src}/ceralive-roaming-counter.nmconnection (is \$SRCDIR/runtime mounted?)"
+  local dir="${CERALIVE_NM_LIB_CONN_DIR:-/usr/lib/NetworkManager/system-connections}"
+  log "installing the roaming coordinator's counter connection (dummy device, no addresses) into ${dir}"
+  install -d -m 0755 "${dir}"
+  install -m 0600 -o 0 -g 0 "${src}/ceralive-roaming-counter.nmconnection" \
+    "${dir}/ceralive-roaming-counter.nmconnection"
 }
 
 configure_networking() {

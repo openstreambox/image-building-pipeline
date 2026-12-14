@@ -55,7 +55,10 @@ static `Condition`):
    `ceralive-wifi` whose join is still pending does not count (see *Unverified join*).
 3. Else wait a **60–90 s grace window** (default 75 s): if NM reports connectivity
    (`full`/`limited`/`portal`) or a default route appears, an uplink exists → **do not
-   start**. Otherwise → **start**.
+   start**. Otherwise → **start**. `limited` counts only while a device other than the
+   roaming counter's dummy device (`roam-counter`) and loopback is connected: that
+   device is always active and has no route, and with no connectivity check configured
+   NetworkManager reports `limited` for it alone.
 
 Provisioning first excludes its own setup AP by recorded UUID or settings
 fingerprint, using the same identification as cleanup. A station profile
