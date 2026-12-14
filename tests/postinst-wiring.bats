@@ -1117,6 +1117,34 @@ regdb_run() {
   [ "$status" -eq 0 ]
 }
 
+@test "regdb: per-release shadow checks follow the installed kernels, every subdirectory without one" {
+  local root="$BATS_TEST_TMPDIR/root" fw
+  regdb_fixture "$root"
+  fw="$root/lib/firmware"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  mkdir -p "$fw/vendor"
+  cp "$fw/regulatory.db-debian" "$fw/vendor/regulatory.db"
+  # No kernel installed: an unverified copy in any subdirectory fails.
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/lib/firmware/vendor holds a regulatory.db"* ]]
+  # With a kernel installed, a directory the loader never searches is ignored...
+  mkdir -p "$root/lib/modules/9.9.9-test"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+  # ...but that kernel's <kver>/ and updates/<kver>/ are still checked.
+  local d
+  for d in "$fw/9.9.9-test" "$fw/updates/9.9.9-test"; do
+    mkdir -p "$d"
+    cp "$fw/regulatory.db.p7s-debian" "$d/regulatory.db.p7s"
+    regdb_run regdb_verify_upstream
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"${d#"$root"} holds a regulatory.db"* ]]
+    rm -r "$d"
+  done
+}
+
 @test "regdb: selection refuses when the upstream pair is not installed" {
   local root="$BATS_TEST_TMPDIR/root"
   regdb_fixture "$root"

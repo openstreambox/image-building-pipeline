@@ -108,8 +108,19 @@ regdb_verify_upstream() {
 
   # The firmware loader tries updates/<kver>/, updates/ and <kver>/ before the
   # firmware root, and it looks up regulatory.db and regulatory.db.p7s separately.
-  local dir
-  for dir in "${fw}"/updates "${fw}"/updates/*/ "${fw}"/*/; do
+  # <kver> is each installed kernel release; with none installed every
+  # subdirectory counts, so the check never passes for want of a kernel.
+  local dir kver
+  local -a dirs=("${fw}/updates")
+  for kver in "${root}"/lib/modules/*/; do
+    [[ -d "${kver}" ]] || continue
+    kver="$(basename "${kver}")"
+    dirs+=("${fw}/updates/${kver}" "${fw}/${kver}")
+  done
+  if (( ${#dirs[@]} == 1 )); then
+    dirs+=("${fw}"/updates/*/ "${fw}"/*/)
+  fi
+  for dir in "${dirs[@]}"; do
     dir="${dir%/}"
     [[ -d "${dir}" ]] || continue
     [[ -e "${dir}/regulatory.db" || -e "${dir}/regulatory.db.p7s" ]] || continue
