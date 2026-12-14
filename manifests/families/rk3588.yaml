@@ -295,11 +295,14 @@ variants:
       # The 32-entry base is the CERALIVE/rk3588-kernel-patches `main` commit
       # bc7e44fa35d3eded23567dd48e65f6dc799f4b34 (PR #28). Patch 0029's Rock
       # Try.SRC preference is retired: the Rock connector defaults to sink; the
-      # Orange connector stays source. The pin below is the head of the fork
-      # branch `osb/pr/rtw89-leaving-flush`, which descends from that commit and
-      # adds 0060. A fresh clone reaches it through that branch; if the branch is
-      # squash-merged, re-pin to the resulting fork `main` commit. The whole
-      # series applies to v7.2 with its post-apply gate green.
+      # Orange connector stays source. The pin below is on the fork branch
+      # `osb/pr/image-9-kernel`, which descends from that commit and adds 0058,
+      # 0059 and 0060; the one later commit on that branch changes only docs.
+      # A fresh clone reaches the pin through that branch. Do not re-pin to
+      # `osb/pr/rtw89-leaving-flush` or `osb/pr/mt76-usb-tx-leak`: each carries
+      # only part of the series. If this branch is squash-merged, re-pin to the
+      # resulting fork `main` commit. The whole series applies to v7.2 with its
+      # post-apply gate green.
       # Island v2026.9.4: artifact-bound Rock qualification passed 2026-09-15.
       # Scope/receipts: docs/kernel-build-from-source.md, RGA ownership section.
       # Changes require independent exact-head review before merge.
