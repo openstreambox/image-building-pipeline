@@ -159,6 +159,8 @@ CONFIG_R8169=m
 CONFIG_WLAN_VENDOR_MEDIATEK=y
 CONFIG_MT7921E=m
 CONFIG_MT7925E=m
+CONFIG_MT7921U=m
+CONFIG_MT7925U=m
 CONFIG_MT7915E=m
 CONFIG_MT7996E=m
 CONFIG_WLAN_VENDOR_INTEL=y
@@ -435,6 +437,11 @@ CONFIG_NETFILTER_NETLINK=y
 CONFIG_NF_TABLES=y
 CONFIG_NF_TABLES_INET=y
 CONFIG_IPV6=y
+
+# --- Dummy network device (the roaming change counter) ----------------------
+# NetworkManager needs the driver to activate the counter profile. Without it the
+# profile stays inactive and nothing else fails, so only this row would notice.
+CONFIG_DUMMY=m
 
 # --- Uplink sharing: steering + shaping (REQ-USB-080..084) -------------------
 # The second nftables consumer — ceralive-share.service applies the

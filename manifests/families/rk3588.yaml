@@ -307,13 +307,17 @@ variants:
       # off-on delay) was refuted on hardware and retired. The ROCK 5B+ slot
       # power order is set by the boot script instead:
       # docs/rock5bplus-internal-modem.md.
-      # The fork series adds one first-party rtw89 patch to that 32-member base:
-      # 0060 adds a per-station flush that drops the frames still queued in
-      # hardware for a station mac80211 removes or de-authorizes, and key removal
-      # after a station interface has left its AP takes the same drop. Every
-      # other flush keeps the stock wait.
+      # The fork series adds two upstream mt76 commits to that 32-member base, in
+      # upstream order: f5dd4833463e (pad failure leaves the skb to its caller) and
+      # 82856da2d3b6 (USB transmit frees the skb on every error). The second alone
+      # frees a skb twice when padding fails, so neither may be dropped singly.
+      # No MediaTek USB Wi-Fi driver is enabled without this pair.
+      # It also adds one first-party rtw89 patch: 0060 adds a per-station flush
+      # that drops the frames still queued in hardware for a station mac80211
+      # removes or de-authorizes, and key removal after a station interface has
+      # left its AP takes the same drop. Every other flush keeps the stock wait.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: b88082c9ecddf6fdeaaa95c9ed85997e767dab51
+      patches_commit: 2e321ba8e5f8e0c281296ae866da73d71e590039
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -326,7 +330,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 33-member series applied and the resolved
+      # pinned commit, with this exact 35-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -348,9 +352,11 @@ variants:
       # Revision 11 combines revision 9's ramoops reservation with the explicit
       # rfkill configuration, without 0052; neither revision 9's nor the retired
       # revision 10's bytes are reissued under this version.
-      # Revisions 12 to 14 are claimed by unmerged candidates and are not used.
-      # Revision 15 adds the rtw89 flush_sta drop (0060) to revision 11.
-      package_version: 7.2.0-ceralive15
+      # Revisions 12 to 15 are claimed by unmerged candidates and are not used.
+      # Revision 16 adds the mt76 USB transmit fixes (0058, 0059), the rtw89
+      # flush_sta drop (0060), the MediaTek USB Wi-Fi drivers and the dummy network
+      # driver to revision 11.
+      package_version: 7.2.0-ceralive16
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -409,6 +415,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive15+test1
+      package_version: 7.2.0-ceralive16+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip
