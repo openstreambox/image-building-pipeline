@@ -399,7 +399,11 @@ tracker), and the PMKSA cache lookup checks the network and AKM (CVE-2026-78807)
   with ARP probes every 100 ms answered again after 0.8 s and 2.9 s.
 - **Ordering:** `1.52.1-1` < `1.52.1-1+ceralive.1` < `1.52.1-2` and
   `2:2.10-24+deb13u1` < `2:2.10-24+deb13u1+ceralive.1` < `2:2.10-24+deb13u2`, so a
-  later Debian upload outranks this rebuild. The fixed pin still holds the image to these exact bytes.
+  later Debian upload outranks this rebuild. In the default image the app layer's
+  priority 1001 pin on the installed version still holds these exact bytes. A build with
+  `CERALIVE_IMAGE_APT_SOURCE=1` replaces that pin with the single image apt source
+  (`mkosi/runtime/image-apt-source.sh`), so there a newer version that source serves
+  installs like any other update, and other sources stay refused.
   A Debian stable or security upload for either source means a rebuild on that
   upload and a bump here.
 

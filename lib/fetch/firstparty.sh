@@ -195,10 +195,29 @@ first_party_reviewed_rebuild_sha() {
 }
 
 # debian_rebuild_rows: "package<TAB>version<TAB>sha256" for each reviewed Debian rebuild
-# row of ${ARCH} in DEBIAN_REBUILD_DEBS_FILE (nothing when the manifest is missing). A
-# malformed or duplicate row fails, so a broken manifest never reads as "no rebuilds".
+# row of ${ARCH} in DEBIAN_REBUILD_DEBS_FILE. A malformed or duplicate row fails, so a
+# broken manifest never reads as "no rebuilds". Every ${ARCH} entry of
+# DEBIAN_REBUILD_REQUIRED must have a row; with none required a missing manifest is empty.
 debian_rebuild_rows() {
-  [[ -f "${DEBIAN_REBUILD_DEBS_FILE:-}" ]] || return 0
+  local rows entry required=()
+  for entry in ${DEBIAN_REBUILD_REQUIRED:-}; do
+    [[ "${entry%%:*}" == "${ARCH}" ]] && required+=("${entry#*:}")
+  done
+  if [[ ! -f "${DEBIAN_REBUILD_DEBS_FILE:-}" ]]; then
+    (( ${#required[@]} == 0 )) && return 0
+    log_error "reviewed Debian rebuild manifest is missing: ${DEBIAN_REBUILD_DEBS_FILE:-<unset>} (${ARCH} requires ${required[*]})"
+    return 1
+  fi
+  rows="$(_debian_rebuild_manifest_rows)" || return 1
+  for entry in "${required[@]}"; do
+    [[ $'\n'"${rows}" == *$'\n'"${entry}"$'\t'* ]] && continue
+    log_error "reviewed Debian rebuild manifest ${DEBIAN_REBUILD_DEBS_FILE} has no row for required rebuild ${entry} (${ARCH})"
+    return 1
+  done
+  [[ -z "${rows}" ]] || printf '%s\n' "${rows}"
+}
+
+_debian_rebuild_manifest_rows() {
   awk -v arch="${ARCH}" '
     $1 ~ /^#/ || NF == 0 { next }
     NF != 4 || $1 !~ /^[a-z0-9][a-z0-9+.-]+$/ || $2 !~ /^([0-9]+:)?[0-9][A-Za-z0-9.+~-]*$/ \

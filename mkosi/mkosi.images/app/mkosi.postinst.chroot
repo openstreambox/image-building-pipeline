@@ -66,6 +66,11 @@ libmbim-glib4 libmbim-proxy libmbim-utils \
 libqmi-glib5 libqmi-proxy libqmi-utils \
  libqrtr-glib0 ceralive-modem-support ceralive-apt-credentials \
 network-manager libnm0 wpasupplicant"
+# The reviewed Debian rebuilds among RUNTIME_APP_PKGS. The app layer owns them only where it
+# installed them (app_lock_exclusions); elsewhere they are the runtime layer's Debian packages.
+DEBIAN_REBUILD_APP_PKGS="network-manager libnm0 wpasupplicant"
+# Packages install_first_party_apps installed from staging.
+APP_INSTALLED_PKGS=""
 
 # Binaries a sysext-class .deb MUST deliver — asserted after install so a broken or
 # wrongly-pruned .deb fails loudly instead of shipping an app that cannot encode/bond
@@ -229,6 +234,7 @@ install_first_party_apps() {
   fi
 
   assert_sysext_binaries "${installed_pkgs[@]}"
+  APP_INSTALLED_PKGS="${installed_pkgs[*]}"
 
   if [[ " ${installed_pkgs[*]} " == *" ceralive-device "* ]]; then
     [[ -f /etc/systemd/system/ceralive.service ]] \
@@ -237,6 +243,21 @@ install_first_party_apps() {
     log "enabled ceralive.service for multi-user boot"
     keep_ceraui_workdir_helpers
   fi
+}
+
+# app_lock_exclusions: the package names the app layer owns, one per line, for
+# packages-lock-capture.sh, which records their installed versions without comparing an
+# earlier layer's receipt. A reviewed Debian rebuild name counts only where this layer
+# installed the rebuild: on an architecture without one (amd64) the runtime layer's Debian
+# package stays, and its receipt is still checked against the Debian index.
+app_lock_exclusions() {
+  local name
+  for name in ${SYSEXT_APP_PKGS} ${APPFS_APP_PKGS} ${RUNTIME_APP_PKGS}; do
+    if [[ " ${DEBIAN_REBUILD_APP_PKGS} " == *" ${name} "* && " ${APP_INSTALLED_PKGS} " != *" ${name} "* ]]; then
+      continue
+    fi
+    printf '%s\n' "${name}"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -583,7 +604,9 @@ main() {
   # Staging hygiene: the staging tree must NEVER ship in the final image. Stage 3
   # consumes it (local .deb install above) BEFORE removing it.
   rm -rf "${FIRST_PARTY_DIR}"
-  bash "${SRCDIR:?}/runtime/packages-lock-capture.sh" app ${SYSEXT_APP_PKGS} ${APPFS_APP_PKGS} ${RUNTIME_APP_PKGS}
+  local -a lock_exclusions=()
+  mapfile -t lock_exclusions < <(app_lock_exclusions)
+  bash "${SRCDIR:?}/runtime/packages-lock-capture.sh" app "${lock_exclusions[@]}"
   finalize_image_apt_source
   clean_package_download_metadata
   prune_final_image_payload

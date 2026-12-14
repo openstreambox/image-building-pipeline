@@ -119,6 +119,9 @@ FIRST_PARTY_LOCAL_SHA256_FILE="${FIRST_PARTY_LOCAL_SHA256_FILE:-${HERE}/../manif
 # Debian packages replaced by a reviewed downstream rebuild (NetworkManager and wpa_supplicant
 # on arm64). They come only through --first-party-local-debs; see the manifest header.
 DEBIAN_REBUILD_DEBS_FILE="${DEBIAN_REBUILD_DEBS_FILE:-${HERE}/../manifests/debian-rebuild-debs.txt}"
+# arch:package for each rebuild the image depends on. Fixed here, apart from the manifest, so
+# a row dropped together with its deb, or a missing manifest, fails instead of shipping stock.
+DEBIAN_REBUILD_REQUIRED="${DEBIAN_REBUILD_REQUIRED-arm64:network-manager arm64:libnm0 arm64:wpasupplicant}"
 # RK3588 HW-accel userspace (Mali blob, MPP, RGA, gst-rockchip, multimedia-config)
 # is NOT in the Armbian pool; it is pinned to exact upstream release-asset URLs and
 # verified by SHA-256. package<TAB-or-space>filename<...>sha256<...>url per line.

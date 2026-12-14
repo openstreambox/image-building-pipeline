@@ -30,6 +30,9 @@ export TEST_PINS="${WORK}/pins" TEST_OVERRIDE="${WORK}/overrides" TEST_ROOT="${W
 # directory; the cases that are not about it run without rebuild rows.
 : >"${WORK}/no-debian-rebuilds"
 export DEBIAN_REBUILD_DEBS_FILE="${WORK}/no-debian-rebuilds"
+# The required rebuild names (lib/fetch-debs.sh) are fixed to the shipped manifest's; these cases
+# require none, and the rebuild cases below name their own fixture packages.
+export DEBIAN_REBUILD_REQUIRED=""
 printf 'ceralive-device=1.0\nceralive-modem-support=1.0\n' >"${TEST_PINS}"
 export APT_GPG_PUBLIC_B64
 APT_GPG_PUBLIC_B64="$(printf key | base64 -w0)"
@@ -379,13 +382,13 @@ dpkg-deb -b "${WORK}/package" "${DR}/src/nm-other.deb" >/dev/null
 printf '# package  version  arch  sha256\nnetwork-manager  1.0-1+r.1  arm64  %s\nwpasupplicant  2:1.0-1+r.1  arm64  %s\n' \
   "$(sha256sum "${DR}/src/nm.deb" | cut -d' ' -f1)" "$(sha256sum "${DR}/src/wpa.deb" | cut -d' ' -f1)" >"${DR}/manifest.good"
 cp "${DR}/manifest.good" "${DR}/manifest"
-export TEST_DR_MANIFEST="${DR}/manifest"
+export TEST_DR_MANIFEST="${DR}/manifest" TEST_DR_REQUIRED="arm64:network-manager arm64:wpasupplicant"
 debian_rebuild_case() {
   local name="$1" arch="$2" dest="${DR}/run-$1" deb; shift 2
   rm -rf "${DR}/in" "${dest}" && mkdir -p "${DR}/in" "${dest}/debs"
   for deb in "$@"; do cp "${DR}/src/${deb}" "${DR}/in/${deb}"; done
   env DEST="${dest}" ARCH="${arch}" CERALIVE_DEBCACHE=0 CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${DR}/in" \
-    DEBIAN_REBUILD_DEBS_FILE="${TEST_DR_MANIFEST}" bash -c '
+    DEBIAN_REBUILD_DEBS_FILE="${TEST_DR_MANIFEST}" DEBIAN_REBUILD_REQUIRED="${TEST_DR_REQUIRED}" bash -c '
     source "$1"
     FIRST_PARTY_APT_PKGS=(ceralive-device)
     FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_PINS"
@@ -444,8 +447,30 @@ dr_reject rebuild-malformed 'unreadable reviewed Debian rebuild manifest' arm64 
 { cat "${DR}/manifest.good"; grep -v '^#' "${DR}/manifest.good" | head -1; } >"${DR}/manifest"
 dr_reject rebuild-duplicate 'unreadable reviewed Debian rebuild manifest' arm64 device.deb nm.deb wpa.deb
 cp "${DR}/manifest.good" "${DR}/manifest"
+# A required name never depends on the manifest listing it: dropping its row together with its
+# deb, or losing the whole manifest, must not leave the stock Debian package in the image.
+grep -v '^wpasupplicant ' "${DR}/manifest.good" >"${DR}/manifest"
+dr_reject rebuild-row-and-deb-missing 'has no row for required rebuild wpasupplicant (arm64)' arm64 device.deb nm.deb
+TEST_DR_MANIFEST="${DR}/absent-manifest"
+dr_reject rebuild-manifest-absent 'reviewed Debian rebuild manifest is missing' arm64 device.deb nm.deb wpa.deb
+TEST_DR_MANIFEST="${DR}/manifest"
+# Required names are per architecture: amd64 requires none even with the arm64 set in force.
+cp "${DR}/manifest.good" "${DR}/manifest"
+if debian_rebuild_case amd64-required-arm64 amd64 device-amd64.deb; then
+  ok 'the arm64 required set requires nothing on amd64'
+else
+  bad "amd64 refused under the arm64 required set: $(<"${DR}/amd64-required-arm64.log")"
+fi
+# The shipped required set is the three image packages on arm64 and nothing else.
+shipped_required="$(env -u DEBIAN_REBUILD_REQUIRED bash -c 'source "$1"; printf "%s" "${DEBIAN_REBUILD_REQUIRED}"' \
+  _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
+if [[ "${shipped_required}" == 'arm64:network-manager arm64:libnm0 arm64:wpasupplicant' ]]; then
+  ok 'the shipped required rebuild set is network-manager, libnm0 and wpasupplicant on arm64'
+else
+  bad "shipped required rebuild set: ${shipped_required}"
+fi
 # The shipped manifest parses, for arm64, to exactly the three image packages.
-real="$(env DEBIAN_REBUILD_DEBS_FILE="${ROOT}/manifests/debian-rebuild-debs.txt" ARCH=arm64 DEST="${WORK}/real-manifest" \
+real="$(env -u DEBIAN_REBUILD_REQUIRED DEBIAN_REBUILD_DEBS_FILE="${ROOT}/manifests/debian-rebuild-debs.txt" ARCH=arm64 DEST="${WORK}/real-manifest" \
   bash -c 'source "$1"; debian_rebuild_rows | cut -f1,2 | sort | tr "\t\n" "= "' _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
 if [[ "${real}" == 'libnm0=1.52.1-1+ceralive.1 network-manager=1.52.1-1+ceralive.1 wpasupplicant=2:2.10-24+deb13u1+ceralive.1 ' ]]; then
   ok 'the shipped manifest parses to network-manager, libnm0 and wpasupplicant on arm64'

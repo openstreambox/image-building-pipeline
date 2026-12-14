@@ -667,6 +667,13 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
     # Never a first-party name: those are fetched from apt.ceralive.tv and origin-pinned there.
     ! grep -qx "$pkg" "$PIPELINE_DIR/manifests/first-party-apt-names.txt"
   done
+  # The fixed pin is the default image's. The receipt names the single image apt source, which
+  # replaces the local override pin (runtime/image-apt-source.sh), as the exception.
+  local section
+  section="$(awk '/^## /{f = /Debian rebuild/} f' "$PIPELINE_DIR/docs/first-party-pin-currency.md")"
+  grep -q 'ceralive-local-override' "$PIPELINE_DIR/mkosi/runtime/image-apt-source.sh"
+  [[ "$section" == *'CERALIVE_IMAGE_APT_SOURCE=1'* && "$section" == *'image-apt-source.sh'* ]] \
+    || { echo "the rebuild receipt does not qualify the fixed pin with the single image apt source"; false; }
 }
 
 @test "modem closure: the app postinst classifies all nine as RUNTIME_APP_PKGS (never sysext/appfs)" {
