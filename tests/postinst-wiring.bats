@@ -644,6 +644,31 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   [ "$(awk -v f="srtla_4.2.0+osb2_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
 }
 
+@test "reviewed Debian rebuilds: arm64 NetworkManager and wpa_supplicant are pinned, staged and installed by the app layer" {
+  local manifest="$PIPELINE_DIR/manifests/debian-rebuild-debs.txt"
+  local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+  local partition="$PIPELINE_DIR/lib/stages/partition.sh"
+  local runtime_line names pkg
+  # Debian trixie 1.52.1-1 and 2:2.10-24 plus the roaming patches, built from the same
+  # source packages. Not on apt.ceralive.tv: a build supplies them through --first-party-local-debs.
+  [ "$(awk '$1 !~ /^#/ && NF' "$manifest" | wc -l)" -eq 3 ]
+  [ "$(awk '$1 !~ /^#/ && NF && !(NF == 4 && $3 == "arm64" && $4 ~ /^[0-9a-f]{64}$/)' "$manifest" | wc -l)" -eq 0 ]
+  [ "$(awk '$1=="network-manager"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
+  [ "$(awk '$1=="libnm0"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
+  [ "$(awk '$1=="wpasupplicant"{print $2}' "$manifest")" = "2:2.10-24+ceralive.1" ]
+  # The stock packages they replace stay in shared.list; the app layer upgrades them in place.
+  grep -qE '^network-manager( |$)' "$PIPELINE_DIR/manifests/packages/shared.list"
+  grep -qE '^wpasupplicant( |$)' "$PIPELINE_DIR/manifests/packages/shared.list"
+  runtime_line="$(awk '/^RUNTIME_APP_PKGS=/{f=1} f{printf "%s ", $0} f&&!/\\$/{exit}' "$app")"
+  names="$(awk -F'"' '/local firstparty_names=/ { print $2; exit }' "$partition")"
+  for pkg in network-manager libnm0 wpasupplicant; do
+    [[ "$runtime_line" == *" $pkg "* || "$runtime_line" == *" $pkg\""* ]] || { echo "$pkg not in RUNTIME_APP_PKGS"; false; }
+    [[ "$names" == *" $pkg "* ]] || { echo "$pkg not staged by partition.sh"; false; }
+    # Never a first-party name: those are fetched from apt.ceralive.tv and origin-pinned there.
+    ! grep -qx "$pkg" "$PIPELINE_DIR/manifests/first-party-apt-names.txt"
+  done
+}
+
 @test "modem closure: the app postinst classifies all nine as RUNTIME_APP_PKGS (never sysext/appfs)" {
   local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
   local runtime_line sysext_line appfs_line pkg

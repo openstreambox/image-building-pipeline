@@ -6,6 +6,14 @@ fetch_lock_sidecar() {
   local bsp_index="${_BSP_APT_INDEX:-${_PKG_INDEX:-}}"
   local firstparty_index="${_FIRST_PARTY_INDEX:-}"
   [[ -n "$firstparty_index" ]] || firstparty_index="$(debcache_apt_index "${DEST}/debs/.apt-state-firstparty")"
+  local rebuilds=""
+  # Reviewed Debian rebuilds are staged only by first_party_local_overrides (firstparty.sh).
+  # Without it nothing staged one, and a stray rebuild falls through to the Debian index
+  # lookup below, which refuses its version.
+  if declare -F debian_rebuild_rows >/dev/null; then
+    rebuilds="$(debian_rebuild_rows)" || die "unreadable reviewed Debian rebuild manifest: ${DEBIAN_REBUILD_DEBS_FILE}"
+    rebuilds="$(cut -f1 <<<"$rebuilds")"
+  fi
   mkdir -p "$(dirname "$target")"
   : >"$target"
   shopt -s nullglob
@@ -28,7 +36,7 @@ fetch_lock_sidecar() {
     elif [[ -n "$record" ]]; then
       IFS=$'\t' read -r filename digest _url <<<"$record"
       origin=userspace-pin
-    elif [[ " ${FIRST_PARTY_APT_PKGS[*]} " == *" $name "* ]]; then
+    elif [[ " ${FIRST_PARTY_APT_PKGS[*]} " == *" $name "* || $'\n'"${rebuilds}"$'\n' == *$'\n'"$name"$'\n'* ]]; then
       record="$(python3 - "${DEST}/first-party-local-override.json" "$name" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as source:
@@ -39,6 +47,9 @@ if matches:
     print(row["filename"], row["sha256"], row["version"], row["arch"], sep="\t")
 PY
 )" || die "invalid first-party local override manifest for $name"
+      # A reviewed Debian rebuild exists only as a local override (debian_rebuild_rows).
+      [[ -n "$record" || $'\n'"${rebuilds}"$'\n' != *$'\n'"$name"$'\n'* ]] \
+        || die "reviewed Debian rebuild $name=$version/$arch staged without a local override record"
       if [[ -n "$record" ]]; then
         IFS=$'\t' read -r filename digest resolved override_arch <<<"$record"
         [[ "$override_arch" == "$arch" ]] || die "first-party local override architecture mismatch for $name=$version/$arch"

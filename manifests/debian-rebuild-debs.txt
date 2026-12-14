@@ -1,0 +1,15 @@
+# Debian packages the image replaces with a reviewed downstream rebuild of the same
+# Debian source (lib/fetch/firstparty.sh, debian_rebuild_rows). apt.ceralive.tv does
+# not carry them and they are never fetched: a build that gives --first-party-local-debs
+# must supply exactly these bytes for its architecture, and any other version or bytes
+# of these names are refused. An architecture with no row keeps the Debian package.
+# The app layer installs them in its local dpkg transaction (RUNTIME_APP_PKGS), which
+# upgrades the Debian package the runtime layer installed from shared.list.
+#
+# NetworkManager 1.52.1-1 and wpa 2:2.10-24 (Debian trixie) plus the roaming patches
+# from modem-stack branch osb/roaming-r0 (74e07fa); see docs/first-party-pin-currency.md.
+#
+# package  version  arch  sha256
+network-manager  1.52.1-1+ceralive.1  arm64  422fea1d679e98b70e7d43e1f5c5d993fc8789934bfefdab3d7324c860f84844
+libnm0  1.52.1-1+ceralive.1  arm64  49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce
+wpasupplicant  2:2.10-24+ceralive.1  arm64  76624fff6d6fca652835a4d613e8bbc27d43eef9fa474d41e5b1e4f10fe89f8a

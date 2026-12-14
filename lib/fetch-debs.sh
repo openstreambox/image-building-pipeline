@@ -116,6 +116,9 @@ ARMBIAN_APT_KEY_FINGERPRINTS=(
 BSP_DEB_VERSIONS_FILE="${BSP_DEB_VERSIONS_FILE:-${HERE}/../manifests/armbian-bsp-deb-versions.txt}"
 FIRST_PARTY_DEB_VERSIONS_FILE="${FIRST_PARTY_DEB_VERSIONS_FILE:-${HERE}/../manifests/first-party-deb-versions.txt}"
 FIRST_PARTY_LOCAL_SHA256_FILE="${FIRST_PARTY_LOCAL_SHA256_FILE:-${HERE}/../manifests/first-party-local-sha256.txt}"
+# Debian packages replaced by a reviewed downstream rebuild (NetworkManager and wpa_supplicant
+# on arm64). They come only through --first-party-local-debs; see the manifest header.
+DEBIAN_REBUILD_DEBS_FILE="${DEBIAN_REBUILD_DEBS_FILE:-${HERE}/../manifests/debian-rebuild-debs.txt}"
 # RK3588 HW-accel userspace (Mali blob, MPP, RGA, gst-rockchip, multimedia-config)
 # is NOT in the Armbian pool; it is pinned to exact upstream release-asset URLs and
 # verified by SHA-256. package<TAB-or-space>filename<...>sha256<...>url per line.

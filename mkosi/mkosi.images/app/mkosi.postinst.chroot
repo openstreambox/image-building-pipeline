@@ -56,12 +56,16 @@ APPFS_APP_PKGS="ceralive-device"
 # forked SRT ABI; the nine ModemManager 1.24 closure packages and their
 # Architecture: all support companion are the CeraLive cellular stack — they
 # UPGRADE the Debian modem packages the runtime layer pulled via shared.list
-# dependencies, in the same local dpkg transaction.
+# dependencies, in the same local dpkg transaction. network-manager, libnm0 and
+# wpasupplicant are staged only on architectures with a reviewed Debian rebuild
+# (manifests/debian-rebuild-debs.txt) and upgrade the shared.list packages the
+# same way; elsewhere the Debian packages stay.
 RUNTIME_APP_PKGS="libsrt1.5-ceralive \
 modemmanager libmm-glib0 \
 libmbim-glib4 libmbim-proxy libmbim-utils \
 libqmi-glib5 libqmi-proxy libqmi-utils \
- libqrtr-glib0 ceralive-modem-support ceralive-apt-credentials"
+ libqrtr-glib0 ceralive-modem-support ceralive-apt-credentials \
+network-manager libnm0 wpasupplicant"
 
 # Binaries a sysext-class .deb MUST deliver — asserted after install so a broken or
 # wrongly-pruned .deb fails loudly instead of shipping an app that cannot encode/bond
