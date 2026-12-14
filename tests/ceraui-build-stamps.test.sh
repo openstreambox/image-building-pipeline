@@ -15,7 +15,7 @@
 # next image's copy stays hidden, and the backend refuses every Live write from
 # the newer page until /data is fixed by hand.
 #
-# THE FIX. The app layer keeps both stamps in /usr/libexec/ceralive/ceraui-stamps/
+# THE FIX. The app layer keeps the stamps in /usr/libexec/ceralive/ceraui-stamps/
 # together with the ceralive-device version they came from
 # (keep_ceraui_build_stamps, non-fatal, old copies cleared, marker written
 # last). On every boot ceralive-migrate-data links /data/ceralive/{revision,version,build-id}
@@ -494,11 +494,19 @@ assert_linked "${D5}" D5
 D5b="${TMP}/d5b"; new_box "${D5b}"
 printf 'ceraui-build-3333\n' >"${D5b}/data/ceralive/build-id"
 printf '3333333\n' >"${D5b}/data/ceralive/revision"
+printf '2026.11.5\n' >"${D5b}/data/ceralive/version"
 pkg_sums "${D5b}" 5555555 2026.11.5
 run_block "${D5b}" STUB_DPKG_VERSION="${PKG5}"
 [[ ! -L "${D5b}/data/ceralive/build-id" && "$(reads_id "${D5b}")" == ceraui-build-3333 ]] \
   || fail "D5: a build-id was removed without an md5sums entry to compare: $(reads_id "${D5b}")"
-[[ "$(reads "${D5b}")" == '-|-' ]] || fail "D5: revision or version no longer follow the md5sums: $(reads "${D5b}")"
+[[ "$(reads "${D5b}")" == '-|2026.11.5' ]] || fail "D5: revision or version no longer follow the md5sums: $(reads "${D5b}")"
+# A build-id link left by a slot whose CeraUI ships one, booted on a slot whose
+# image kept none, dangles: the backend reads no build-id, so its check is off.
+D5c="${TMP}/d5c"; new_box "${D5c}"
+ln -s "${D5c}/${STAMPS_REL}/build-id" "${D5c}/data/ceralive/build-id"
+run_block "${D5c}" STUB_DPKG_VERSION="${PKG4}"
+[[ "$(reads_id "${D5c}")" == - ]] || fail "D5: a slot without a kept build-id reads $(reads_id "${D5c}")"
+assert_linked "${D5c}" D5c
 echo "ceraui-build-stamps: D5 a package without build-id changes nothing else OK"
 
 # D6: two slots on one /data, as in B8, followed for build-id.

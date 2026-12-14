@@ -445,14 +445,15 @@ prune_package_docs() {
 # ---------------------------------------------------------------------------
 CERAUI_BUILD_STAMPS=(revision version build-id)
 CERAUI_BUILD_STAMPS_DIR="/usr/libexec/ceralive/ceraui-stamps"
-# NON-FATAL, like the boot side: a failure costs the Versions label, not the
-# image. package-version is what lets the boot side link the copies, so the old
-# one goes first, then every old copy, and the new one is written last
-# (atomically) after this run's copies succeeded. Whatever a failure leaves has
-# no package-version, so at boot that slot only removes stale links. If an old
-# package-version cannot be removed, capture is skipped and it stays.
+# NON-FATAL, like the boot side: a failure costs the Versions label and the
+# backend's UI build check, not the image. package-version is what lets the boot
+# side link the copies, so the old one goes first, then every old copy, and the
+# new one is written last (atomically) after this run's copies succeeded.
+# Whatever a failure leaves has no package-version, so at boot that slot only
+# removes stale links. If an old package-version cannot be removed, capture is
+# skipped and it stays.
 drop_ceraui_build_stamps() { # $1=dir $2=reason
-  log "WARN: $2; the Versions row will show the dpkg version"
+  log "WARN: $2; the Versions row will show the dpkg version and the UI build check is off"
   rm -rf -- "$1" 2>/dev/null || log "WARN: could not remove $1; it has no package-version, so it is never linked"
 }
 keep_ceraui_build_stamps() {

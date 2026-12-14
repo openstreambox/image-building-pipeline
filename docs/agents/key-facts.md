@@ -4397,7 +4397,9 @@ still show an older stamp. With that metadata present, the row shows the
 installed build or falls back to the dpkg version. The boot side is non-fatal.
 Limit: rolling back to an image without this change leaves the links dangling
 there (its seed loop keeps an existing link), and CeraUI falls back to the dpkg
-version.
+version. The same holds for `build-id` after rolling back to an image without
+the `build-id` handling, or to one whose `ceralive-device` ships none: the link
+dangles, the backend reads no build-id, and its UI build check is off.
 Offline guard: `tests/ceraui-build-stamps.test.sh`.
 
 **Seven stock units must be MASKED (never merely disabled) — wait-online is not
