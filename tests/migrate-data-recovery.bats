@@ -147,28 +147,94 @@ limited_migrate() { migrate "$box" "$shared" write_limited; }
   [ "$(cat "$shared/ceralive/config.json")" = other ]
 }
 
-@test "the migrated legacy config becomes root's and keeps its mode" {
-  printf '{"password":"x"}\n' >"$box/etc/ceralive/config.json"
-  chmod 0644 "$box/etc/ceralive/config.json"
-  migrate "$box" "$shared"
-  [ "$(cat "$box/chown.log")" = "-h 0:0 $shared/ceralive/config.json" ]
-  [ "$(stat -c %a "$shared/ceralive/config.json")" = 644 ]
-  [ ! -e "$box/etc/ceralive/config.json" ]
+# Ownership needs a second user id, which the fixtures above do not have. This
+# runs a function as root inside its own directory, in a namespace where the host
+# can map a range of ids and through sudo otherwise.
+as_root() { # function
+  local dir="$BATS_TEST_TMPDIR/rooted" run=()
+  if [ "$(id -u)" = 0 ]; then run=(env)
+  elif unshare --map-root-user --map-auto true 2>/dev/null; then run=(unshare --map-root-user --map-auto)
+  elif sudo -n true 2>/dev/null; then run=(sudo -n)
+  elif [ "${CERALIVE_RUN_SSH_GUARD_NAMESPACE_CONTRACT:-}" = required ]; then
+    echo "the ownership runs need root or a mapped range of user ids" >&2; return 1
+  else skip "needs root or a mapped range of user ids"
+  fi
+  "${run[@]}" bash -c "$(declare -f migrate "$1")
+    set -euo pipefail
+    PIPELINE_DIR='$PIPELINE_DIR' dir='$dir'
+    trap 'rm -rf \"\$dir\"' EXIT
+    src=\$dir/box/etc/ceralive/config.json dest=\$dir/data/ceralive/config.json
+    mkdir -p \"\$dir/box/etc/ceralive\" \"\$dir/box/opt/ceralive\"
+    printf '{\"password\":\"x\"}\n' >\"\$src\"
+    chown 1000:1000 \"\$src\"; chmod 0644 \"\$src\"
+    $1"
 }
 
-@test "a saved config on /data is never migrated or chowned again" {
+@test "the migrated legacy config is root's and keeps its mode" {
+  owned_by_root() {
+    migrate "$dir/box" "$dir/data"
+    [ "$(stat -c '%u:%g %a' "$dest")" = '0:0 644' ]
+    [ "$(cat "$dest")" = '{"password":"x"}' ]
+    [ ! -e "$src" ]
+  }
+  as_root owned_by_root
+}
+
+@test "a reset right after the legacy config is published leaves it root's" {
+  cut_at_publication() {
+    # Stop the script the moment the file has its final name.
+    rsync() {
+      command rsync "$@" || return $?
+      if [ -e "$DATA/ceralive/config.json" ]; then kill -KILL "$$"; fi
+    }
+    export -f rsync
+    local rc=0
+    migrate "$dir/box" "$dir/data" || rc=$?
+    [ "$rc" -eq 137 ]
+    [ -e "$src" ]
+    [ -e "$dest" ]
+    unset -f rsync
+    # The next boot finds the destination and leaves it alone.
+    migrate "$dir/box" "$dir/data"
+    local now; now="$(stat -c '%u:%g %a' "$dest")"
+    [ "$now" = '0:0 644' ] || { echo "owner and mode after the retry: $now"; return 1; }
+    [ "$(cat "$dest")" = '{"password":"x"}' ]
+  }
+  as_root cut_at_publication
+}
+
+@test "the retry without ACLs and xattrs publishes the legacy config as root's too" {
+  without_acls() {
+    rsync() {
+      if [[ "$1" == *A* ]]; then return 23; fi
+      command rsync "$@"
+    }
+    export -f rsync
+    migrate "$dir/box" "$dir/data"
+    [ "$(stat -c '%u:%g %a' "$dest")" = '0:0 644' ]
+    [ ! -e "$src" ]
+  }
+  as_root without_acls
+}
+
+@test "a saved config or link on /data is never replaced by the legacy config" {
   mkdir -p "$shared/ceralive"
   printf 'saved\n' >"$shared/ceralive/config.json"
   printf 'legacy\n' >"$box/etc/ceralive/config.json"
   migrate "$box" "$shared"
-  [ ! -e "$box/chown.log" ]
   [ "$(cat "$shared/ceralive/config.json")" = saved ]
+  rm "$shared/ceralive/config.json"
+  ln -s absent "$shared/ceralive/config.json"
+  migrate "$box" "$shared"
+  [ "$(readlink "$shared/ceralive/config.json")" = absent ]
+  [ "$(cat "$box/etc/ceralive/config.json")" = legacy ]
 }
 
-@test "a failed chown of the migrated config still finishes the migration" {
+@test "a chown that fails cannot stop the migration of the legacy config" {
+  chown() { return 1; }
+  export -f chown
   printf 'legacy\n' >"$box/etc/ceralive/config.json"
-  MIGRATE_CHOWN_RC=1 migrate "$box" "$shared"
-  grep -q 'WARN: could not give .*config.json to root' "$box/migrate.log"
+  migrate "$box" "$shared"
   [ "$(cat "$shared/ceralive/config.json")" = legacy ]
   [ ! -e "$box/etc/ceralive/config.json" ]
 }
