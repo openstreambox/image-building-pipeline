@@ -28,7 +28,7 @@ wifi.powersave=2" ]
 }
 
 @test "wifi powersave: set in exactly one place" {
-  [ "$(grep -c '^wifi\.powersave=' "$CONF")" -eq 1 ]
+  [ "$(grep -cE '^[[:space:]]*wifi\.powersave[[:space:]]*=' "$CONF")" -eq 1 ]
 }
 
 @test "wifi powersave: the wired link-local default keeps its own section" {

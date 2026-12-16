@@ -145,12 +145,14 @@ wifi.scan-rand-mac-address=yes
 match-device=interface-name:eth0
 ipv4.link-local=3
 
-# Wi-Fi power saving off. The kernel turns it on for every client radio, and the
-# drivers here all honour it. The access point then holds packets for the box
-# until the radio next wakes: round trips to an idle box take 50 to 200 ms
-# instead of about 1 ms. On a bonded uplink that delays the receiver's answers,
-# so the sender moves traffic off a good Wi-Fi link; on a box that relays for
-# another one it delays the stream itself. A profile that sets
+# Wi-Fi power saving off. The kernel turns it on by default for client radios,
+# and the drivers measured (rtw88, rtw89, mt7921u, mt7925u) honour it. The access
+# point then holds packets for the box until the radio next wakes: round trips to
+# an idle box take 50 to 200 ms instead of about 1 ms. On a bonded uplink that
+# delays the receiver's answers, so the sender moves traffic off a good Wi-Fi
+# link; on a box that relays for another one it delays the stream itself. The
+# match covers every Wi-Fi device, but the kernel applies the setting in client
+# mode only, so a hotspot does not change. A profile that sets
 # 802-11-wireless.powersave keeps its own value.
 [connection-wifi-powersave]
 match-device=type:wifi
