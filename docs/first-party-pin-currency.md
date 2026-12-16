@@ -397,11 +397,15 @@ the network and AKM (CVE-2026-78807).
 - **Tests at that source:** the modem-stack package contract upgrades stock to these
   debs and passes on arm64. Its daemon smoke cannot start NetworkManager under
   qemu-user (a netlink platform assertion), so the daemons were checked on hardware.
-  That check ran with the previous wpa rebuild, on `2:2.10-24+deb13u1`, which carries the
-  same patch series. On a ROCK 5B+ running an earlier image, those three debs installed
-  over stock and restored to stock exactly. Two BSSID moves through `Reapply`, from channel 1 to
-  channel 11 and back, kept the connection: the same active connection and address,
-  with ARP probes every 100 ms answered again after 0.8 s and 2.9 s.
+  On an arm64 board these debs installed over stock by way of the previous wpa rebuild
+  (`2:2.10-24+deb13u1+ceralive.1`, the same patch series). Conffiles stayed unchanged and
+  `dpkg -V` was clean. The hotspot served a client, a Wi-Fi uplink on a second adapter
+  worked, and the board restored to stock exactly.
+- **BSSID moves on hardware:** 49 moves through `Reapply` between channel 1 and channel 11,
+  with ARP probes every 100 ms. With this rebuild 24 of 26 kept the connection, with the
+  previous one 22 of 23, so this sample shows no difference between the two. In a series
+  that alternated them, the median gap was 1.8 s and 2.3 s. The three lost moves all
+  went to the same access point adapter, where authentication or association timed out.
 - **Ordering:** `1.52.1-1` < `1.52.1-1+ceralive.1` < `1.52.1-2` and
   `2:2.10-24+deb13u2` < `2:2.10-24+deb13u2+ceralive.1` < `2:2.10-24+deb13u3`, so a
   later Debian upload outranks this rebuild. In the default image the app layer's
