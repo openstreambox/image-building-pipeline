@@ -153,6 +153,7 @@ tests/kernel-freeze-guardrails.test.sh	shell	integration	default-shell	holds plu
 tests/edge-test-variant.test.sh	shell	unit	default-shell	edge-test sibling-variant inheritance, ordered defconfig fragments, and the release refusal for a debug kernel
 tests/firmware-prune.test.sh	shell	unit	default-shell	firmware is pruned only where an installed-module sweep proves no consumer
 tests/firmware-closure-gate.test.sh	shell	unit	default-shell	final rootfs CLI and source-stage firmware closure, complete inventories, exceptions and rootfs-contained symlinks
+tests/firmware_receipt_parity_test.py	tool	unit	invoked-by-suite	firmware receipt parity checked by image-route.bats
 tests/full-firmware-bluetooth-closure.test.sh	shell	unit	default-shell	Bluetooth static/runtime closure, closed hardware gaps and prune mutation proof
 tests/slot-reserve.test.sh	shell	unit	default-shell	populated ext4 bavail and inode floors, exact boundary and reserved-block mutations
 tests/mpp-dev-runtime-contract.test.sh	shell	unit	default-shell	the librockchip-mpp-dev REMOVE verdict stays removed
