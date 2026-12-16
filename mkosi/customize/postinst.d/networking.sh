@@ -144,6 +144,17 @@ wifi.scan-rand-mac-address=yes
 [connection-eth0-llv4]
 match-device=interface-name:eth0
 ipv4.link-local=3
+
+# Wi-Fi power saving off. The kernel turns it on for every client radio, and the
+# drivers here all honour it. The access point then holds packets for the box
+# until the radio next wakes: round trips to an idle box take 50 to 200 ms
+# instead of about 1 ms. On a bonded uplink that delays the receiver's answers,
+# so the sender moves traffic off a good Wi-Fi link; on a box that relays for
+# another one it delays the stream itself. A profile that sets
+# 802-11-wireless.powersave keeps its own value.
+[connection-wifi-powersave]
+match-device=type:wifi
+wifi.powersave=2
 EOF
 
   # dns=systemd-resolved above makes NetworkManager DELEGATE DNS to resolved (it
