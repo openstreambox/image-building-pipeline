@@ -106,7 +106,7 @@ is reachable:
 | Service | What it does | Source |
 |---------|-------------|--------|
 | `ceralive-hostname.service` | Claims the device's selected `.local` name with Avahi | `mkosi/customize/postinst.d/hostname.sh` |
-| `ceralive-ssh-firstboot.service` | Regenerates per-device SSH host keys, disables root password login, arms forced password change | `mkosi/runtime/ceralive-ssh-firstboot.sh` |
+| `ceralive-ssh-firstboot.service` | Regenerates per-device SSH host keys, disables root password login, puts the default user's password entry from the backend's settings onto the booted slot (locked until the backend sets one when the settings hold none), marks the password expired once per card (cleared by the backend's first password) | `mkosi/runtime/ceralive-ssh-firstboot.sh` |
 | `ceralive-tls-firstboot.service` | Keeps a per-device self-signed TLS cert aligned with the committed hostname | `mkosi/runtime/ceralive-tls-firstboot.sh` |
 | `ceralive-provision.service` | Evaluates whether to start the WiFi provisioning portal | `mkosi/runtime/ceralive-provision.sh` |
 | `ceralive.service` | Starts the CeraUI backend (binds port 80) | CeraUI `.deb` |
@@ -288,15 +288,19 @@ until you set a password. The intended first-access paths are:
 
 Source: `ceralive-ssh-firstboot.sh` lines 56-64 (hardening drop-in).
 
-### 5.3 Forced password change
+### 5.3 The password-expired mark
 
-On the very first boot, `ceralive-ssh-firstboot.service` runs `chage -d 0
-ceralive` exactly once (flag-guarded at `/data/ceralive/ssh/ssh-firstboot.done`).
-This marks the account's password as expired. The moment you set any password
-via console or out-of-band provisioning, the system immediately prompts you to
-choose a new one.
+On the very first boot, while the account is still locked,
+`ceralive-ssh-firstboot.service` runs `chage -d 0 ceralive`, at most once per
+card (flag-guarded at `/data/ceralive/ssh/ssh-firstboot.done`). This marks the
+account's password as expired. Setting a password clears the
+mark. The backend sets the account's password at its first start (a random one
+made on the device, shown to the signed-in owner in the web interface's SSH
+dialog), and the guard is ordered before the backend, so the mark is always set
+first and cleared by that step. The first login with the shown password asks
+for no new password.
 
-Source: `ceralive-ssh-firstboot.sh` lines 171-184.
+Source: `ceralive-ssh-firstboot.sh`, the block headed "(3) Force default-user password change at first login".
 
 ### 5.4 SSH host key fingerprint
 
