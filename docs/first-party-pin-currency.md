@@ -359,26 +359,30 @@ installation and hardware were not checked for this combined pin change.
 ## Reviewed Debian rebuilds: NetworkManager and wpa_supplicant +ceralive.1 (2026-12-14)
 
 On arm64 the image now carries `network-manager` and `libnm0` `1.52.1-1+ceralive.1`
-and `wpasupplicant` `2:2.10-24+deb13u1+ceralive.1` in place of trixie's `1.52.1-1` and
+and `wpasupplicant` `2:2.10-24+deb13u2+ceralive.1` in place of trixie's `1.52.1-1` and
 `2:2.10-24`. They let NetworkManager's `Reapply` change the BSSID of an active Wi-Fi
 station and move it to that BSS without dropping the connection. CeraUI's Wi-Fi roaming
 `steer` level is the only caller, and it is off by default. These packages have no flag
 of their own. Stock `Reapply` behaves as before for every caller that does not change
 `bssid`. amd64 keeps Debian's packages.
 
-The wpa rebuild sits on trixie-security's `2:2.10-24+deb13u1`, which the image's Debian
-snapshot does not have yet. So the image also gets that update's two fixes:
-`wpa_config_write` no longer follows symlinks (TEMP-1148985 in the Debian security
-tracker), and the PMKSA cache lookup checks the network and AKM (CVE-2026-78807).
+The wpa rebuild sits on trixie-security's `2:2.10-24+deb13u2` (DSA-6715-1, 2026-12-12),
+which the image's Debian snapshot does not have yet. So the image also gets the fixes of
+both security updates. From `deb13u2`: in AP mode, DPP GAS requests are discarded when
+there is no global DPP context (CVE-2026-149800), and two corrections to the EAP-FAST PAC
+file path check (Debian bug 1157058). From `deb13u1`: `wpa_config_write` no longer follows
+symlinks (TEMP-1148985 in the Debian security tracker), and the PMKSA cache lookup checks
+the network and AKM (CVE-2026-78807).
 
 - **Source:** openstreambox/modem-stack `osb/roaming-r0`: NetworkManager at
   `74e07fa8652a1d629502a58098a501163739995c` and wpa at
-  `4eefeda14327114caed5c44e69f54a33780589cb`, on top of `osb/release/v1.4.0-osb1`.
+  `9c64e82991bbba248143f9d40db9a9d40f2935f5`, on top of `osb/release/v1.4.0-osb1`.
   It rebuilds Debian's own sources (pinned in `packaging/upstream-pins.yaml`: trixie's
-  NetworkManager `1.52.1-1` and trixie-security's wpa `2:2.10-24+deb13u1`)
+  NetworkManager `1.52.1-1` and trixie-security's wpa `2:2.10-24+deb13u2`)
   with four NetworkManager patches (`0001` to `0004`) and the wpa series `0020` to `0028`
   after Debian's patches. Built for arm64 with the modem-stack `build-stack.sh` path
-  against the Debian snapshot this image uses, `20261201T023649Z`.
+  against the Debian snapshot this image uses, `20261201T023649Z`. Two wpa builds from
+  that commit gave byte-identical debs.
 - **Not Debian packages and not first-party apps:** they are listed in
   `manifests/debian-rebuild-debs.txt` (package, version, architecture, sha256), not in
   `FIRST_PARTY_APT_PKGS`, and are never fetched. A build supplies them with
@@ -386,19 +390,24 @@ tracker), and the PMKSA cache lookup checks the network and AKM (CVE-2026-78807)
   bytes and fails if one is missing for the target architecture. They lock with origin
   `first-party-local-override`, and the app layer installs and pins them as runtime
   packages (`RUNTIME_APP_PKGS`), the same way it installs `libmm-glib0`.
-- **Against stock** (wpa against `2:2.10-24+deb13u1`): the same file lists, conffiles
+- **Against stock** (wpa against `2:2.10-24+deb13u2`): the same file lists, conffiles
   with the same content, the same maintainer scripts and the same Depends, Breaks,
   Replaces and Provides, apart from the version. The upgrade from stock is a plain `dpkg -i`, with no
   `--allow-downgrades`.
 - **Tests at that source:** the modem-stack package contract upgrades stock to these
   debs and passes on arm64. Its daemon smoke cannot start NetworkManager under
   qemu-user (a netlink platform assertion), so the daemons were checked on hardware.
-  On a ROCK 5B+ running an earlier image, these three debs installed over stock and
-  restored to stock exactly. Two BSSID moves through `Reapply`, from channel 1 to
-  channel 11 and back, kept the connection: the same active connection and address,
-  with ARP probes every 100 ms answered again after 0.8 s and 2.9 s.
+  On an arm64 board these debs installed over stock by way of the previous wpa rebuild
+  (`2:2.10-24+deb13u1+ceralive.1`, the same patch series). Conffiles stayed unchanged and
+  `dpkg -V` was clean. The hotspot served a client, a Wi-Fi uplink on a second adapter
+  worked, and the board restored to stock exactly.
+- **BSSID moves on hardware:** 49 moves through `Reapply` between channel 1 and channel 11,
+  with ARP probes every 100 ms. With this rebuild 24 of 26 kept the connection, with the
+  previous one 22 of 23, so this sample shows no difference between the two. In a series
+  that alternated them, the median gap was 1.8 s and 2.3 s. The three lost moves all
+  went to the same access point adapter, where authentication or association timed out.
 - **Ordering:** `1.52.1-1` < `1.52.1-1+ceralive.1` < `1.52.1-2` and
-  `2:2.10-24+deb13u1` < `2:2.10-24+deb13u1+ceralive.1` < `2:2.10-24+deb13u2`, so a
+  `2:2.10-24+deb13u2` < `2:2.10-24+deb13u2+ceralive.1` < `2:2.10-24+deb13u3`, so a
   later Debian upload outranks this rebuild. In the default image the app layer's
   priority 1001 pin on the installed version still holds these exact bytes. A build with
   `CERALIVE_IMAGE_APT_SOURCE=1` replaces that pin with the single image apt source
@@ -411,7 +420,7 @@ tracker), and the PMKSA cache lookup checks the network and AKM (CVE-2026-78807)
 |---|---|
 | `network-manager_1.52.1-1+ceralive.1_arm64.deb` | `422fea1d679e98b70e7d43e1f5c5d993fc8789934bfefdab3d7324c860f84844` |
 | `libnm0_1.52.1-1+ceralive.1_arm64.deb` | `49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce` |
-| `wpasupplicant_2.10-24+deb13u1+ceralive.1_arm64.deb` | `d4a2531ff8684260026cb220cf0400082efbdf954ec5cf7817551bea9924fa96` |
+| `wpasupplicant_2.10-24+deb13u2+ceralive.1_arm64.deb` | `16011666873f1212579c155314e7310ff92fd49cfedae6949ffed908c1deb9dc` |
 
 ## Downstream srtla sender rebuild +osb2 (2026-11-30)
 
