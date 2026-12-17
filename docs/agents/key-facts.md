@@ -4375,6 +4375,17 @@ seeds the exact 0-byte-regular-file bug state, runs the real function, and prove
 the result is the stub symlink — resolves through it, is idempotent, and
 force-replaces a stale link). Wired into `run-tests`.
 
+**Wi-Fi power saving is off by default on client radios** [EXISTS]
+
+The same drop-in has a `[connection-wifi-powersave]` section (`match-device=type:wifi`,
+`wifi.powersave=2`). Nothing else in the image sets it, and the kernel turns it on
+by default for client radios (measured with rtw88, rtw89, mt7921u and mt7925u).
+With it on, the access point holds packets for the box until the radio wakes, so
+round trips to an idle box take 50 to 200 ms instead of about 1 ms. The match also
+covers a radio in hotspot mode, where the kernel does not apply the setting. A
+connection profile with its own `802-11-wireless.powersave` still wins. Check on a
+board with `iw dev <if> get power_save`. Offline guard: `tests/wifi-powersave.bats`.
+
 **CeraUI's `revision`/`version`/`build-id` stamps follow the booted slot** [EXISTS]
 
 CeraUI reads `revision` (its commit) and `version` (its CalVer) from
