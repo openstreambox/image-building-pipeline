@@ -356,6 +356,40 @@ the physical-device reconnect path is not qualified. The CeraUI PR pinning this
 sender in its own CI is separate. No image was built or flashed, and APT serving,
 installation and hardware were not checked for this combined pin change.
 
+## Modem lending service: moblink-lend (2026-12-17)
+
+On arm64 the image now carries `moblink-lend` `1.1.0+git202612170157.c5e6aec2`. It lends
+chosen modems as extra connections to a Moblink stream that runs on another device.
+CeraUI writes its settings and shows its state. amd64 does not get the package.
+
+It is off by default. The unit is enabled by the package, but it has
+`ConditionPathExists=/data/moblink-lend/settings` and the image does not bring that file.
+Without it only the path unit waits for the marker of the device's stream, and while that
+marker exists a small shell loop looks once a second whether it is the device's own stream
+or only traffic passed on for others. Only the own stream pauses lending.
+
+- **Source:** [openstreambox/moblink-rust-relay#11](https://github.com/openstreambox/moblink-rust-relay/pull/11)
+  at `c5e6aec2912cfce5d0a25e83334b8df95b4db313`. The binary is built with
+  `cargo build --locked --release --target aarch64-unknown-linux-musl --bin moblink-lend`,
+  stripped, and packed by `packaging/lend/build-deb.sh`, which takes the version and all
+  timestamps from the commit.
+- **Same rules as the reviewed rebuilds below, without a stock package behind it:** it is
+  listed in `manifests/debian-rebuild-debs.txt`, never fetched, and supplied with
+  `--first-party-local-debs`. The fetcher accepts only the listed version and bytes and
+  fails if the deb is missing on arm64. It locks with origin `first-party-local-override`,
+  and the app layer installs and pins it as a runtime package (`RUNTIME_APP_PKGS`).
+- **Contents:** one static binary, `moblink-lend.service`, the path and service unit that
+  pause lending while the device sends its own stream, a sysusers entry for the service's
+  own user, the license and an example settings file. It depends only on `systemd` and
+  `passwd`. The maintainer scripts call `systemctl` only on a running system.
+- **Tested:** this package on a ROCK 5B+ running an earlier image: installed, lending a 5G
+  modem to a test stream, paused and resumed by the marker, and purged. An earlier build of
+  the same service lent the modem to two streams at once. No image was built with it yet.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `moblink-lend_1.1.0+git202612170157.c5e6aec2_arm64.deb` | `448f39393c90a9e8ae2bfe3866fae52169492fa6ae811f78248c80d0c91cb6bc` |
+
 ## Reviewed Debian rebuilds: NetworkManager and wpa_supplicant +ceralive.1 (2026-12-14)
 
 On arm64 the image now carries `network-manager` and `libnm0` `1.52.1-1+ceralive.1`

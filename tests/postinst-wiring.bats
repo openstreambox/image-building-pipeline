@@ -651,7 +651,8 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   local runtime_line names pkg
   # Debian trixie 1.52.1-1 and trixie-security 2:2.10-24+deb13u2 plus the roaming patches, built from the same
   # source packages. Not on apt.ceralive.tv: a build supplies them through --first-party-local-debs.
-  [ "$(awk '$1 !~ /^#/ && NF' "$manifest" | wc -l)" -eq 3 ]
+  # Their three rows, plus moblink-lend (its own test below).
+  [ "$(awk '$1 !~ /^#/ && NF' "$manifest" | wc -l)" -eq 4 ]
   [ "$(awk '$1 !~ /^#/ && NF && !(NF == 4 && $3 == "arm64" && $4 ~ /^[0-9a-f]{64}$/)' "$manifest" | wc -l)" -eq 0 ]
   [ "$(awk '$1=="network-manager"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
   [ "$(awk '$1=="libnm0"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
@@ -674,6 +675,36 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   grep -q 'ceralive-local-override' "$PIPELINE_DIR/mkosi/runtime/image-apt-source.sh"
   [[ "$section" == *'CERALIVE_IMAGE_APT_SOURCE=1'* && "$section" == *'image-apt-source.sh'* ]] \
     || { echo "the rebuild receipt does not qualify the fixed pin with the single image apt source"; false; }
+}
+
+@test "moblink-lend: arm64 is pinned to one reviewed deb, staged and installed by the app layer, and nothing switches it on" {
+  local manifest="$PIPELINE_DIR/manifests/debian-rebuild-debs.txt"
+  local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+  local partition="$PIPELINE_DIR/lib/stages/partition.sh"
+  local runtime_line rebuild_line names version sha section
+  [ "$(awk '$1=="moblink-lend"' "$manifest" | wc -l)" -eq 1 ]
+  version="$(awk '$1=="moblink-lend" && $3=="arm64"{print $2}' "$manifest")"
+  sha="$(awk '$1=="moblink-lend" && $3=="arm64"{print $4}' "$manifest")"
+  [ "$version" = "1.1.0+git202612170157.c5e6aec2" ]
+  [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+  # The receipt names the same deb, so a pin bump cannot leave it behind.
+  section="$(awk '/^## /{f = /moblink-lend/} f' "$PIPELINE_DIR/docs/first-party-pin-currency.md")"
+  [[ "$section" == *"moblink-lend_${version}_arm64.deb"* && "$section" == *"$sha"* ]] \
+    || { echo "the moblink-lend receipt does not name the pinned deb"; false; }
+
+  runtime_line="$(awk '/^RUNTIME_APP_PKGS=/{f=1} f{printf "%s ", $0} f&&!/\\$/{exit}' "$app")"
+  [[ "$runtime_line" == *" moblink-lend\""* || "$runtime_line" == *" moblink-lend "* ]] || { echo "not in RUNTIME_APP_PKGS"; false; }
+  rebuild_line="$(grep -E '^DEBIAN_REBUILD_APP_PKGS=' "$app")"
+  [[ "$rebuild_line" == *" moblink-lend\""* || "$rebuild_line" == *" moblink-lend "* ]] || { echo "amd64 would claim a package it does not have"; false; }
+  names="$(awk -F'"' '/local firstparty_names=/ { print $2; exit }' "$partition")"
+  [[ "$names" == *" moblink-lend "* ]] || { echo "not staged by partition.sh"; false; }
+  # Not a first-party apt name and not a Debian one: the only way in is the reviewed deb.
+  ! grep -qx "moblink-lend" "$PIPELINE_DIR/manifests/first-party-apt-names.txt"
+  ! grep -rqE '^moblink-lend( |$)' "$PIPELINE_DIR/manifests/packages"
+  # Off by default: the service starts only once its settings file exists. The image must not
+  # bring that file, nor enable or start the units itself.
+  run grep -rnE 'moblink-lend(/|\.service|-pause|[[:space:]]+(on|setup))' "$PIPELINE_DIR/mkosi" "$PIPELINE_DIR/lib"
+  [ "$status" -eq 1 ] || { echo "the image touches the lending service: $output"; false; }
 }
 
 @test "modem closure: the app postinst classifies all nine as RUNTIME_APP_PKGS (never sysext/appfs)" {

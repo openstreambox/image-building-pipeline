@@ -125,7 +125,8 @@ echo "app-layer-modem-closure: PASS negative (unclassified deb fails the build)"
 # The app layer hands packages-lock-capture.sh the names it owns; capture skips their earlier
 # receipts. network-manager, libnm0 and wpasupplicant are the app layer's only where it staged
 # the reviewed rebuild (arm64). Elsewhere the runtime layer's Debian package stays, and its
-# receipt must still be checked against the Debian index.
+# receipt must still be checked against the Debian index. moblink-lend follows the same rule:
+# where it was not staged it is not installed at all, so nothing may claim it.
 run_exclusions() {
   local dir="$1"
   PATH="${STUB_BIN}:${PATH}" bash -c '
@@ -138,7 +139,7 @@ run_exclusions() {
     app_lock_exclusions
   ' 2>&1
 }
-REBUILDS=(network-manager libnm0 wpasupplicant)
+REBUILDS=(network-manager libnm0 wpasupplicant moblink-lend)
 NOREB_DIR="${RUN_DIR}/staging-no-rebuilds"
 stage_debs "${NOREB_DIR}" "${MODEM_CLOSURE[@]}"
 noreb_out="$(run_exclusions "${NOREB_DIR}")" \

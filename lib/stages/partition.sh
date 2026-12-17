@@ -78,9 +78,10 @@ stage_partition() {
   # companion (modem-stack v1.4.0). The fetcher stages all 15 into debs/; a name missing here fails the build as
   # "unclassified staged package" on a real (non-DRY_RUN) build. Guarded by
   # tests/firstparty-classification.test.sh. The reviewed Debian rebuilds
-  # (manifests/debian-rebuild-debs.txt: network-manager, libnm0, wpasupplicant) come
-  # in through the same local override and go to the same app-layer staging.
-  local firstparty_names=" libsrt1.5-ceralive cerastream gstreamer1.0-libuvcsrc ceralive-device srtla modemmanager libmm-glib0 libmbim-glib4 libmbim-proxy libmbim-utils libqmi-glib5 libqmi-proxy libqmi-utils libqrtr-glib0 ceralive-modem-support ceralive-apt-credentials network-manager libnm0 wpasupplicant "
+  # (manifests/debian-rebuild-debs.txt: network-manager, libnm0, wpasupplicant) and
+  # moblink-lend from the same manifest come in through the same local override and go to
+  # the same app-layer staging.
+  local firstparty_names=" libsrt1.5-ceralive cerastream gstreamer1.0-libuvcsrc ceralive-device srtla modemmanager libmm-glib0 libmbim-glib4 libmbim-proxy libmbim-utils libqmi-glib5 libqmi-proxy libqmi-utils libqrtr-glib0 ceralive-modem-support ceralive-apt-credentials network-manager libnm0 wpasupplicant moblink-lend "
   local deb pkg
   shopt -s nullglob
   for deb in "${staging}/debs"/*.deb; do
