@@ -461,19 +461,19 @@ if debian_rebuild_case amd64-required-arm64 amd64 device-amd64.deb; then
 else
   bad "amd64 refused under the arm64 required set: $(<"${DR}/amd64-required-arm64.log")"
 fi
-# The shipped required set is the three image packages on arm64 and nothing else.
+# The shipped required set is the four image packages on arm64 and nothing else.
 shipped_required="$(env -u DEBIAN_REBUILD_REQUIRED bash -c 'source "$1"; printf "%s" "${DEBIAN_REBUILD_REQUIRED}"' \
   _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
-if [[ "${shipped_required}" == 'arm64:network-manager arm64:libnm0 arm64:wpasupplicant' ]]; then
-  ok 'the shipped required rebuild set is network-manager, libnm0 and wpasupplicant on arm64'
+if [[ "${shipped_required}" == 'arm64:network-manager arm64:libnm0 arm64:wpasupplicant arm64:moblink-lend' ]]; then
+  ok 'the shipped required set is network-manager, libnm0, wpasupplicant and moblink-lend on arm64'
 else
   bad "shipped required rebuild set: ${shipped_required}"
 fi
-# The shipped manifest parses, for arm64, to exactly the three image packages.
+# The shipped manifest parses, for arm64, to exactly the four image packages.
 real="$(env -u DEBIAN_REBUILD_REQUIRED DEBIAN_REBUILD_DEBS_FILE="${ROOT}/manifests/debian-rebuild-debs.txt" ARCH=arm64 DEST="${WORK}/real-manifest" \
   bash -c 'source "$1"; debian_rebuild_rows | cut -f1,2 | sort | tr "\t\n" "= "' _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
-if [[ "${real}" == 'libnm0=1.52.1-1+ceralive.1 network-manager=1.52.1-1+ceralive.1 wpasupplicant=2:2.10-24+deb13u1+ceralive.1 ' ]]; then
-  ok 'the shipped manifest parses to network-manager, libnm0 and wpasupplicant on arm64'
+if [[ "${real}" == 'libnm0=1.52.1-1+ceralive.1 moblink-lend=1.1.0+git202612170157.c5e6aec2 network-manager=1.52.1-1+ceralive.1 wpasupplicant=2:2.10-24+deb13u1+ceralive.1 ' ]]; then
+  ok 'the shipped manifest parses to network-manager, libnm0, wpasupplicant and moblink-lend on arm64'
 else
   bad "shipped reviewed Debian rebuild manifest: ${real}"
 fi

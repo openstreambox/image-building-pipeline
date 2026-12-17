@@ -10,7 +10,13 @@
 # the roaming patches from modem-stack branch osb/roaming-r0 (NetworkManager built at 74e07fa,
 # wpa at 4eefeda); see docs/first-party-pin-currency.md.
 #
+# moblink-lend has no Debian original. It is the modem lending service built from
+# openstreambox/moblink-rust-relay at c5e6aec2, listed here because the same rules fit it:
+# never fetched, supplied as a reviewed deb, exactly these bytes. Its receipt is in the same
+# document.
+#
 # package  version  arch  sha256
+moblink-lend  1.1.0+git202612170157.c5e6aec2  arm64  448f39393c90a9e8ae2bfe3866fae52169492fa6ae811f78248c80d0c91cb6bc
 network-manager  1.52.1-1+ceralive.1  arm64  422fea1d679e98b70e7d43e1f5c5d993fc8789934bfefdab3d7324c860f84844
 libnm0  1.52.1-1+ceralive.1  arm64  49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce
 wpasupplicant  2:2.10-24+deb13u1+ceralive.1  arm64  d4a2531ff8684260026cb220cf0400082efbdf954ec5cf7817551bea9924fa96

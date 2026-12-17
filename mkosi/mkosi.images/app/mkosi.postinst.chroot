@@ -59,16 +59,18 @@ APPFS_APP_PKGS="ceralive-device"
 # dependencies, in the same local dpkg transaction. network-manager, libnm0 and
 # wpasupplicant are staged only on architectures with a reviewed Debian rebuild
 # (manifests/debian-rebuild-debs.txt) and upgrade the shared.list packages the
-# same way; elsewhere the Debian packages stay.
+# same way; elsewhere the Debian packages stay. moblink-lend, the modem lending service,
+# comes from the same manifest and replaces nothing: an architecture without a row has none.
 RUNTIME_APP_PKGS="libsrt1.5-ceralive \
 modemmanager libmm-glib0 \
 libmbim-glib4 libmbim-proxy libmbim-utils \
 libqmi-glib5 libqmi-proxy libqmi-utils \
  libqrtr-glib0 ceralive-modem-support ceralive-apt-credentials \
-network-manager libnm0 wpasupplicant"
-# The reviewed Debian rebuilds among RUNTIME_APP_PKGS. The app layer owns them only where it
-# installed them (app_lock_exclusions); elsewhere they are the runtime layer's Debian packages.
-DEBIAN_REBUILD_APP_PKGS="network-manager libnm0 wpasupplicant"
+network-manager libnm0 wpasupplicant moblink-lend"
+# The packages of debian-rebuild-debs.txt among RUNTIME_APP_PKGS. The app layer owns them only
+# where it installed them (app_lock_exclusions); elsewhere the rebuilds are the runtime layer's
+# Debian packages and moblink-lend is absent.
+DEBIAN_REBUILD_APP_PKGS="network-manager libnm0 wpasupplicant moblink-lend"
 # Packages install_first_party_apps installed from staging.
 APP_INSTALLED_PKGS=""
 
