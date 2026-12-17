@@ -44,6 +44,8 @@ mkdir -p "${FAKE_BIN}" "${FAKE_CURL_BIN}" "${COUNT_DIR}" "${ARTIFACT_DIR}"
 # exercises the released pins, so it reads the manifest without those rows.
 grep -v '+osb' "${PIPELINE_DIR}/manifests/first-party-deb-versions.txt" >"${RUN_DIR}/first-party-deb-versions.txt"
 export FIRST_PARTY_DEB_VERSIONS_FILE="${RUN_DIR}/first-party-deb-versions.txt"
+# Likewise it opts out of the reviewed Debian rebuilds, which have the same source.
+export DEBIAN_REBUILD_REQUIRED="" DEBIAN_REBUILD_DEBS_FILE=/dev/null
 : >"${RESULTS_LOG}"
 
 pass() { printf 'PASS %s\n' "$1" | tee -a "${RESULTS_LOG}"; }

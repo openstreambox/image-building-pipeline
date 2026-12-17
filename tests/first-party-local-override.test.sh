@@ -435,6 +435,82 @@ fi
 dr_reject rebuild-missing 'reviewed Debian rebuild wpasupplicant=2:1.0-1+r.1 (arm64) is missing' arm64 device.deb nm.deb
 dr_reject rebuild-stock-version 'is not the reviewed rebuild wpasupplicant=2:1.0-1+r.1' arm64 device.deb nm.deb wpa-stock.deb
 dr_reject rebuild-other-bytes 'not the reviewed' arm64 device.deb nm-other.deb wpa.deb
+# The rebuilds are required of every real fetch, not only of one that names an override directory:
+# with none given, the image would otherwise keep the stock Debian packages. Every first-party pin
+# here is a released one the transport serves, so nothing else stops the fetch.
+no_directory_case() {
+  local name="$1" arch="$2"; shift 2
+  rm -rf "${DR}/run-${name}" "${CALLS}" && mkdir -p "${DR}/run-${name}/debs"
+  env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR DEST="${DR}/run-${name}" ARCH="${arch}" CERALIVE_DEBCACHE=0 \
+    DEBIAN_REBUILD_DEBS_FILE="${TEST_DR_MANIFEST}" DEBIAN_REBUILD_REQUIRED="${TEST_DR_REQUIRED}" \
+    TEST_CALLS="${CALLS}" "$@" bash -c '
+    source "$1"
+    FIRST_PARTY_APT_PKGS=(ceralive-modem-support)
+    FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_PINS"
+    apt-get() {
+      printf "%s\n" "$*" >>"$TEST_CALLS"
+      case " $* " in *" download "*) cp "$TEST_PINNED_DEB" ./ceralive-modem-support_1.0_all.deb ;; esac
+    }
+    fetch_first_party "$DEST/debs"
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${DR}/${name}.log" 2>&1
+}
+if no_directory_case rebuild-no-directory arm64; then
+  bad 'a fetch without an override directory went on without the reviewed rebuilds'
+elif grep -Fq 'network-manager=1.0-1+r.1' "${DR}/rebuild-no-directory.log" \
+   && grep -Fq 'wpasupplicant=2:1.0-1+r.1' "${DR}/rebuild-no-directory.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a fetch without an override directory names every missing rebuild before any transport'
+else
+  bad "fetch without an override directory: wrong refusal: $(<"${DR}/rebuild-no-directory.log") $(cat "${CALLS}" 2>/dev/null)"
+fi
+if no_directory_case rebuild-no-directory-no-manifest arm64 DEBIAN_REBUILD_DEBS_FILE="${DR}/absent-manifest"; then
+  bad 'a fetch with neither an override directory nor the rebuild manifest was accepted'
+elif grep -Fq 'reviewed Debian rebuild manifest is missing' "${DR}/rebuild-no-directory-no-manifest.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a fetch without an override directory still needs the rebuild manifest'
+else
+  bad "missing manifest without an override directory: wrong refusal: $(<"${DR}/rebuild-no-directory-no-manifest.log")"
+fi
+if no_directory_case rebuild-no-directory-amd64 amd64; then
+  ok 'an architecture without rebuild rows needs no override directory'
+else
+  bad "amd64 without an override directory refused: $(<"${DR}/rebuild-no-directory-amd64.log")"
+fi
+if no_directory_case rebuild-opt-out arm64 DEBIAN_REBUILD_REQUIRED= DEBIAN_REBUILD_DEBS_FILE=/dev/null \
+   && [[ "$(<"${DR}/run-rebuild-opt-out/first-party-local-override.json")" == '[]' ]]; then
+  ok 'an empty required set with an empty manifest builds on the stock Debian packages'
+else
+  bad "explicit opt-out refused: $(<"${DR}/rebuild-opt-out.log")"
+fi
+# The whole fetch refuses before its BSP and userspace stages, which would download first or fail
+# first and hide the reason. The opt-out run shows that the stubbed stages are reached otherwise.
+main_stages() {
+  local name="$1"; shift
+  rm -rf "${DR}/run-${name}" "${CALLS}"
+  env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR -u DRY_RUN -u CERALIVE_BUILD_MODE DEST="${DR}/run-${name}" \
+    ARCH=arm64 APT_GPG_PUBLIC_B64=unused DEBIAN_REBUILD_DEBS_FILE="${TEST_DR_MANIFEST}" \
+    DEBIAN_REBUILD_REQUIRED="${TEST_DR_REQUIRED}" TEST_CALLS="${CALLS}" "$@" bash -c '
+    source "$1"
+    fetch_bsp() { echo bsp >>"$TEST_CALLS"; }
+    fetch_rk3588_userspace() { echo userspace >>"$TEST_CALLS"; }
+    fetch_first_party() { echo first-party >>"$TEST_CALLS"; }
+    fetch_lock_sidecar() { :; }
+    main --family unused.yaml
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${DR}/${name}.log" 2>&1
+}
+if main_stages main-no-directory; then
+  bad 'the whole fetch went on without the reviewed rebuilds'
+elif grep -Fq 'wpasupplicant=2:1.0-1+r.1' "${DR}/main-no-directory.log" && [[ ! -e "${CALLS}" ]]; then
+  ok 'the whole fetch refuses missing rebuilds before its first stage'
+else
+  bad "whole fetch without the rebuilds: $(<"${DR}/main-no-directory.log") stages: $(cat "${CALLS}" 2>/dev/null)"
+fi
+if main_stages main-opt-out DEBIAN_REBUILD_REQUIRED= DEBIAN_REBUILD_DEBS_FILE=/dev/null \
+   && [[ "$(<"${CALLS}")" == $'bsp\nuserspace\nfirst-party' ]]; then
+  ok 'an opted-out fetch runs every stage'
+else
+  bad "opted-out whole fetch: $(<"${DR}/main-opt-out.log")"
+fi
 # An architecture without rows keeps the Debian packages: the names are not overridable there.
 if debian_rebuild_case amd64-none amd64 device-amd64.deb; then
   ok 'an architecture without rebuild rows requires none'

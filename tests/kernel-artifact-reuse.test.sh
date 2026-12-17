@@ -83,6 +83,8 @@ fetch_kernel() (
   source "${repo}/lib/fetch-debs.sh"
   DEST="${stage}"; DRY_RUN=""
   FIRST_PARTY_APT_PKGS=()
+  # Kernel only: no first-party package and no reviewed Debian rebuild.
+  DEBIAN_REBUILD_REQUIRED=""; DEBIAN_REBUILD_DEBS_FILE=/dev/null
   export FIRST_PARTY_APT_PKGS
   mkdir -p "${stage}/debs" "${stage}/kernel-build"
   fetch_first_party "${stage}/debs"

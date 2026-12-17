@@ -105,6 +105,8 @@ env \
 	CERALIVE_TEST_APT_ARGV_LOG="${argv_log}" \
 	CHANNEL=stable \
 	ARCH=arm64 \
+	DEBIAN_REBUILD_REQUIRED= \
+	DEBIAN_REBUILD_DEBS_FILE=/dev/null \
 	APT_CERALIVE_URL="file://${FIXTURE_DIR}/repo" \
 	APT_GPG_PUBLIC_B64="$(base64 -w0 "${FIXTURE_DIR}/keyring.gpg")" \
 	APT_CLIENT_CRT_B64="$(printf '%s' 'fixture client certificate' | base64 -w0)" \
