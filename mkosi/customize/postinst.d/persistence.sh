@@ -193,7 +193,7 @@ seed_missing() {
     # Verify its bytes and ordinary archive attributes before retiring a source.
     # Directory imports intentionally keep differing, operator-owned profiles.
     if [[ "$src" != */ ]]; then
-        changes=$(rsync -acni -- "$src" "$dest") || return 1
+        changes=$(rsync -acni "$@" -- "$src" "$dest") || return 1
         [[ -z "$changes" ]] || { log "ERROR: incomplete migration of ${src##*/}"; return 1; }
     fi
 }
@@ -234,9 +234,14 @@ chmod 0755 "$DATA/ceralive/certs" "$DATA/ceralive/certs/incoming"
 # the legacy copy so /data is the single source of truth. rsync publishes a
 # completed file by rename. Flush its directory before unlinking the source on
 # the other filesystem; after a reset either copy can finish the migration.
+# The image's copy belongs to the login account, and ceralive-ssh-firstboot
+# refuses settings another account can write. So the copy does not take over the
+# owner: rsync creates it as root, the user running this script, and it is root's
+# before the rename shows it under its final name (mode kept). A chown afterwards
+# could be cut off by a reset, and the next run would leave the file as it is.
 if [ -f /etc/ceralive/config.json ] && [ ! -e "$DATA/ceralive/config.json" ] && [ ! -L "$DATA/ceralive/config.json" ]; then
     log "migrating legacy /etc/ceralive/config.json -> $DATA/ceralive/config.json"
-    seed_missing /etc/ceralive/config.json "$DATA/ceralive/"
+    seed_missing /etc/ceralive/config.json "$DATA/ceralive/" --no-owner --no-group
     sync "$DATA/ceralive"
     rm -f /etc/ceralive/config.json
 fi

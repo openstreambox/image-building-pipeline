@@ -144,6 +144,19 @@ wifi.scan-rand-mac-address=yes
 [connection-eth0-llv4]
 match-device=interface-name:eth0
 ipv4.link-local=3
+
+# Wi-Fi power saving off. The kernel turns it on by default for client radios,
+# and the drivers measured (rtw88, rtw89, mt7921u, mt7925u) honour it. The access
+# point then holds packets for the box until the radio next wakes: round trips to
+# an idle box take 50 to 200 ms instead of about 1 ms. On a bonded uplink that
+# can delay the receiver's answers, and the sender then moves traffic off a good
+# Wi-Fi link (seen with rtw89, not with rtw88); on a box that relays for another
+# one it can delay the stream itself. The match covers every Wi-Fi device, but
+# the kernel applies the setting in client mode only, so a hotspot does not
+# change. A profile that sets 802-11-wireless.powersave keeps its own value.
+[connection-wifi-powersave]
+match-device=type:wifi
+wifi.powersave=2
 EOF
 
   # dns=systemd-resolved above makes NetworkManager DELEGATE DNS to resolved (it

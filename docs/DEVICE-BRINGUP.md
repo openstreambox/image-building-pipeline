@@ -678,9 +678,13 @@ Expected first-boot sequence:
      claim is bounded to 120 seconds. A 30-second timer repairs publication
      divergence during use and keeps CeraUI running.
    - `ceralive-ssh-firstboot.service` — regenerates per-device SSH host keys,
-     writes `PermitRootLogin prohibit-password`, and arms a forced password
-     change for the `ceralive` user (`chage -d 0`). Runs `Before=ssh.service`
-     so sshd never accepts a connection before hardening is in place.
+     writes `PermitRootLogin prohibit-password`, puts the `ceralive` password
+     entry from the backend's settings onto the booted slot (the account stays
+     locked until the backend sets a password when the settings hold none), and
+     marks the password expired once per card (`chage -d 0`; the backend's first
+     password clears the mark).
+     Runs `Before=ssh.service` and before the backend, so sshd never accepts a
+     connection before hardening is in place.
      Source: `mkosi/runtime/ceralive-ssh-firstboot.sh`.
    - `ceralive-tls-firstboot.service` — keeps a per-device self-signed TLS cert
      in `/data/ceralive/tls/` (RSA 2048, 3650 days, CN/SAN =

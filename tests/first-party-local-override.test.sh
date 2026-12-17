@@ -472,7 +472,7 @@ fi
 # The shipped manifest parses, for arm64, to exactly the four image packages.
 real="$(env -u DEBIAN_REBUILD_REQUIRED DEBIAN_REBUILD_DEBS_FILE="${ROOT}/manifests/debian-rebuild-debs.txt" ARCH=arm64 DEST="${WORK}/real-manifest" \
   bash -c 'source "$1"; debian_rebuild_rows | cut -f1,2 | sort | tr "\t\n" "= "' _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
-if [[ "${real}" == 'libnm0=1.52.1-1+ceralive.1 moblink-lend=1.1.0+git202612170157.c5e6aec2 network-manager=1.52.1-1+ceralive.1 wpasupplicant=2:2.10-24+deb13u1+ceralive.1 ' ]]; then
+if [[ "${real}" == 'libnm0=1.52.1-1+ceralive.1 moblink-lend=1.1.0+git202612170157.c5e6aec2 network-manager=1.52.1-1+ceralive.1 wpasupplicant=2:2.10-24+deb13u2+ceralive.1 ' ]]; then
   ok 'the shipped manifest parses to network-manager, libnm0, wpasupplicant and moblink-lend on arm64'
 else
   bad "shipped reviewed Debian rebuild manifest: ${real}"
