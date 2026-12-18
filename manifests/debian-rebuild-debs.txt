@@ -1,8 +1,13 @@
 # Debian packages the image replaces with a reviewed downstream rebuild of the same
 # Debian source (lib/fetch/firstparty.sh, debian_rebuild_rows). apt.ceralive.tv does
-# not carry them and they are never fetched: a build that gives --first-party-local-debs
-# must supply exactly these bytes for its architecture, and any other version or bytes
-# of these names are refused. An architecture with no row keeps the Debian package.
+# not carry them and they are never fetched: a build must supply exactly these bytes
+# for its architecture, or it stops and names what is missing. ./build takes their
+# directory from CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR, ci/build-hardware-candidates.sh
+# from --first-party-local-debs. Any other version or bytes of these names are refused.
+# An architecture with no row keeps the Debian package. A build that wants the stock
+# packages says so with DEBIAN_REBUILD_REQUIRED= DEBIAN_REBUILD_DEBS_FILE=/dev/null in
+# its environment; that does not cover the +osb pins in first-party-deb-versions.txt,
+# which still have to be supplied.
 # The app layer installs them in its local dpkg transaction (RUNTIME_APP_PKGS), which
 # upgrades the Debian package the runtime layer installed from shared.list.
 #
