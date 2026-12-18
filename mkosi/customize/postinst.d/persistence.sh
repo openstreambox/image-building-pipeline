@@ -83,8 +83,12 @@ setup_data_persistence() {
 
   log "persisting CeraLive state on ${data_root} (config/logs/wifi/srtla)"
 
-  local grow_order=""
-  [[ "${BOARD_ID:-}" != rock-5b-plus ]] || grow_order=",x-systemd.after=ceralive-grow-data.service,x-systemd.requires=ceralive-grow-data.service"
+  # Both RK3588 factory images are smaller than the cards they ship on (14,800 MiB
+  # on the Orange Pi, 10,240 MiB on ROCK), so both grow /data to the card on first
+  # boot. The readiness and update gates below stay ROCK-only.
+  local grow_data=0 grow_order=""
+  case "${BOARD_ID:-}" in rock-5b-plus|orange-pi-5-plus) grow_data=1 ;; esac
+  (( ! grow_data )) || grow_order=",x-systemd.after=ceralive-grow-data.service,x-systemd.requires=ceralive-grow-data.service"
   if ! grep -qE "^[^#]*[[:space:]]${data_root}[[:space:]]" /etc/fstab 2>/dev/null; then
     mkdir -p "${data_root}"
     printf 'PARTLABEL=%s\t%s\text4\tdefaults,noatime,nofail,x-systemd.growfs%s\t0\t2\n' \
@@ -102,9 +106,9 @@ setup_data_persistence() {
   for diagnostic_unit in ceralive-attention.service ceralive-data-diagnostic.socket ceralive-data-diagnostic@.service; do
     install -m 0644 "${CERALIVE_RUNTIME_SRC:?}/${diagnostic_unit}" "/etc/systemd/system/${diagnostic_unit}"
   done
-  if [[ "${BOARD_ID:-}" == rock-5b-plus ]]; then
-    install_bounded_apt_metadata /
+  if (( grow_data )); then
     mkdir -p /etc/systemd/system/local-fs-pre.target.wants
+    install -D -m 0644 "${CERALIVE_RUNTIME_SRC:?}/ceralive-data-capacity-lib.sh" /usr/libexec/ceralive/ceralive-data-capacity-lib.sh
     install -D -m 0755 "${CERALIVE_RUNTIME_SRC:?}/ceralive-grow-data.sh" /usr/libexec/ceralive/ceralive-grow-data
     cat >/etc/systemd/system/ceralive-grow-data.service <<UNIT
 [Unit]
@@ -121,8 +125,29 @@ ExecStart=/usr/libexec/ceralive/ceralive-grow-data ${data_partlabel}
 RemainAfterExit=yes
 UNIT
     ln -sfn ../ceralive-grow-data.service /etc/systemd/system/local-fs-pre.target.wants/ceralive-grow-data.service
+    if [[ "${BOARD_ID:-}" == orange-pi-5-plus ]]; then
+      # The Orange Pi's 8 GB single-slot fallback sits below the A/B media minimum.
+      # Growth leaves it as built, so /data still mounts there; A/B still refuses.
+      mkdir -p /etc/systemd/system/ceralive-grow-data.service.d
+      cat >/etc/systemd/system/ceralive-grow-data.service.d/small-single-slot.conf <<'UNIT'
+[Service]
+Environment=CERALIVE_GROW_DATA_SMALL_SINGLE_SLOT=keep
+UNIT
+    fi
+    # fstab starts fsck as a sibling of the mount. It must not repair-write a
+    # refused card while the mount itself is still waiting for partition growth.
+    local data_fsck
+    data_fsck=$(systemd-escape --path --template=systemd-fsck@.service "/dev/disk/by-partlabel/${data_partlabel}")
+    mkdir -p "/etc/systemd/system/${data_fsck}.d"
+    cat >"/etc/systemd/system/${data_fsck}.d/data-growth.conf" <<'UNIT'
+[Unit]
+Requires=ceralive-grow-data.service
+After=ceralive-grow-data.service
+UNIT
+  fi
 
-    install -D -m 0644 "${CERALIVE_RUNTIME_SRC:?}/ceralive-data-capacity-lib.sh" /usr/libexec/ceralive/ceralive-data-capacity-lib.sh
+  if [[ "${BOARD_ID:-}" == rock-5b-plus ]]; then
+    install_bounded_apt_metadata /
     install -D -m 0755 "${CERALIVE_RUNTIME_SRC:?}/ceralive-data-ready.sh" /usr/libexec/ceralive/ceralive-data-ready
     cat >/etc/systemd/system/ceralive-data-ready.service <<'UNIT'
 [Unit]
@@ -137,16 +162,6 @@ ExecStartPost=-/usr/bin/systemctl stop ceralive-data-diagnostic.socket
 TimeoutStartSec=30s
 Restart=no
 RemainAfterExit=yes
-UNIT
-    # fstab starts fsck as a sibling of the mount. It must not repair-write a
-    # refused card while the mount itself is still waiting for partition growth.
-    local data_fsck
-    data_fsck=$(systemd-escape --path --template=systemd-fsck@.service "/dev/disk/by-partlabel/${data_partlabel}")
-    mkdir -p "/etc/systemd/system/${data_fsck}.d"
-    cat >"/etc/systemd/system/${data_fsck}.d/data-growth.conf" <<'UNIT'
-[Unit]
-Requires=ceralive-grow-data.service
-After=ceralive-grow-data.service
 UNIT
     # Gate update owners without adding a hard SSH/rescue dependency.
     # SSH still requires enablement and a successful persistent-identity guard.
