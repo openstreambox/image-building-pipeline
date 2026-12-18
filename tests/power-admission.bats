@@ -3,6 +3,30 @@
 # hardware-free socket/pty/lock contracts (tests/power-admission-contract.py).
 setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; P="$ROOT/mkosi/runtime/power"; }
 
+write_bundle_manifest() {
+  printf '[update]\nversion=%s\n\n[image.%s]\nfilename=payload\n' \
+    "$1" "${2:-rootfs}" > "$RAUC_BUNDLE_MOUNT_POINT/manifest.raucm"
+}
+
+setup_rauc_handler() {
+  handler="$ROOT/mkosi/runtime/rauc/ceralive-pre-install"
+  export CERALIVE_POWER_FENCE_DIR="$BATS_TEST_TMPDIR/fence.d"
+  export CERALIVE_RAUC_RUNTIME_DIR="$BATS_TEST_TMPDIR"
+  export CERALIVE_OS_RELEASE_VERSION_FILE="$BATS_TEST_TMPDIR/os-release-version"
+  export RAUC_BUNDLE_MOUNT_POINT="$BATS_TEST_TMPDIR/bundle"
+  export RAUC_TARGET_SLOTS='1 2' RAUC_IMAGE_CLASS_1=rootfs
+  unset RAUC_IMAGE_CLASS_2
+  export RAUC_TRANSACTION_ID=66d93bf6-8783-4ba7-aba2-459c647dc74c
+  permit="$CERALIVE_RAUC_RUNTIME_DIR/ceralive-rauc-downgrade-$RAUC_TRANSACTION_ID"
+  mkdir "$RAUC_BUNDLE_MOUNT_POINT"
+  printf '2031.10.12000\n' > "$CERALIVE_OS_RELEASE_VERSION_FILE"
+  write_bundle_manifest 2031.10.12000
+}
+
+authorize_downgrade() {
+  (umask 077; printf '%s %s\n' "$1" "$2" > "$permit")
+}
+
 @test "power admission: broker socket, terminal prompt, fencing, draining and logind submission" {
   # Its own TMPDIR, so whatever the contracts leave behind is visible, and a
   # long one (over 100 bytes), so no socket path may grow with it.
@@ -131,24 +155,24 @@ PY
 }
 
 @test "power admission: RAUC refuses to start writing while a power-off is pending" {
-  local h="$ROOT/mkosi/runtime/rauc/ceralive-pre-install"
-  [ -x "$h" ]
-  local d="$BATS_TEST_TMPDIR/fence.d"
-  CERALIVE_POWER_FENCE_DIR="$d" run "$h"
+  setup_rauc_handler
+  [ -x "$handler" ]
+  local d="$CERALIVE_POWER_FENCE_DIR"
+  run "$handler"
   [ "$status" -eq 0 ]
   mkdir -p "$d"
-  CERALIVE_POWER_FENCE_DIR="$d" run "$h"
+  run "$handler"
   [ "$status" -eq 0 ]
   for owner in broker shutdown; do
     echo x > "$d/$owner"
-    CERALIVE_POWER_FENCE_DIR="$d" run "$h"
+    run "$handler"
     [ "$status" -ne 0 ]
     [[ "$output" == *"pending ($owner)"*"refused before writing"* ]]
     rm "$d/$owner"
   done
   # A fence being written (atomic rename pending) doesn't count on its own.
   echo x > "$d/broker.new"
-  CERALIVE_POWER_FENCE_DIR="$d" run "$h"
+  run "$handler"
   [ "$status" -eq 0 ]
   # Every place that writes RAUC's system.conf runs it, and installs it.
   for f in mkosi/platform/boot/install-boot.sh mkosi/customize/rauc-setup.sh \
@@ -159,6 +183,92 @@ PY
       mkosi/platform/x86/install-x86-boot.sh mkosi/platform/x86/install-x86-grub.sh; do
     grep -q 'ceralive-pre-install" .*/usr/lib/rauc/ceralive-pre-install\|ceralive-pre-install" /usr/lib/rauc/ceralive-pre-install' "$ROOT/$f"
   done
+}
+
+@test "RAUC version admission: newer builds and equal-version repairs are allowed" {
+  setup_rauc_handler
+  run "$handler"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *os_downgrade_override* ]]
+  write_bundle_manifest 2031.10.12030
+  run "$handler"
+  [ "$status" -eq 0 ]
+  write_bundle_manifest 2032.1.1
+  run "$handler"
+  [ "$status" -eq 0 ]
+}
+
+@test "RAUC version admission: older month or patch is refused before writing" {
+  setup_rauc_handler
+  for older in 2031.9.99999 2031.10.999; do
+    write_bundle_manifest "$older"
+    run "$handler"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *os_downgrade_refused*"$older"*2031.10.12000* ]]
+  done
+}
+
+@test "RAUC version admission: a transaction and version bound downgrade override is logged and consumed once" {
+  setup_rauc_handler
+  write_bundle_manifest 2031.9.3000
+  authorize_downgrade 2031.10.12000 2031.9.3001
+  run "$handler"
+  [ "$status" -eq 1 ]
+  [ -f "$permit" ]
+  authorize_downgrade 2031.10.12000 2031.9.3000
+  RAUC_TRANSACTION_ID=66d93bf6-8783-4ba7-aba2-459c647dc74d run "$handler"
+  [ "$status" -eq 1 ]
+  chmod 0644 "$permit"
+  run "$handler"
+  [ "$status" -eq 1 ]
+  chmod 0600 "$permit"
+  mkdir "$CERALIVE_POWER_FENCE_DIR"
+  touch "$CERALIVE_POWER_FENCE_DIR/shutdown"
+  run "$handler"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"a power-off or reboot is pending"* ]]
+  [ -f "$permit" ]
+  mv "$CERALIVE_POWER_FENCE_DIR/shutdown" "$BATS_TEST_TMPDIR/cleared-fence"
+  run "$handler"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *os_downgrade_override*2031.10.12000*2031.9.3000*"$RAUC_TRANSACTION_ID"* ]]
+  [ ! -e "$permit" ]
+  run "$handler"
+  [ "$status" -eq 1 ]
+}
+
+@test "RAUC version admission: missing and malformed versions fail closed even with an override" {
+  setup_rauc_handler
+  write_bundle_manifest 2031.9.3000
+  authorize_downgrade 2031.10.12000 2031.9.3000
+  CERALIVE_OS_RELEASE_VERSION_FILE="$BATS_TEST_TMPDIR/absent" run "$handler"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *os_version_unreadable*"running OS"* ]]
+  write_bundle_manifest 26f7c39
+  run "$handler"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *os_version_unreadable*"bundle version"* ]]
+  RAUC_BUNDLE_MOUNT_POINT="$BATS_TEST_TMPDIR/absent" run "$handler"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *os_version_unreadable*"bundle version"* ]]
+  [ -f "$permit" ]
+}
+
+@test "RAUC version admission: only certificate-only writes bypass OS CalVer" {
+  setup_rauc_handler
+  write_bundle_manifest certrot-20320101 certs
+  unset RAUC_IMAGE_CLASS_1
+  export RAUC_IMAGE_CLASS_2=certs
+  run "$handler"
+  [ "$status" -eq 0 ]
+  RAUC_IMAGE_CLASS_1=rootfs run "$handler"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *os_version_unreadable* ]]
+  mkdir "$CERALIVE_POWER_FENCE_DIR"
+  touch "$CERALIVE_POWER_FENCE_DIR/broker"
+  run "$handler"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"a power-off or reboot is pending"* ]]
 }
 
 @test "power admission: no power target forces the shutdown while a write runs" {
