@@ -15,7 +15,7 @@
 #     CeraUI) → installed in the APPLICATION layer (Stage 3), never fetched from
 #     Debian by this manifest. The SRT package replaces Debian's TLS-flavor
 #     variants in the same offline local transaction; see LAYER-MAP.md §libsrt.
-#   - Debug/diagnostic tooling (python3, strace, tcpdump, htop, lsof, …) →
+#   - Debug/diagnostic tooling (strace, tcpdump, htop, lsof, …) →
 #     development.delta.list, resolved ONLY when CERALIVE_DEBUG_IMAGE=1
 #   - On-device build tooling (build-essential, git, cmake, gdb, nodejs, …) →
 #     NOT shipped at all, in either variant; see removed.md §(e)
@@ -150,6 +150,8 @@ wireless-regdb           # wireless regulatory DB (/lib/firmware/regulatory.db +
                          # --no-install-recommends); named explicitly or cfg80211 boots with
                          # "Direct firmware load for regulatory.db failed with error -2" and
                          # NetworkManager finds no usable WiFi interface (real-HW UART, 2026-07-16).
+                         # The runtime layer selects its upstream-signed pair: the kernel rejects
+                         # Debian's default signature (select_upstream_regdb, postinst.d/networking.sh).
 
 # --- Bluetooth ----------------------------------------------------------------
 bluez                    # the Bluetooth userspace stack: bluetoothd + bluetoothctl/btmgmt.
@@ -309,7 +311,8 @@ linux-cpupower           # CPU governor control for sustained encode performance
                          # on the Armbian vendor 6.1 BSP kernel the image actually ships.
 
 # --- Net glue (runtime-critical) ----------------------------------------------
-rsync                    # file sync for dev-push/dev-sync live-reload loop (docs/dev-loop.md)
+rsync                    # Runtime-critical: boot-time /data migration and standby slot mirroring.
+                         # Also used by the dev-push/dev-sync live-reload loop (docs/dev-loop.md).
 curl                     # http client — CeraUI/update flows + on-device `curl localhost`
                          # health probe (backend observability.ts). Runtime-critical: KEPT.
 # wget                   # REMOVED (todo 19, audited). The old "http downloader (update/fetch
@@ -495,4 +498,14 @@ zstd                     # initramfs-tools uses it in the target rootfs to compr
                          # the whole-list `apt-get install` on any host without the backport.
                          # Config/enrollment: mkosi/runtime/hawkbit-updater/. decisions.md Task 5.
 
-systemd-repart           # grow the trailing data partition on marked factory A/B images
+python3                  # standard-library power-key gesture service; no pip dependencies
+systemd-repart           # grow the existing data partition before /data mounts
+
+kbd                     # Startup failure console font loader
+console-setup-linux     # Lat15-TerminusBold32x16 bitmap console font
+python3                 # Shared attention producer and consumer
+# Image-owned per-link CLAT (stock Debian translator, no custom build).
+tayga
+python3-dbus
+python3-gi
+python3-dnspython

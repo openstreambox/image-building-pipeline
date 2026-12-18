@@ -46,15 +46,21 @@ the shared non-cancelling `ceralive-kernel-floor` job group. Strict channel JSON
 is unchanged.
 See [kernel reuse](../kernel-build-from-source.md#released-kernel-reuse-exists)
 and [release admission](../RELEASE-PROCESS.md#signed-channel-publishing-ceraui-os-agent).
-The production source revision is `7.2.0-ceralive9`, disabling the RK3588 family's
-excluded GPU, datacenter NIC and Intel IPU drivers. It retains nftables reject for
-NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
-the unchanged kernel-patches PR #28 pin; tag creation, the drill
+The fork candidate source revision is `7.2.0-ceralive17`, not built yet: revision 16
+with the RK3588 family's excluded GPU, datacenter NIC and Intel IPU drivers disabled.
+Revision 16 added the rtw89 flush_sta drop, the mt76 USB transmit fixes, the MediaTek
+USB Wi-Fi drivers and the dummy driver to revision 11, which added explicit rfkill
+requirements to revision 9 (the ramoops reservation) on top of revision 8 (nftables
+reject for NetworkManager shared mode and the Rock 5B+ sink-first Type-C default
+through the kernel-patches PR #28 pin). Revision 10 (with the refuted 0052) was an
+unpublished candidate and is retired. The ROCK 5B+ B-key slot power order is in the
+boot script; see [the internal modem guide](../rock5bplus-internal-modem.md). Tag creation, the drill
 and publication remain owner steps. Revision 4 is already on stable APT.
 
 **Kernel slot roles [PARTIAL: images on beta only; kernels on the stable APT only].** Slot marking stays scoped. The
-healthcheck is the only `mark-good` caller for the BOOTED slot, after boot
-identity and service checks. Slot-sync marks only the OTHER slot good, after a
+mark-good service is the only `mark-good` caller for the BOOTED slot, after
+`boot-complete.target` requires the streaming healthcheck to succeed. Slot-sync
+marks only the OTHER slot good, after a
 verified mirror. `/usr/lib/ceralive/ceralive-kernel-stage` marks OTHER eligible
 only after mirror, install and boot/firmware/filesystem verification, and never
 confirms health. Kernel state, quarantine and per-slot
@@ -143,7 +149,15 @@ Full policy, freshness limitation and rollback procedure:
 `ceralive-healthcheck.service` always dispatches after CeraUI; it has no persistent
 marker existence gate. The script accepts `.slot-marked-good` only when its
 `boot-id` line matches the current kernel boot ID, and writes that identity only
-after all existing checks and RAUC mark-good succeed. Legacy timestamp-only
+after all existing checks and RAUC mark-good succeed. The healthcheck is required
+before `boot-complete.target`; `ceralive-mark-good.service` requires and follows
+that target, invoking the script with `--mark-good` to retain the confirmation
+records and kernel-state handling. Slot-sync and boot-script sync follow this
+confirmation service. A boot-ID-scoped verdict under `/run/ceralive/` is written
+only after successful assessment, cleared before reassessment, and required by
+the confirmation phase even when invoked directly. Hostname recovery requeues
+confirmation after restarting health so an initially failed boot can recover.
+Health thresholds and retry policy are unchanged. Legacy timestamp-only
 markers and previous-boot markers cannot suppress verification, on either an A/B
 swap or an ordinary reboot. Boot identity read failure is fail-closed.
 The manual OTA marker remover remains compatible but is not required for correctness.
@@ -1469,7 +1483,9 @@ booted: on 2026-09-21 the Rock 5B+ and the Orange Pi 5+ each promoted the image
 built from these pins to RAUC slot A and read `cerastream 2026.9.6` and
 `ceralive-device 2026.9.3-20260920T155654.ec522ad` back through `dpkg-query` on
 the booted slot, `systemctl --failed` empty, `ceralive-healthcheck.service`
-self-marking the slot good, `apt-get update` exit 0, and the previous production
+self-marking the slot good (that historical image combined assessment and
+confirmation; current images use the separate `ceralive-mark-good.service`),
+`apt-get update` exit 0, and the previous production
 payload retained good on slot B. That is a boot receipt, not hardware
 qualification of every stream path; the drill rows keep their own verdicts.
 
@@ -3168,7 +3184,12 @@ previous file if that check fails, verifying the restore too (exit 2 = restore f
 A failing `mkimage` fails both `boot-partition` and `boot-payload`. The booted, confirmed OS decides the selector, so a
 RAUC rollback to an older image also restores that image's script. A power cut during the
 FAT rename is the residual risk; a board with a damaged `boot.scr` needs Maskrom recovery
-(`recovery.scr` is manual). Guard: `tests/boot-script-sync.test.sh`.
+(`recovery.scr` is manual). Because nothing boots `boot.scr.prev` automatically, the shipped
+copy is the FIELD selector: `boot-payload` strips the selector's `flashed-images-only`
+regions (today the ROCK 5B+ B-key slot power hold) and adds `boot.scr.keep`, the body hash
+of the flashed selector, which the sync leaves in place on a freshly flashed card. A change
+in boot behaviour goes to the field only once a boot-tested fallback exists.
+Guard: `tests/boot-script-sync.test.sh`.
 
 **The A/B selector must define its OWN scratch address — an inherited `loadaddr`
 is a per-board default, and an empty one HALTS the board with an SError** [EXISTS]
@@ -3477,7 +3498,8 @@ no replacement userspace build is needed.
   PR #187 cerastream `2026.9.6` pin) to RAUC slot A, booted it, and read
   `gstreamer1.0-rockchip-ceralive 1.14.4+ceralive.7` back through `dpkg-query`
   on the booted slot with `ceralive-healthcheck.service` self-marking the slot
-  good. That boot is the installed-package receipt; the per-element drill
+  good (before assessment and confirmation were split into separate services).
+  That boot is the installed-package receipt; the per-element drill
   verdicts stay in the fork's `tests/board/DRILL-RESULTS.md` and root
   `docs/COMPLETENESS-MATRIX.md` §2.2. The MPP pin is unchanged; the RGA R1 pin
   is described below.
@@ -3746,7 +3768,7 @@ that stale slot is ever activated (rollback, a bench A/B flip, an operator
 mistake), it boots an old, unpatched image. `check` prints every gate INPUT as
 JSON and takes no lock; `run` takes `/run/lock/ceralive-update.lock` then
 `/var/lib/dpkg/lock-frontend` (both `flock -n`, in that order, held for the
-whole operation) and refuses (exit 75, named reason) on the first of six gates
+whole operation) and refuses (exit 75, named reason) on the first gate
 to fail: `/run/ceralive/partlabel-guard.failed` present, `dpkg --audit`
 non-empty, RAUC `Operation` != idle (`busctl get-property … Installer
 Operation`), the OTHER rootfs-class slot installed-but-not-activated (a genuine
@@ -3754,6 +3776,22 @@ pending OTA must never be silently overwritten), `rauc-hawkbit-updater.service`
 active, or `healthy-state.json` (todo 27) not matching the current boot_id +
 dpkg status sha256 + build_id — the G3 lagged-mirror gate: only a state that has
 already survived a reboot and the boot healthcheck may ever be mirrored.
+
+After a RAUC bundle install, gate 7 retains the other slot until confirmation
+or three distinct healthy boot IDs for this generation. The mark-good unit
+records healthy boots after successful confirmation. A mirror or kernel stage
+can also record the current healthy boot under the shared locks. The count
+is stored on /data with a file sync, atomic rename and directory sync. It is
+scoped to the running build, boot slot and install records for both slots.
+Install records survive local copies. A factory pair without install records
+can mirror immediately, including on its first boot.
+
+`/usr/libexec/ceralive/ceralive-slot-sync check` reports `fallback-hold` when the
+next mirror would be held. Root can run
+`/usr/libexec/ceralive/ceralive-slot-sync confirm` after verifying the new image
+and deciding to release the fallback. Confirmation records that decision for
+this generation. Mirror and kernel staging still run their usual preflight
+and can overwrite the previous release on their next attempt.
 
 The OTHER slot's device and name are resolved from `rauc status --detailed
 --output-format=json`, never a hardcoded PARTLABEL — RAUC's JSON shape nests
@@ -3828,7 +3866,7 @@ the script's open flock'd lock fd — killing only the parent orphans that child
 which then keeps the lock held for as long as it happens to keep running,
 producing a spurious `update-lock-busy` refusal on the very next invocation.
 
-Tests: `tests/slot-sync.test.sh` — the full six-gate + two-lock refusal matrix,
+Tests: `tests/slot-sync.test.sh` — the preflight and lock refusal matrix,
 the `check` JSON shape, the dpkg-verify comparison (mismatch aborts, identical
 non-empty passes, a prune-paths.list-matched difference is a non-issue), the
 mark-bad-before-mark-good ordering, target repair (rc 1 recovery, rc 2/3/4/8
@@ -4373,6 +4411,71 @@ cannot see. Offline guard: `tests/data-persistence-public-symlink.test.sh`
 synthetic tree and proves the symlink is preserved, resolves after the bind mount,
 is idempotent, and never clobbers an existing entry). Wired into `run-tests`.
 
+**CeraUI's working-dir helpers live outside the `/data` bind** [EXISTS]
+
+CeraUI runs its captive-portal sign-in helper as
+`python3 -I /opt/ceralive/captive-portal-window.py`, and the `.deb` installs it in
+`/opt/ceralive`, where the bind above hides it. The seeding loop never copied it,
+so `portal-reconcile` failed at every CeraUI start and the setup-hotspot sign-in
+window could not open. The app layer
+(`mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_workdir_helpers`) keeps a
+copy in `/usr/libexec/ceralive/ceraui-workdir/`, and `ceralive-migrate-data` links
+`/data/ceralive/<name>` to it on every boot: a link rather than a seeded copy, so
+after an OTA the box runs its new slot's helper, and boxes whose `/data` an older
+image seeded get the link on their first boot after the update. Absent and
+dangling entries are always (re)linked while the boundary below holds. When the kept copy's bytes match the
+installed `ceralive-device`'s md5sums record for exactly `opt/ceralive/<name>`
+(`dpkg-query --control-show ceralive-device md5sums`; the output of a failed query
+is discarded, and a record counts only on an exact pathname match), any other entry
+but a real directory is replaced by the link: a regular file an older image's
+CeraUI upgrade wrote through the bind (measured after an image update: the new
+CeraUI ran the old image's helper, whose `fib daddr type local` rule the CeraLive
+kernel cannot load), a copy of the same bytes, or a foreign link. A replacement
+runs in three steps, each safe to stop after:
+
+1. A regular file whose bytes differ from the kept copy is hard-linked, without
+   overwriting anything, to its final name
+   `/data/ceralive/.<name>.pre-link.<md5 of its bytes>`. There is one file per
+   distinct content, an existing name is never overwritten, and a same-bytes copy
+   keeps nothing.
+2. A symlink to the kept copy is created, again without overwriting, at a fresh
+   `mktemp -u` name `.<name>.link-XXXXXX`.
+3. That symlink is renamed over the entry.
+
+The old bytes never exist only under a temporary name. A stop after step 2 leaves
+a symlink to the kept copy, and the next boot removes only symlinks with that name
+pattern whose target is exactly the kept copy. A taken temporary name makes step 2
+fail, and the entry stays until the next boot. If the keep in step 1 fails, the
+replacement still goes ahead (logged): the stale helper breaks the box now, while
+the kept file only serves a manual rollback. If no temporary name can be made, a
+regular file stays (logged) and an absent or dangling entry still gets the plain
+link. Otherwise (an in-place package upgrade on this slot changed the helper, or no
+single valid record, or no md5sums) a regular file stays, and the boot logs why.
+Every failure is logged as a warning and is non-fatal.
+
+Boundary. The helper block acts only when `/data` and `/data/ceralive` are real
+directories, with no symlink anywhere in the path, owned by the user running it
+(root at boot) and not writable by group or others. Only that user could then swap
+a path between the check and the writes, and at that boot stage nothing else runs
+as root against `/data`. The rest of `ceralive-migrate-data` (the `mkdir`/`chmod`
+of `/data/ceralive` and the seeding) runs before this check and is not covered by
+it.
+
+Rollback limits. Only `osb/release/us-boxes-4` from `7aaa12f` on and all of
+`osb/release/us-boxes-5` keep a copy. No other tree does, whatever its build date,
+including CeraLive's `release/2026.11.1-ceralive4-20261104`. When the other slot
+holds an image without a kept copy that still accepts the new bundle's signing key, a rollback
+there finds the link dangling, and nothing on that image relinks it. On those
+images the helper only ever worked when an in-place upgrade had left a regular
+file on `/data`. To restore it, read the md5 that slot's package records
+(`dpkg-query --control-show ceralive-device md5sums | grep
+opt/ceralive/captive-portal-window.py`) and run `mv -fT
+/data/ceralive/.captive-portal-window.py.pre-link.<that md5>
+/data/ceralive/captive-portal-window.py`. A rollback to an image with a kept copy
+runs that slot's copy. New helpers go in
+`CERAUI_WORKDIR_HELPERS`.
+Offline guard: `tests/ceraui-workdir-helpers.test.sh`.
+
 **`/etc/resolv.conf` MUST be the systemd-resolved stub symlink — else DNS is
 totally dead** [EXISTS]
 
@@ -4403,19 +4506,34 @@ seeds the exact 0-byte-regular-file bug state, runs the real function, and prove
 the result is the stub symlink — resolves through it, is idempotent, and
 force-replaces a stale link). Wired into `run-tests`.
 
-**CeraUI's `revision`/`version` stamps follow the booted slot** [EXISTS]
+**Wi-Fi power saving is off by default on client radios** [EXISTS]
+
+The same drop-in has a `[connection-wifi-powersave]` section (`match-device=type:wifi`,
+`wifi.powersave=2`). Nothing else in the image sets it, and the kernel turns it on
+by default for client radios (measured with rtw88, rtw89, mt7921u and mt7925u).
+With it on, the access point holds packets for the box until the radio wakes, so
+round trips to an idle box take 50 to 200 ms instead of about 1 ms. The match also
+covers a radio in hotspot mode, where the kernel does not apply the setting. A
+connection profile with its own `802-11-wireless.powersave` still wins. Check on a
+board with `iw dev <if> get power_save`. Offline guard: `tests/wifi-powersave.bats`.
+
+**CeraUI's `revision`/`version`/`build-id` stamps follow the booted slot** [EXISTS]
 
 CeraUI reads `revision` (its commit) and `version` (its CalVer) from
 `/opt/ceralive`, which the `/data/ceralive` bind replaces on the device. Seeding
 `revision` once left the first image's commit on screen after every OTA, next to
-the new package version, and `version` was never seeded. The app layer
-(`mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_build_stamps`) keeps both in
+the new package version, and `version` was never seeded. Newer `ceralive-device`
+builds also ship `build-id`, the UI build the backend accepts Live writes from
+(without the file the check is off). An in-place package upgrade writes it through the
+bind as a regular file, so after the next OTA the backend kept the older build's
+id and refused every Live write from the new page. The app layer
+(`mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_build_stamps`) keeps all three in
 `/usr/libexec/ceralive/ceraui-stamps/` with the `ceralive-device` version they came
 from (`package-version`). Each capture removes the old marker, then every old
 copy, and writes the new marker last, so a new marker only covers that capture's
 copies. Failures log a warning and the build goes on; a failed capture leaves no
 new marker, and if an old marker cannot be removed it stays and capture is
-skipped. On every boot `ceralive-migrate-data` checks `revision` and `version`
+skipped. On every boot `ceralive-migrate-data` checks the three names
 independently. It links each name under `/data/ceralive` to its kept copy only
 if that copy exists and the slot's installed `ceralive-device` matches the marker.
 Both slots use the same link targets. For a missing copy or a package mismatch
@@ -4424,8 +4542,8 @@ and checks regular files against
 the md5sums of the installed package instance (`dpkg-query --control-show
 ceralive-device md5sums`): the package's own file stays, a different one (a stale
 seed, another slot's upgrade) goes. A stale file with the same bytes stays, which
-is harmless. If a query fails, dpkg cannot name one installed instance, or its
-md5sums have no single valid entry for the exact path, regular files are left alone and the row may
+is harmless. When dpkg cannot name one installed instance, or its md5sums have no
+single valid entry for the file, regular files are left alone and the row may
 still show an older stamp. With that metadata present, the row shows the
 installed build or falls back to the dpkg version. The boot side is non-fatal.
 After rollback removes a stale revision, the next boot can try the legacy
@@ -4433,7 +4551,9 @@ After rollback removes a stale revision, the next boot can try the legacy
 and stamp reconciliation. A failed JSON or `public` copy still stops migration.
 Limit: rolling back to an image without this change leaves the links dangling
 there (its seed loop keeps an existing link), and CeraUI falls back to the dpkg
-version.
+version. The same holds for `build-id` after rolling back to an image without
+the `build-id` handling, or to one whose `ceralive-device` ships none: the link
+dangles, the backend reads no build-id, and its UI build check is off.
 Offline guard: `tests/ceraui-build-stamps.test.sh`.
 
 **Seven stock units must be MASKED (never merely disabled) — wait-online is not
@@ -4604,7 +4724,8 @@ the clock synced ONLY because the 2-minute networkd stall pushed
 fixed here, not a contract, since there is no ordering edge between the two units.
 Masking therefore removes no guarantee that ever existed. `chronyd` itself is
 untouched, still enabled by `configure_services`, and still steps the clock
-(`makestep 1 3` in `customize/ceralive-ntp.conf`). **Never mask `chrony.service`** —
+(`makestep 1 3` in `customize/ceralive-ntp.conf`, which also sets `cmdport 0`:
+chronyc reaches chronyd only over its Unix socket in `/run/chrony`). **Never mask `chrony.service`** —
 only its boot-blocking `chrony-wait` sibling. RAUC bundle signature verification IS
 time-sensitive, but it is an on-demand OTA operation, not a boot one.
 
@@ -4748,7 +4869,7 @@ boot of that slot, with no mount to be skipped, hidden or lost. Four rules:
 
 **The journald budget is against `/data`, not the rootfs.** `/var/log` is bind-mounted
 from `/data/log`, so `10-ceralive-journal.conf` states `Storage=persistent` plus an
-explicit `SystemMaxUse=256M` / `SystemKeepFree=1G` / `SystemMaxFiles=16` — a journal
+explicit `SystemMaxUse=256M` / `SystemKeepFree=1G` / `SystemMaxFiles=100`: a journal
 that fills `/data` does not merely lose logs, it breaks OTA downloads, the cert
 store and CeraUI config writes. `RateLimitIntervalSec=`/`RateLimitBurst=` are journald's
 **per-service** limits (`systemd-journald.conf(5)`: "this rate limiting is applied
@@ -4756,6 +4877,24 @@ per-service"), set five times below the upstream default so one runaway unit can
 longer evict every other unit's history — which is how NetworkManager ended up with
 six lines. `Audit=no` stops journald asking the kernel for the audit stream that was
 144 of the last ~350 records on the board; `auditd` is not installed, so nothing reads it.
+
+**The journal's age limit must stay out of reach.** journald judges an archived file
+by where it starts: the earliest of the first-entry time in its name and its inode
+times (`journal-vacuum.c::patch_realtime`). PID 1 starts every boot at
+`/usr/lib/clock-epoch`, the build's fixed date, so the first file of a boot is named
+with that date and the last file of the boot before is archived at it. Only a
+file opened and closed with the clock set counts from its real date. The vacuum
+deletes from the oldest file on and stops at the first one inside every limit.
+With `MaxRetentionSec=1month`, from one month after the build date that was the
+first file with a real date under a month old, whenever the clock was set; a
+board with short boots has no such file and kept the running boot only, without
+its first seconds. The line is `100year` and stays as digits plus
+one unit CeraUI's log page reads (`y` or `year`, not `years`): the page takes its
+ceiling from this file and refuses every retention setting without one.
+`journalctl --vacuum-time` applies the same age rule to the same files. Size,
+keep-free and file count are the limits that bind. Once the build is a month
+old a boot leaves two or three small archived files, so the count stays at
+journald's default of 100: at 16 the journal reached back about seven boots.
 
 **The journal-directory cleanup is a ONE-TIME MIGRATION and must never become a
 collector.** `ceralive-journal-gc` retains the live machine-id's directory plus **at
@@ -4770,9 +4909,11 @@ periodic or unstamped**: a fault that quietly cleans up after itself is a fault
 nobody fixes, and the point of the machine-id work above is that there is nothing
 left to collect.
 
-Guards: `tests/journal-diagnosability.bats` (22 cases — installers and their
-fail-closed legs, both audited defects as absence guards, every malformed shape,
-byte-equality across a simulated reboot AND a simulated A/B slot flip, the adopt
+Guards: `tests/journal-diagnosability.bats` (26 cases: installers and their
+fail-closed legs, the age limit out of reach yet readable by the log page, the
+file count not below journald's default, both
+audited defects as absence guards, every malformed shape, byte-equality across a
+simulated reboot AND a simulated A/B slot flip, the adopt
 path, the restart-only-when-changed rule, the unit ordering, and the GC's
 retention/one-time/candidate-shape/refusal legs) plus
 `tests/systemd-ordering-cycle.test.sh` Part D. Mutation-verified: accepting any
@@ -5157,6 +5298,13 @@ failed add never sends change.
 `CERALIVE_AUDIO_SYSFS_ROOT`, `CERALIVE_AUDIO_RUN_DIR`, and installer destination
 `CERALIVE_LIBEXEC_DIR` support offline fixtures. The helper and installer are
 host-tested; physical no-signal-boot recovery still needs receiver qualification.
+
+`ceralive-hdmirx-audio-watch` (from `mkosi/runtime/ceralive-hdmirx-audio-watch.py`,
+unit in `mkosi/runtime/pipewire/`) calls the same helper once the HDMI receiver locks,
+only while PipeWire lists that card at profile `off` with no input profile and no node
+(a card with any node is never touched), at most 3 accepted times per signal episode.
+A healthy card stops the receiver queries; PipeWire is re-read every 60 s. Tests:
+`tests/audio-card-reprobe.test.sh` and `tests/hdmirx-audio-watch.test.sh`.
 
 This keeps the safe profile policy: the floor's benefit in the degraded set was never
 demonstrated (the node it publishes cannot start without a signal), while its cost is
@@ -5685,7 +5833,10 @@ slot's real `ID_PATH`) the generator emits **NO** generated
 fallback**. The **permanent generic modem rules** in `setup_hardware_access` (the
 "USB Modem Devices (4G/5G)" `dialout` group-tag block) always ship and are NOT
 touched. Only when a board is `status: verified` with `slots:` (`modemN` → `ID_PATH`)
-does the generator emit one `ENV{ID_MM_PHYSDEV_UID}` rule per slot. The status/slots
+does the generator emit `ENV{ID_MM_PHYSDEV_UID}` rules per slot, on the USB device and on
+its tty/usbmisc/net/wwan ports (`<ID_PATH>:*`), so ModemManager's port fallback gives the
+same UID whatever the event order (boot coldplug replays net and tty before the USB device's
+add; a device-only rule splits the slot modem there). The status/slots
 reach the runtime subimage chroot via `CERALIVE_MODEM_PORTS_STATUS`/`_SLOTS`
 (orchestrate.sh `env_names` ↔ `mkosi.conf` `PassEnvironment=`, same lockstep the
 interface-naming vars use). Flipping to `verified` is a separate, hardware-gated
@@ -6088,6 +6239,210 @@ Whether the camera then offers its webcam personality is the camera's own USB-mo
 setting (the Pocket 3 enumerates `2ca3:0020` RNDIS/storage by default and `2ca3:0023` UVC
 in webcam mode); nothing in the image switches it.
 
+**Sink-first reset after a cycle that finds nothing (Rock 5B+, back power confirmed).**
+tcpm picks the state a port reset ends in from the try role: with `preferred_role=source`
+a `port_type` cycle on an empty J11 restarts it in `SRC_UNATTACHED` (`PORT_RESET_WAIT_OFF
+-> SRC_UNATTACHED`, "Start toggling"). On one board, an RM520N-GL in a USB-C carrier
+plugged in minutes later then raised no attach and no tcpm event at all, 2 of 2 times
+(the field symptom: a hub plugged into J11 after boot is never seen). `power_role` keeps
+reading `sink` there, so the rebind guards above never fire either. Each half alone left
+the port in `SNK_UNATTACHED`, and the later plug attached on its own: a fresh probe with
+only the source preference written (2 of 2, `TOGGLING -> SRC_ATTACH_WAIT -> SRC_ATTACHED`
+in 0.2 s), and a fresh probe followed by the same cycle with the DT's sink preference left
+in place (1 of 1). A hot unplug lands tcpm in `SNK_UNATTACHED` by itself
+(`SRC_READY -> SNK_UNATTACHED`); what stuck the port after an unplug was the no-partner
+cycle about 7 s later.
+
+So when a cycle's settle wait ends with no partner, the policy writes
+`preferred_role=sink`, cycles `port_type=source` then `dual` once more, waits
+`CERALIVE_TYPEC_SINK_RESET_SETTLE` (2 s; tcpm picks the state about 100 ms after the
+write, up to about 1 s more when VBUS was on) and writes `source` back. That write only
+sets the try role and does not reset the port. Every cycle that completes, and the
+sink-first reset, writes its time to `/run/ceralive-typec/last-reset` (a cycle whose
+`dual` write is rejected twice restores the recorded `port_type` and stops before that, as
+before, with no sink-first reset). Cycle spacing and the early, late and re-arm settle
+times count from whichever of it and `nopartner` is later; a stamp from the future
+is ignored. A blind cycle owns no attachment and never writes a failure receipt: a partner
+that registers on it or on the sink-first reset is settled as source, and any other is left
+to its own correction, which has a budget per attachment. An attached correction keeps its
+receipt, so a flapping charger still stops. The second reset rewrites the interrupt
+baseline, so its own edges do not earn another cycle. A refused or
+ignored sink preference skips the second cycle with an error line. A `dual` write rejected
+twice inside it restores the recorded `port_type` and the run still returns 0. The
+source-preferred cycle itself is unchanged, so a camera stuck in `SNK_DEBOUNCED` still gets
+it; one that attaches on it has a partner and gets no second reset.
+
+On the same board with this policy: a cold boot with J11 empty ran the three cycles, each
+followed by `SRC_UNATTACHED -> SNK_UNATTACHED` about 120 ms after the sink-first write, and
+a late plug at 134.6 s attached on its own. A hot unplug and a replug 3.6 min later
+attached on its own too, and a modem attached at power-on still came up 3 of 3 times
+through the early rebind. Known limit: tcpm sources VBUS and reads `power_role=source` for about
+5-7 s before it registers the partner (`SRC_SEND_CAPABILITIES` until `SRC_READY` for a
+modem without PD). A rebind that lands in that window cuts a working attach and redoes it.
+Seen once on the late plug (the late rebind 3 s after `SRC_ATTACHED`; partner 10 s later
+than without it), and in each of those three power-on boots, where the early rebind at
+8.4-9.9 s cut an attach tcpm had started at 6.3-6.4 s; all of them recovered. Why the
+FUSB302 misses the attach from `SRC_UNATTACHED` is not established, and no camera was
+tested. Guards: the "typec policy: … sink-first …" cases in `runtime-services.bats`,
+whose fake kernel records the state each reset rests in from the preference active when it
+resolves.
+
+**Source port that never sees its partner (Rock 5B+, back power confirmed).** With a
+plain USB device on J11 through a C-to-A adapter, the FUSB302 can sit toggling in the
+source role with no attach interrupt at all, through every `port_type` cycle and across
+cold boots. A manual `modprobe -r fusb302; modprobe fusb302` recovered it within seconds
+on the bench. The policy instead unbinds and rebinds the one I2C device, which runs the
+same driver remove/probe path without touching other controllers. One cold boot with
+this policy (a Rock 5B+ on back power, an RM520N-GL on J11 through a C-to-A adapter)
+confirmed it: the three cycles at 8/28/60 s found nothing, the rebind ran at 81 s, the
+partner appeared at 88 s and the modem enumerated at 5000 Mbit/s on `fc000000.usb` at
+95 s. Before the rebind the role switch read `device` with no `xhci-hcd` child. One boot
+is a single sample, not a repeat rate.
+
+When the no-partner cycles are used up, `CERALIVE_TYPEC_REPROBE_SETTLE` (20 s) have
+passed since the last one, the source preference is active, `power_role` reads `source`,
+no USB device is enumerated under `fc000000.usb` (a device port `N-M` with M ≥ 1; each
+root hub's own `N-0:1.0` interface does not count, and host role alone is not a working
+data path) and there is still no partner, the recheck rebinds the I2C device behind
+`port0/device`. The driver directory comes from that device's `driver` link: the kernel
+registers the driver as `typec_fusb302` (modalias `i2c:typec_fusb302`); only the module
+file is `fusb302.ko`. Unbind and bind are judged by the driver link, not by the write's
+exit status; an unbound device gets one `drivers_probe` and then one more bind. The gap
+between unbind and bind is `CERALIVE_TYPEC_REBIND_GAP` (1 s, not bench-validated).
+
+The first rebind runs once per boot (`/run/ceralive-typec/reprobe`: `attempted`, written
+before the unbind, then `recovered`, `no-partner`, `port-missing`, `skipped`,
+`failed-unbind` or `failed-bind`), never in the boot-time run, never with a partner present
+and never without confirmed back power. An empty J11 cannot be told from a stuck one in
+sysfs, so on a back-powered boot with nothing plugged in the rebind runs once and ends in an
+info line.
+
+**Early rebind, before the cycles.** On one Rock 5B+ with an RM520N-GL on J11 through a
+C-to-A adapter, the chip was stuck in 6 of 7 stock cold boots, and the late rebind found the
+partner every time. The first `port_type` cycle found it once; the second and third never
+did. Waiting for three cycles plus the settle put the modem's bearer at about 136-139 s
+after power-on. So the first recheck (8 s after boot) that finds the port source with no
+partner now rebinds right away, with every guard above (back power, source preference,
+`power_role` source, nothing enumerated, the driver link, the lock, recheck mode only).
+Five cold boots with this: the rebind ran at about 8.4 s of uptime, the partner came 7.4 s
+later every time, and the bearer was up at a median 65.7 s after power-on (about 72 s
+sooner). It runs once per boot (`reprobe-early` next to `reprobe`, which records the outcome
+as before). A deferral (for example `power_role` still sink) or a skip that touched nothing
+(no I2C device, another driver) lets the same tick's cycle run as before, and the early
+rebind then follows that cycle by `CERALIVE_TYPEC_EARLY_SETTLE` (5 s; the cycle's own run
+already waits `CERALIVE_TYPEC_WAIT` for its partner).
+
+Cost: the rebind re-registers `port0`, udev starts `ceralive-typec-policy.service` again,
+that run waits for the policy lock while the rebind waits for its partner, and the unit is
+ordered `Before=` the media services. CeraUI started 2.2 s later on each of those five
+boots. With an empty J11 the rebind waits the full `CERALIVE_TYPEC_WAIT`, so expect up to
+about 6 s there (not measured).
+
+Every wait in the policy (the rebind's driver-link and partner waits, the ADC retry, the
+post-cycle settle and the role-attribute wait) counts `/proc/uptime`, not bash `SECONDS`:
+at about 23 s of uptime NTP steps the clock of a board without an RTC, and a wall-clock
+deadline taken before the step expires at once. A rebind at about 19 s found its partner
+7.4 s later, but its wait had already given up and recorded `no-partner`. The stamps
+in `nopartner`, `detached` and `reprobe` count the same uptime.
+
+The cycles themselves wait for an idle controller (the front role switch at `device`, no
+USB device, no interrupt for half a second) and a deferred cycle spends no try. So that a
+controller that never goes idle cannot hold the late rebind off for good, it is also due once
+cycles have been deferred for as long as they would have taken (`cycles-deferred`, 110 s).
+The rebinds keep their own guards and do not wait for the role switch.
+
+An early outcome of `no-partner` leaves the late rebind available: after the cycles are
+used up and `CERALIVE_TYPEC_REPROBE_SETTLE`, once (`reprobe-late`), and only while no
+partner has been seen since. Any partner after the early rebind writes `partner-since-early`,
+which closes the late rebind for the rest of the boot whatever the re-arm state (the re-arm
+clears its own files, and `CERALIVE_TYPEC_REARM_MAX=0` creates none). That keeps a device
+plugged in during the first minute or so covered as before. A partner seen after the early
+rebind hands over to the re-arm below instead. An empty J11 now costs two info-logged rebinds per boot (early and late). Every
+other outcome (`recovered`, `skipped`, `failed-*`, a crash that leaves `attempted`)
+keeps the once-per-boot rule.
+
+**Re-arm after a detach.** A hot unplug and replug of the same modem sticks the chip just
+like a cold boot (no partner, `vbus5v0_typec` off), and a second unbind/bind recovered it on
+the bench within 14 s. So once a partner has been seen after this boot's rebind (outcome
+`recovered`, `no-partner` or `port-missing`; never after `skipped` or a failed rebind) and
+then disappears, the recheck records the detach time (`detached`) and allows one more
+rebind once the port has stayed partnerless for `CERALIVE_TYPEC_REARM_SETTLE` (30 s) and
+`CERALIVE_TYPEC_REPROBE_SETTLE` has passed since the last `port_type` cycle. All the other
+guards stay the same: back power, source preference, `power_role` source, the
+`typec_fusb302` driver link, and the policy lock, which the cycles also hold. A partner
+that returns within the settle time cancels it. Re-arm rebinds are labelled `re-arm k/3`
+and capped at `CERALIVE_TYPEC_REARM_MAX` (3) per boot (`rearm` counts them). A deferral
+does not spend one and lets that tick's `port_type` cycles run, since after a charger or
+camera leaves, the port may need a cycle to become source again. A partner that comes
+back just before the unbind keeps the earlier outcome, so the next detach still re-arms,
+and the count stays unspent. A driver or I2C skip in re-arm mode clears the pending
+re-arm. The boot-time and udev runs never re-arm. An empty port after an unplug costs one info-logged rebind and cannot
+loop, because only a partner that appears again re-arms another. Known gap: a modem
+plugged in after that rebind has already run on the empty port (a swap slower than the
+settle time) is not recovered until the next boot.
+Every decision is journaled with the `fusb302-reprobe:` tag and a syslog priority prefix,
+so `journalctl -p warning` shows failures; deferrals log once per reason. If `port0` is
+absent the Rock recheck logs that once per change and makes no connector writes until it
+returns; the boot-time run, which can start before the driver registers the port, only
+notes "not registered yet".
+Residual risk: a TCPM worker wedged in I2C could block the unbind in D state; the recheck
+unit then times out holding the lock (boot is not held), as a manual module unload would.
+Guards: the "typec policy: fusb302 rebind …" cases and their neighbours in
+`runtime-services.bats` drive a mocked sysfs whose fake kernel removes and restores the
+driver link and `port0` and can create the partner.
+
+**Host with a partner, but no device on the bus (role wake).** On a Rock 5B+ with an
+RM520N-GL on J11 through a C-to-A adapter, plugged in before power-on, the early rebind
+found the partner and `port0` settled as source/host with VBUS on; the role switch
+(`fc000000.usb/usb_role/fc000000.usb-role-switch/role`) read `host` and the controller's
+`xhci-hcd` was bound, yet both xHCI ports stayed in RxDetect with no connect: nothing in
+10 and 13 minutes on two cold boots, 163 s and 242 s on two more, and up by itself only
+after 9 min on a warm reboot. Writing `device`, waiting 3 s and writing `host` brought the
+modem up about 5 s later (2 of 2, 3-4 min after boot). Type-C never sees this state, so no
+step above acts on it. The recheck now does: with back power present, a partner, `port0`
+source/host, the role switch at `host` and nothing enumerated under `fc000000.usb` (the same
+device-port test as the rebind) for `CERALIVE_TYPEC_WAKE_SETTLE` (20 s, counted from the first
+recheck that sees it), it writes `device`, waits `CERALIVE_TYPEC_WAKE_GAP` (3 s) and writes
+`host`. The first `CERALIVE_TYPEC_WAKE_MAX` (3) wakes of an attach come
+`CERALIVE_TYPEC_WAKE_SPACING` (30 s) apart, later ones `CERALIVE_TYPEC_WAKE_SLOW_SPACING`
+(300 s) apart, all within `CERALIVE_TYPEC_WAKE_BOOT_MAX` (10) per boot (`wake-count`,
+`wake-boot`, recorded before the first write). The slow wakes cover a modem plugged into a
+C-to-A adapter already in J11, which is no Type-C attach, and a controller that needs a later
+wake. Once a device has enumerated in an attach, a device that leaves gets
+`CERALIVE_TYPEC_WAKE_LOST_SETTLE` (60 s) first, so a modem restarting on its own is not cut
+short. An empty adapter or a charge-only partner costs those wakes and two info lines. dwc3
+maps a role of `none` (tcpm on a detach) to its default, `device`, so a detach during the gap
+reads like the wake's own write. Right before each `host` write (the first and the one retry)
+the wake reads, fresh, that the same attach is there (the partner directory's inode, taken
+when the wake began) and that `port0` still reads source/host; otherwise it leaves the port
+to the Type-C driver. dwc3 applies a role in a work item (the last request wins), so the
+`host` read-back is polled for `CERALIVE_TYPEC_WAKE_READBACK` (3 s, at most 1 s per poll). Userspace cannot
+take tcpm's lock, and tcpm requests a new role (a data-role swap, a detach) before it
+publishes `data_role`, so a `host` write can still land after such a request. After each
+accepted `host` write the wake therefore waits `CERALIVE_TYPEC_WAKE_YIELD` (1 s), reads Type-C
+again, and if it no longer reads this attach at source/host, hands the role back: with a partner,
+the role Type-C now reads (`device` after a data-role swap); with no partner, nothing,
+because tcpm sets `host` on an attach before it registers the partner, so writing `none`
+could strand a replug in progress, and after a real detach tcpm sets the role itself. A
+marker found later that no longer belongs to a source/host attach gets the same hand-back. A
+`wake-restore` marker holding that attach's identity is written before the `device` write and
+cleared only once an accepted `host` write of its own reads back and survives that check; two
+refused `host` writes keep it, even when the old `host` still reads back. A wake killed in the gap
+(even with its `device` request still queued and `host` still reading back), or a `host` that
+does not take (logged at error), is therefore put back to `host` by a later tick while the
+same attach reads source/host; a new attach or another Type-C decision drops it. Timing
+inputs are checked as text before any arithmetic (no leading zeros, at most six digits); the
+gap stays below 10 s, the read-back at most 10 s and the yield below 4 s, so a wake behind the
+20 s lock wait (about 45 s at these maxima) stays inside the unit's 60 s start timeout. The `role` file exists only where the kernel lets
+userspace control the switch (`7.2.0-ceralive11` does); without it the recheck logs that once
+per boot and never writes. dwc3 skips its mode re-initialisation when asked for the role it
+already has, so tcpm's own host request on attach cannot do what the toggle does.
+The role switch does not touch VBUS or the Type-C state. Journal tag
+`usb-role-wake:`. Never in the boot-time or udev runs. The same kernel build had enumerated this modem on
+J11 on another board, so this is not a kernel regression between builds; the root cause in
+the controller or PHY is open. Guards: the "typec policy: … role wake …"
+cases in `runtime-services.bats`, whose fake role switch records every write.
+
 Guards: `runtime-services.bats` §18d "typec policy" covers installer +
 enablement with the legacy script/unit asserted ABSENT, the udev handoff (both
 `typec_partner` and `typec_port` add events, exactly two `SYSTEMD_WANTS+=`, zero
@@ -6467,3 +6822,107 @@ against synthetic fixtures, and the inventory above was read off a real board.
 The 2026-09-15 Rock RGA candidate booted with the unit, but that receipt does not
 record heartbeat blink or card-activity flicker. Those visual checks remain
 separate from kernel-pin acceptance; no fleet release is inferred.
+
+## Remote-access enrollment contract (CeraUI Remote access card)
+
+Images built with `CERALIVE_TAILSCALE=1` (`mkosi/customize/postinst.d/remote-access.sh`)
+accept a Tailscale auth key from two sources: a key file on the FAT BOOT partition,
+and CeraUI's Remote access card. Both are handled by one oneshot,
+`ceralive-tailscale-enroll.service` (`/usr/local/sbin/ceralive-tailscale-enroll`).
+These names, paths and formats are a stable interface; change them only together
+with the card.
+
+- **Detect:** the card offers "Join" on this path only when
+  `systemctl show -p LoadState --value ceralive-tailscale-enroll.service` is `loaded`.
+- **Directory:** `/data/tailscale-enroll`, root:root 0700, created at boot by
+  `ceralive-migrate-data`. That step is non-fatal: a problem there only logs a
+  warning and never stops the other `/data` binds. The directory is deliberately not
+  tailscaled's state directory (`/var/lib/tailscale`, owned by the unprivileged
+  `ceralive-tailscale` account), so that account can never place files that root
+  then follows.
+- **Key file format:** line 1 is the `tskey-auth-…` key; optional line 2 is the
+  machine name, `^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$` (an invalid name is ignored).
+  Nothing else: at most two non-empty lines, at most 1 KiB, a UTF-8 BOM and
+  whitespace are tolerated.
+- **What the card writes (as root):** one file, `incoming-authkey`, in that format.
+  It writes a tmp file in the same directory with mode 0600 and renames it into
+  place, then runs `systemctl start --no-block ceralive-tailscale-enroll.service`.
+  The card touches no other file. A later drop simply replaces an unclaimed
+  `incoming-authkey`. `systemctl enable tailscaled` is not needed: the image ships it
+  enabled and conditioned on state or a pending key.
+- **What the unit does:** it is the only writer of `pending-authkey` (same two-line
+  format), `enroll-status`, `joined-once`, `state-ours`, `prior-login` and
+  `ssh-off-node`, and holds
+  `.lock` (flock) for each whole run.
+  - It claims `incoming-authkey` by renaming it to `.claimed`, so a drop that
+    arrives meanwhile stays separate.
+  - It validates the key, resets `enroll-status` to `pending 0 0 new-key`, replaces
+    `pending-authkey` with one rename, and tries the key at once, ignoring an older
+    key's back-off.
+  - It keeps claiming while new drops arrive, so the newest key is the one tried.
+    A drop during an attempt is used right after that attempt.
+  - Each run starts by re-adopting a leftover `.claimed` and removing temporary
+    files, so a crash at any point loses nothing.
+  - If a BOOT file and an incoming key arrive together, the incoming key wins.
+- **Rejected input:** anything that is not a regular file (links, FIFOs, devices) is
+  unlinked without being followed, and so is a file not in the format above.
+  Empty incoming directories are removed. Populated ones are moved to a private
+  `.rejected.*` directory for inspection. No key text is logged.
+- **What the card reads:** `enroll-status`, one line
+  `<state> <attempts> <next-epoch> <reason>` with `<state>` one of `pending`,
+  `joined`, `gave-up`. The reason is free text and may contain spaces, so parse the
+  first field. `pending-authkey` exists while a key waits (presence only; don't read
+  it), and `joined-once` exists after the first successful join.
+  After a join the reason is `ok`, `ok-without-tailnet-ssh` (see below) or
+  `ok-auto-update-not-pinned` (the pin failed for another reason; tailscaled
+  re-applies it at its next start).
+- **Giving up:** a refused key, or 100 failed attempts (back-off 2 to 30 minutes),
+  ends in `gave-up` and removes the key. So does a new key for a box that is still
+  logged in to a tailnet without Tailscale SSH: tailscaled refuses that `up` until
+  the box is forgotten there. `/var/lib/tailscale/tailscaled.state` is
+  removed only when all three hold:
+  - this enrollment created it (`state-ours`, written before tailscaled first ran
+    without state);
+  - the box never joined;
+  - tailscaled reports `NeedsLogin` without a node key. `NoState` can describe
+    a registered node waiting for control, so the state is kept.
+
+  A state that existed before (for example an older box after an OTA) is never
+  removed.
+- **Auto-update:** `tailscale up` resets the auto-update preference to unset (measured
+  on 1.104.7). After any `up` the card runs
+  `tailscale set --auto-update=false --update-check=false`. tailscaled also re-applies
+  it at every start (`ExecStartPost`).
+- **Tailnets without Tailscale SSH:** the enrollment joins with `--ssh`. If the
+  tailnet's policy does not grant the node the SSH capability, tailscaled accepts
+  that first `up` (it has no netmap yet) but then refuses every pref change while
+  SSH is on, including this pin, `tailscale down` and `tailscale logout` ("Unable to
+  enable local Tailscale SSH server; not enabled on Tailnet", measured on 1.104.7).
+  The enrollment then turns SSH off in the same `set` as the pin and reports
+  `ok-without-tailnet-ssh`. To get Tailscale SSH later, allow it in the tailnet
+  policy and enroll the box again with a new key.
+  A keyed `up` that times out (for example while waiting for device approval) may
+  still have registered the box; the retry's `up --ssh` is then refused the same
+  way. Before the keyed `up` first runs for a pending key, the unit writes
+  `prior-login` = `<yes|no> <inode of pending-authkey>` (`yes` when tailscaled
+  already holds a node key), through a synced temporary file and a synced
+  rename, so a power cut cannot lose it once `up` may have registered the box. It
+  stays until the attempt's result is on disk. If tailscaled does not answer
+  that check, the keyed `up` does not run (the attempt counts and backs off). On
+  that refusal, `no` for the current pending key means this key registered the
+  box: the join is finished with the same pin step and reports
+  `ok-without-tailnet-ssh`. Anything else means the login predates the key, and
+  the enrollment gives up as described under "Giving up".
+- **What CeraUI may also read:** `ssh-off-node` (0644, one line: the stable node
+  ID, `tailscale status --json` `Self.ID`) names the node whose Tailscale SSH the
+  enrollment turned off. The stable ID survives a node key rotation; a new login
+  gets a new one. It is written when SSH is turned off and removed only by a later
+  join that keeps SSH on, so a failed later key does not erase it. The card shows
+  its note while that ID is the daemon's current one and `RunSSH` is still false.
+- **Durability:** `prior-login` and `ssh-off-node` are written through a synced
+  temporary file and a synced rename, and each step is checked; if the login
+  check cannot be stored, the keyed `up` does not run. A join's result line is
+  synced before its pending key is consumed.
+- **Loopback fence:** tailnet peers reach only TCP 18080 (CeraUI backend) on the box
+  (`tailscaled-loopback.nft`, matched by tailscaled's account). Tailscale SSH sessions
+  run as `ceralive-tailscale` and become root with `sudo`.

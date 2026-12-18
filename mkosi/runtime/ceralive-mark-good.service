@@ -1,0 +1,16 @@
+[Unit]
+Description=CeraLive confirm the healthy booted RAUC slot
+Requires=boot-complete.target
+After=boot-complete.target
+
+[Service]
+Type=oneshot
+# Keep boot-scoped markers and kernel confirmation together with RAUC success.
+ExecStart=/usr/local/bin/ceralive-healthcheck.sh --mark-good
+# Count even when the update agent never starts a mirror during this boot.
+# If preflight is busy, a later mirror/stage attempt can record this boot.
+ExecStartPost=-/usr/libexec/ceralive/ceralive-slot-sync observe
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

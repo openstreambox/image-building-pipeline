@@ -5,10 +5,12 @@ RAUC_BUNDLE_INSPECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${RAUC_BUNDLE_INSPECT_DIR}/shared/layout.sh"
 
 rauc_bundle_verify_and_compatible() {
-  local bundle="$1" keyring="$2" info expected_size
+  local bundle="$1" keyring="$2" info compatible expected_size
   info="$(rauc info -C keyring:check-purpose=codesign \
     --output-format=json --keyring="${keyring}" "${bundle}")" || return 1
-  expected_size=$(( $(ceralive_rootfs_mb) * 1024 * 1024 ))
+  compatible="$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d["compatible"],str) and d["compatible"]; print(d["compatible"])' <<<"${info}")" || return 1
+  # Size follows the authenticated compatible, never an ambient build-board env.
+  expected_size=$(( $(BOARD_ID="${compatible#ceralive-}" ceralive_rootfs_mb) * 1024 * 1024 ))
   python3 -c '
 import json
 import sys

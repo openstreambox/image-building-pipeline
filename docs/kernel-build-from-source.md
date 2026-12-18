@@ -43,13 +43,35 @@ Two overlays exist, and both build from pinned source:
 
 ## 1. The variant model
 
-### Current pin — Rock sink-first Type-C, island v2026.9.5
+### Current pin — rtw89 flush_sta drop and mt76 USB transmit fixes on the Rock sink-first series
 
 `manifests/families/rk3588.yaml` pins `patches_commit`
+`2e321ba8e5f8e0c281296ae866da73d71e590039` from
+[openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches).
+Its 35-entry series is the 32-entry series below plus two upstream mt76 commits,
+unchanged and in upstream order, and one first-party rtw89 patch.
+`f5dd4833463e` (slot 0058) and `82856da2d3b6` (slot 0059) together free each
+transmit buffer exactly once when a MediaTek USB adapter cannot accept it.
+Slot 0060 gives rtw89 a per-station flush: when mac80211 removes or de-authorizes
+a station, the frames still queued in hardware for that station are dropped
+instead of waited out, and the wait for the rest of the queue is capped at about
+20 ms. Key removal after a station interface has left its AP takes the same
+per-station drop; every other flush keeps the stock 200 ms wait. Package revision
+16 also enables `CONFIG_MT7921U`, `CONFIG_MT7925U` and `CONFIG_DUMMY`. Revisions
+12 to 15 are claimed by unmerged candidates and are not used. Source and
+resolved-config checks do not qualify a radio or a board boot.
+
+### Previous pin — Rock sink-first Type-C, island v2026.9.5
+
+Revision 11 pinned `patches_commit`
 `bc7e44fa35d3eded23567dd48e65f6dc799f4b34`, the merged
 [kernel-patches PR #28](https://github.com/CERALIVE/rk3588-kernel-patches/pull/28).
 Its 32-entry series retires patch 0029's Rock 5B+ Try.SRC preference, leaving
 that connector's default at sink while the Orange Pi 5 Plus stays source.
+Fork candidate package revision 11 adds explicit rfkill requirements to it. A
+candidate B-key patch (0052, a FULL_CARD_POWER_OFF# off-on delay, revision 10)
+was refuted on hardware and is not in the series; the ROCK 5B+ slot power order
+lives in the boot script ([internal modem guide](rock5bplus-internal-modem.md)).
 Resolved-config and DTB-only proof do not qualify a kernel build or board boot.
 
 ### Previous pin — island v2026.9.5
@@ -474,13 +496,19 @@ The kernel epoch comes from the pinned kernel commit's **committer** time in
 the verified clone, before patches are applied, for image and kernel-only
 builds alike. It does not use image-repository HEAD or an ambient epoch override.
 Debian packaging timestamps, including its changelog, use that same pinned epoch.
-The production source pin is `7.2.0-ceralive9`, disabling the RK3588 family's
-excluded discrete GPU, Intel integrated GPU, datacenter NIC and Intel IPU drivers.
-Every symbol from `HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment
-and independently forbidden by the production config gate. All 18 names exist
-in upstream v7.2; the source and kernel-patches PR #28 pins are unchanged.
-Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 8 must never
+The fork candidate source pin is `7.2.0-ceralive17`, not built yet. It is revision 16
+with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
+and Intel IPU drivers disabled, as in CERALIVE revision 9. Every symbol from
+`HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment and independently
+forbidden by the production config gate. Revision 16 added the rtw89 flush_sta drop,
+the mt76 USB transmit fixes, the MediaTek USB Wi-Fi drivers and the dummy driver
+to revision 11, which added explicit rfkill requirements to the fork's revision 9 (the
+ramoops reservation) on top of revision 8, which added nftables reject for
+NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
+the kernel-patches PR #28 pin. Revision 10 was an unpublished candidate and is retired.
+Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 16 must never
 be reissued with changed bytes.
+
 The family fingerprint excludes DTB paths and local container image IDs, but
 includes Dockerfile bytes, base digest, sorted package/version/architecture
 closure, compiler version, kernel scripts, config fragments and closure gates.
@@ -507,8 +535,9 @@ all-module compatibility allowlist.
 
 `tests/fixtures/kernel-firmware-v7.2.json` records real module metadata,
 built-in dependencies, and the pinned archive's file/link names and
-targets, not payload blobs. Its module provenance must match the current source,
-patch, kernel release and package revision exactly. The regression also rejects
+targets, not payload blobs. It is the archive of CERALIVE revision 9; recapture it
+from the first build of revision 17, which adds the fork's patches and drivers. The
+regression binds that provenance and the current source and patch pins. It also rejects
 excluded module paths and any remaining `nvidia/` consumer. It reconstructs
 the namespace, checks the image-equivalent closure and removes required
 Bluetooth payloads to prove the gate still rejects them.
@@ -567,11 +596,43 @@ fragment content in defconfig mode), output variant/identity, build timestamp,
 actual builder image identity, Dockerfile and kernel build/verifier script bytes;
 mtimes never participate. Every hit verifies the manifest's three SHA-256 values,
 the package identity and board DTB, and the config-survival/required/forbidden
-symbol checks. A corrupt or invalid entry is deleted and rebuilt. `=0` disables
-lookup and store; other values are rejected. The per-key flock protects both
-copy-out and atomic publication. `tests/kernel-artifact-cache.test.sh` pins the
-offline contract; a runner cache-hit time remains unmeasured because the current
-audit workflow deletes `mkosi/cache` before and after every run.
+symbol checks. Each entry's `manifest.json` (format
+`ceralive-kernel-artifact-cache/2`) also records its key and the three values the
+key derives from (input fingerprint, builder image id, board DTB path). A hit is
+refused when the recorded key is not the requested one, when the recorded inputs
+do not derive it, or when they are not this build's inputs, so an entry renamed
+or copied under another key, or left by an older format, is never staged. A
+refused entry is evicted and the kernel rebuilt: a current-format entry moves to
+`.quarantine/` (the newest eight are kept) as evidence, an older-format or
+incomplete one is deleted. `=0` disables lookup and store; other values are
+rejected. The per-key flock protects copy-out and atomic publication; the first
+intact entry for a key wins. A later build that produced a different deb for the
+same key is not reproducible: a `CERALIVE_BUILD_MODE=production` build stops
+before staging either deb, other builds keep the first entry and log both
+digests. A store whose inputs changed during the build (the key no longer
+derives) is skipped with a warning, and `.pending.*`/`.remote.*` directories
+left by interrupted stores are swept after six hours.
+`tests/kernel-artifact-cache.test.sh` pins the offline contract; a runner
+cache-hit time remains unmeasured because the current audit workflow deletes
+`mkosi/cache` before and after every run.
+
+**Shared across checkouts.** `CERALIVE_KERNEL_CACHE_DIR=<absolute dir>` moves the
+artifact cache, the ccache and the default source mirror out of the checkout, to
+`kernel-artifacts/`, `kernel-ccache/` and the mirror leaf under that directory,
+so every checkout or worktree on one host reuses them. Unset keeps the in-tree
+paths. The root and `kernel-artifacts/` must be owned by the invoking user and
+not group or other writable, and the path must be absolute without `:` or `,`;
+anything else is refused before any kernel work starts. The key uses
+checkout-relative paths, so two checkouts of the same tree compute the same key.
+`--ccache-dir` and `CERALIVE_KERNEL_SRC_MIRROR_DIR` still win.
+
+The ccache is mounted from a per-builder-image leaf, `<ccache dir>/<image id>`.
+ccache's default compiler check stats only the gcc driver, not the assembler or
+linker, so one directory never serves two toolchains; within one image the
+container always compiles in `/src/linux`, so checkouts share objects. Under a
+rootful Docker daemon the container hands `/ccache` back to the invoking user
+on exit. A cold build is `CERALIVE_KERNEL_ARTIFACT_CACHE=0` with a fresh
+`--ccache-dir`; it must produce the same deb as a cache hit.
 
 **Validated, not assumed.** Before staging, the built `.deb` is checked on four
 axes against the manifest: control `Package:`, control `Version:`, control
@@ -897,12 +958,88 @@ non-Image payload (fatal), and a re-run (idempotent).
 
 ---
 
+## SHA-pinned kernel reuse
+
+A kernel that was built once from pinned inputs does not need to be compiled
+again for every image. `manifests/kernel/pins/<package_version>.json`
+(format `ceralive-kernel-pin/2`) pins the exact bytes of one cold build (sha256
+of the `.deb`, `resolved.config` and `built-modules.txt`) and every input that
+build used. The inputs are the producer fingerprint's own lists,
+`kernel_input_values` and `kernel_input_files` in `lib/kernel/artifact-cache.sh`:
+the manifest's source, patch, config and builder pins, the variant, package and
+release names, and every input file by path and digest (config fragments, the
+ramoops script and reservation, the builder Dockerfile, the producer scripts
+including the container build script, the verifiers and symbol lists). A new
+producer input therefore reaches the cache key and the pin together. The three
+values only known inside the builder (package closure, compiler banner, kernel
+commit epoch) are in the pinned `kernel-artifact.json` record and are compared
+by `verify`. The pin also records the pipeline commit, the builder image id and
+that the build was cold. `lib/kernel/released.sh` handles pins through
+`lib/kernel/pinned.sh`; neither file is a producer input.
+
+At `[2b/9]`, when a pin exists for the manifest's `package_version`, the
+current inputs must equal the pinned ones, or the build stops: the tree asks
+for a different kernel than the pinned one. Any change to a producer input,
+including producer code, therefore needs a new pin from a new cold build. The
+pinned bytes are then taken from a trusted store without compiling: first the
+kernel artifact cache, looked up by content (skipped with
+`CERALIVE_KERNEL_ARTIFACT_CACHE=0`), then each base URL in the pin's `sources`
+(HTTPS only, redirects only to HTTPS, so a release-asset URL works;
+`<base>/<file>` for the three files; `CERALIVE_KERNEL_PIN_FETCH_TIMEOUT` seconds
+per file, default 1800). Every candidate is re-hashed against the pin and passes
+the same four-axis deb and Kconfig gates as a fresh build. Pin paths build or
+stage into a private directory and publish into `--out` only after the checks,
+so `--out` never holds a kernel that differs from its pin. A production build
+refuses `CERALIVE_KERNEL_PIN_DIR` and uses the in-tree pin. `write` and every
+production build re-resolve the committed manifest in a clean environment and
+stop if any `KERNEL_SOURCE_*` value the producer reads differs from it, so an
+environment override can neither be pinned nor released.
+
+`CERALIVE_KERNEL_PIN` selects the policy:
+
+- `auto` (default): stage the pinned bytes; if no store has them, compile and
+  stop unless the result equals the pin.
+- `require`: release builds. Stage the pinned bytes or stop; never compile.
+  In `CERALIVE_BUILD_MODE=production` the pin must also carry at least one
+  recorded independent cold `verify` in `reproduced`.
+- `verify`: the periodic proof that the kernel still builds. Always a cold
+  compile (the artifact cache is switched off and a fresh ccache is used; a
+  `--ccache-dir` is refused), which must reproduce the pinned bytes and the
+  pinned builder record. It writes `kernel-pin-verify.json` next to the kernel;
+  `CERALIVE_KERNEL_PIN_RECORD=1` also appends the run to the pin's `reproduced`
+  list (committed inputs only). Example:
+  `CERALIVE_KERNEL_PIN=verify ./build rk3588 --kernel-only`.
+- `write`: create the pin. Refuses an existing pin and a checkout with any
+  modified, staged or untracked file (the manifests decide the source pins, so
+  the whole tree must be committed), then compiles cold and writes the pin from
+  that build.
+  `CERALIVE_KERNEL_PIN_SOURCES` (space-separated HTTPS base URLs) fills
+  `sources`. Commit the pin together with a second cold `verify` run recorded
+  in `reproduced`.
+- `0`: ignore pins.
+
+`tests/kernel-pin.test.sh` runs these paths through the real entrypoint with
+only the compiler boundary stubbed.
+
 ## Released kernel reuse [EXISTS]
 
 Kernels and images are built locally on the owner's workstation. These gates
 consume artifacts; they do not authorize publication or add a kernel workflow.
 See the [kernel release runbook](kernel-release.md) for the production source
 pin and signed APT availability requirements. Publication remains owner-gated.
+
+The fork candidate source pin is `7.2.0-ceralive17`, not built yet. It is revision 16
+with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
+and Intel IPU drivers disabled, as in CERALIVE revision 9. Every symbol from
+`HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment and independently
+forbidden by the production config gate. Revision 16 added the rtw89 flush_sta drop,
+the mt76 USB transmit fixes, the MediaTek USB Wi-Fi drivers and the dummy driver
+to revision 11, which added explicit rfkill requirements to the fork's revision 9 (the
+ramoops reservation) on top of revision 8, which added nftables reject for
+NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
+the kernel-patches PR #28 pin. Revision 10 was an unpublished candidate and is retired.
+Publication remains owner-gated.
+
 
 Release admission, `--fingerprint-from` and `--reuse-deb` live in the separate
 `lib/kernel/released.sh` entrypoint, selected by the orchestration layer.

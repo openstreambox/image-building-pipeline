@@ -16,7 +16,10 @@
 #                      from the pre-AP scan cache (single radio can't scan in AP mode)
 #                      and free-text entry is always allowed. A prior failed attempt is
 #                      shown as an error banner (read from the last-error marker).
-#   POST /           → validate ssid/passphrase, write the NM profile via nmcli
+#   POST /           → validate ssid/passphrase, mark the join pending (pending-join,
+#                      so a box that loses power before the join is verified does not
+#                      count the profile as a working network on the next boot), write
+#                      the NM profile via nmcli
 #                      (credentials go ONLY into NM's /data-backed store — never a file),
 #                      answer with a "connecting…" page, then trigger the DETACHED
 #                      handoff worker `ceralive-provision connect <con>` via systemd-run
@@ -44,8 +47,14 @@ STATE_DIR="${CERALIVE_PROVISION_STATE_DIR:-/data/ceralive/provision}"
 ACTIVE_FLAG="${CERALIVE_PROVISION_ACTIVE_FLAG:-${STATE_DIR}/portal-active}"
 SCAN_CACHE="${CERALIVE_PROVISION_SCAN_CACHE:-${STATE_DIR}/scan.txt}"
 ERROR_MARKER="${CERALIVE_PROVISION_ERROR_MARKER:-${STATE_DIR}/last-error}"
+PENDING_JOIN="${CERALIVE_PROVISION_PENDING_JOIN:-${STATE_DIR}/pending-join}"
+JOIN_LOCK="${CERALIVE_PROVISION_JOIN_LOCK:-${STATE_DIR}/pending-join.lock}"   # shared with ceralive-provision
+JOIN_LOCK_WAIT="${CERALIVE_JOIN_LOCK_WAIT:-10}"
+JOIN_UUID_SOURCE="${CERALIVE_JOIN_UUID_SOURCE:-/proc/sys/kernel/random/uuid}"  # fresh UUID for each saved profile
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 HOSTNAME_FILE="${CERALIVE_HOSTNAME_FILE:-/etc/hostname}"
 HOST_INDEX_FILE="${CERALIVE_HOSTNAME_INDEX_FILE:-/etc/ceralive/host_index}"
+HOST_BASE_FILE="${CERALIVE_HOSTNAME_BASE_FILE:-/etc/ceralive/hostname_base}"
 HOSTNAME_BIN="${CERALIVE_HOSTNAME_BIN:-hostname}"
 BUSCTL="${CERALIVE_BUSCTL:-busctl}"
 TIMEOUT="${CERALIVE_TIMEOUT:-timeout}"
@@ -129,17 +138,18 @@ avahi_publishes() {
 # hostname agree. During an in-flight first-boot claim the portal must not
 # advertise the factory seed as though it were the final reachable address.
 committed_mdns_name() {
-  local index static_name runtime_name expected
+  local base=ceralive index static_name runtime_name expected
   [ -r "${HOST_INDEX_FILE}" ] && [ -r "${HOSTNAME_FILE}" ] || return 1
   index="$(cat -- "${HOST_INDEX_FILE}")" || return 1
   static_name="$(cat -- "${HOSTNAME_FILE}")" || return 1
   runtime_name="$("${HOSTNAME_BIN}" 2>/dev/null)" || return 1
   [[ "${index}" =~ ^[1-9][0-9]*$ ]] && (( index <= 9999 )) || return 1
-  if [ "${index}" = 1 ]; then
-    expected="ceralive"
-  else
-    expected="ceralive${index}"
+  if [ -e "${HOST_BASE_FILE}" ]; then
+    base="$(cat -- "${HOST_BASE_FILE}")" || return 1
+    [[ "${base}" =~ ^ceralive-[0-9a-f]{12}$ ]] || return 1
   fi
+  expected="${base}"
+  [ "${index}" = 1 ] || expected+="${index}"
   [ "${static_name}" = "${expected}" ] && [ "${runtime_name}" = "${expected}" ] || return 1
   avahi_publishes "${expected}" || return 1
   printf '%s.local' "${expected}"
@@ -252,7 +262,7 @@ render_connecting() {
   if [ -n "${mdns_name}" ]; then
     destination="at <b>$(html_escape "${mdns_name}")</b>"
   else
-    destination='using its selected deterministic address: <b>ceralive.local</b>, then <b>ceralive2.local</b>, <b>ceralive3.local</b>, and so on'
+    destination='using the CeraLive hostname shown on the device or the address assigned by your router'
   fi
   { page_head "Connecting…"
     printf '  <h1>Connecting to %s…</h1>\n' "${ssid}"
@@ -293,27 +303,125 @@ HTML
 }
 
 # --- credential handoff -------------------------------------------------------
-# Persist the user's network as a NM profile (credentials land ONLY in NM storage).
-# Fixed con-name → retries overwrite cleanly; counted by the provision trigger so the
-# portal stays down on the next boot once a profile exists (EC4).
-# stdout is the client socket. Discard stderr too: diagnostics can echo form values.
-write_user_profile() {
-  local ssid="$1" psk="$2"
-  local -a add=(connection add type wifi con-name "${USER_CON_NAME}" ifname "${AP_IFACE}"
-                ssid "${ssid}" autoconnect yes)
-  [ -n "${psk}" ] && add+=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "${psk}")
-  "${NMCLI}" connection delete "${USER_CON_NAME}" >/dev/null 2>&1 || true
-  "${NMCLI}" "${add[@]}" >/dev/null 2>&1
+# Every attempt gets its own profile UUID, recorded in pending-join BEFORE the profile
+# is saved. The provision trigger does not count a profile pending-join names, and
+# whoever settles the attempt (this handler on a failed save, the connect worker, the
+# next boot) retires the record only while it still names that attempt. The portal
+# accepts parallel connections, so the whole save runs under the join lock.
+
+# Take the join lock (shared with ceralive-provision). Non-zero when it is not held.
+join_lock() {
+  mkdir -p "${STATE_DIR}" 2>/dev/null
+  exec {JOIN_LOCK_FD}>>"${JOIN_LOCK}" || return 1
+  flock -w "${JOIN_LOCK_WAIT}" "${JOIN_LOCK_FD}" && return 0
+  join_unlock
+  return 1
+}
+join_unlock() {
+  [ -n "${JOIN_LOCK_FD:-}" ] && exec {JOIN_LOCK_FD}>&-
+  JOIN_LOCK_FD=""
 }
 
-# Fire the detached handoff worker in its own transient unit so it survives this
+# Remove pending-join only if it still names the attempt with UUID $1, under the join
+# lock (taken here unless the caller holds it). Non-zero when it names $1 and stays.
+retire_pending_join() {
+  local uuid="$1" took=0 rc=0
+  if [ -z "${JOIN_LOCK_FD:-}" ]; then
+    join_lock || { log "could not take ${JOIN_LOCK}; ${PENDING_JOIN} kept"; return 1; }
+    took=1
+  fi
+  if grep -qx "uuid=${uuid}" "${PENDING_JOIN}" 2>/dev/null; then
+    rm -f "${PENDING_JOIN}" 2>/dev/null && [ ! -e "${PENDING_JOIN}" ] || rc=1
+  fi
+  [ "${took}" = 1 ] && join_unlock
+  return "${rc}"
+}
+
+# NM's profile listing, as in ceralive-provision: UUID and TYPE are fields 1 and 2, the
+# name (nmcli-escaped: `\:`, `\\`) is the rest; NM_AWK's nm_name() unescapes it.
+# Non-zero when NM cannot be read.
+nm_profiles() { "${NMCLI}" -t -f UUID,TYPE,NAME connection show 2>/dev/null; }
+# shellcheck disable=SC2016
+NM_AWK='function nm_name(  s, o, i, c) { s = substr($0, length($1) + length($2) + 3); o = ""
+          for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c == "\\" && i < length(s)) c = substr(s, ++i, 1); o = o c }
+          return o }
+'
+
+# Persist the user's network as a NM profile with UUID $3 (credentials land ONLY in NM
+# storage). The fixed con-name is what the provision trigger and worker look for.
+# stdout is the client socket here, so nmcli's "successfully added" line would go out
+# ahead of the HTTP status line. Discard stderr too: diagnostics can echo form values,
+# so the journal gets the exit status only.
+write_user_profile() {
+  local ssid="$1" psk="$2" uuid="$3" rc=0
+  local -a add=(connection add type wifi con-name "${USER_CON_NAME}" connection.uuid "${uuid}"
+                ifname "${AP_IFACE}" ssid "${ssid}" autoconnect yes)
+  [ -n "${psk}" ] && add+=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "${psk}")
+  "${NMCLI}" "${add[@]}" >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -eq 0 ] || log "nmcli connection add failed (rc=${rc})"
+  return "${rc}"
+}
+
+# Write pending-join for SSID $1 and UUID $2: temp file, flushed, renamed, directory
+# flushed, so a power loss cannot leave the profile saved without it. Any failure
+# (including a flush) removes what was written and returns non-zero: no record, no
+# profile. No SSID newlines: the file is read line by line.
+mark_join_pending() {
+  local tmp="${PENDING_JOIN}.tmp.$$"
+  mkdir -p "${STATE_DIR}" 2>/dev/null
+  if printf 'ssid=%s\ncon=%s\nuuid=%s\n' "${1//$'\n'/ }" "${USER_CON_NAME}" "$2" >"${tmp}" 2>/dev/null \
+      && sync -- "${tmp}" 2>/dev/null \
+      && mv -fT "${tmp}" "${PENDING_JOIN}" 2>/dev/null; then
+    sync -- "${STATE_DIR}" 2>/dev/null && return 0
+    log "could not flush ${STATE_DIR}; dropping ${PENDING_JOIN}"
+    rm -f "${PENDING_JOIN}" 2>/dev/null
+    return 1
+  fi
+  log "could not write and flush ${PENDING_JOIN}"
+  rm -f "${tmp}" 2>/dev/null
+  return 1
+}
+
+# The save itself; the caller holds the join lock. Earlier ${USER_CON_NAME} profiles are
+# deleted (by UUID) first, and a delete that fails stops the save before pending-join
+# is touched, so a profile that stays saved keeps whatever record named it. Then the
+# record, then the profile with exactly that UUID. A failed add retires the record
+# only once NM shows no profile with that UUID. Sets JOIN_UUID; non-zero = not saved.
+save_join() {
+  local ssid="$1" psk="$2" uuid list old u
+  uuid="$(tr -d '[:space:]' <"${JOIN_UUID_SOURCE}" 2>/dev/null)"
+  [[ "${uuid}" =~ ${UUID_RE} ]] || { log "could not choose a UUID for '${USER_CON_NAME}'"; return 1; }
+  list="$(nm_profiles)" || { log "could not read NetworkManager profiles; '${USER_CON_NAME}' not saved"; return 1; }
+  old="$(awk -F: -v n="${USER_CON_NAME}" "${NM_AWK}"'$2 == "802-11-wireless" && nm_name() == n { print $1 }' <<<"${list}")"
+  for u in ${old}; do
+    if ! "${NMCLI}" connection delete uuid "${u}" >/dev/null 2>&1; then
+      log "could not delete the earlier '${USER_CON_NAME}' (${u}); new profile not saved"
+      return 1
+    fi
+  done
+  mark_join_pending "${ssid}" "${uuid}" || return 1
+  if ! write_user_profile "${ssid}" "${psk}" "${uuid}"; then
+    if list="$(nm_profiles)" && ! awk -F: -v u="${uuid}" '$1 == u { f = 1 } END { exit !f }' <<<"${list}"; then
+      retire_pending_join "${uuid}" || log "could not remove ${PENDING_JOIN}"
+    else
+      log "profile ${uuid} may be saved after a failed add; ${PENDING_JOIN} kept"
+    fi
+    return 1
+  fi
+  JOIN_UUID="${uuid}"
+}
+
+# Fire the detached handoff worker for attempt $1 (its profile UUID) in its own
+# transient unit, named per attempt so a newer save never collides with an older
+# worker that is still waiting (the older one then sees it was superseded and exits).
+# The unit survives this
 # per-connection service (and the AP) being torn down. RuntimeMaxSec is the hard
 # timeout that guarantees a return to AP mode rather than a headless-dead device.
 trigger_connect() {
   "${SYSTEMD_RUN}" --no-block --collect \
-    --unit=ceralive-provision-connect \
+    --unit="ceralive-provision-connect-$1" \
     --property=RuntimeMaxSec="${CONNECT_RUNTIME_MAX}" \
-    "${PROVISION_BIN}" connect "${USER_CON_NAME}" >/dev/null 2>&1
+    "${PROVISION_BIN}" connect "${USER_CON_NAME}" "$1" >/dev/null 2>&1
 }
 
 handle_post() {
@@ -330,16 +438,25 @@ handle_post() {
     return 0
   fi
 
-  write_user_profile "${ssid}" "${psk}" || {
-    log "nmcli connection add failed (rc=$?)"
+  local saved=1
+  if join_lock; then
+    save_join "${ssid}" "${psk}" || saved=0
+    join_unlock
+  else
+    log "could not take ${JOIN_LOCK}"
+    saved=0
+  fi
+  if [ "${saved}" = 0 ]; then
+    log "failed to save NM profile '${USER_CON_NAME}'"
     send_response "200 OK" "$(render_invalid "Could not save the network profile. Please try again.")"
     return 0
-  }
+  fi
 
   log "stored NM profile '${USER_CON_NAME}'; triggering handoff"
   send_response "200 OK" "$(render_connecting "${ssid}")"
   # Answer first, hand off second — the worker drops the AP that is carrying this socket.
-  trigger_connect
+  # A worker that cannot start leaves the join pending; the next boot decides on it.
+  trigger_connect "${JOIN_UUID}" || log "could not start the handoff worker; '${USER_CON_NAME}' stays unverified"
 }
 
 # --- request loop (single request per connection) -----------------------------

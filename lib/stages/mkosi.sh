@@ -88,11 +88,21 @@ stage_dry_run_plan() {
       firstparty_dir_plan="/run/ceralive-firstparty"
       workspace_dir_plan="/work/${CERALIVE_REL_MKOSI_WORKSPACE_DIR}"
     fi
-    log_info "[5/9] DRY_RUN=1 (${BUILD_MODE}) — would build with: mkosi --architecture=${mkosi_arch} --release=${RELEASE} --with-network=yes --workspace-directory=${workspace_dir_plan} --cache-directory=cache/${board}/$(ceralive_mkosi_cache_domain) --package-directory ${package_dir_plan} --extra-tree ${firstparty_dir_plan}:/opt/ceralive-staging --force build"
+    local cache_plan snapshot_plan=""
+    cache_plan="cache/${board}/$(ceralive_mkosi_cache_domain)"
+    if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" ]]; then
+      cache_plan="cache/${BOARD_ID}/$(ceralive_mkosi_cache_domain)/snapshot-${CERALIVE_DEBIAN_SNAPSHOT}"
+      snapshot_plan=" --snapshot=${CERALIVE_DEBIAN_SNAPSHOT}"
+    fi
+    log_info "[5/9] DRY_RUN=1 (${BUILD_MODE}) — would build with: mkosi --architecture=${mkosi_arch} --release=${RELEASE} --with-network=yes --workspace-directory=${workspace_dir_plan} --cache-directory=${cache_plan}${snapshot_plan} --package-directory ${package_dir_plan} --extra-tree ${firstparty_dir_plan}:/opt/ceralive-staging --force build"
     local -a proxy_plan_args=()
     mapfile -t proxy_plan_args < <(container_build_proxy_args)
     if [[ "${BUILD_MODE}" != native && ${#proxy_plan_args[@]} -gt 0 ]]; then
-      log_info "[5/9] DRY_RUN builder apt cache: ${proxy_plan_args[*]}; runtime Debian uses temporary HTTPS/// remap via CERALIVE_BUILD_APT_PROXY=$(apt_proxy_container_url)"
+      if [[ -n "${snapshot_plan}" ]]; then
+        log_info "[5/9] DRY_RUN builder apt cache: ${proxy_plan_args[*]}; runtime Debian uses the dated archive directly"
+      else
+        log_info "[5/9] DRY_RUN builder apt cache: ${proxy_plan_args[*]}; runtime Debian uses temporary HTTPS/// remap via CERALIVE_BUILD_APT_PROXY=$(apt_proxy_container_url)"
+      fi
     fi
     log_success "=== DRY-RUN complete: board='${board}' (${mkosi_arch}) resolved → ${BUILD_MODE} builder plan emitted; no network/hardware touched ==="
     exit 0
@@ -225,7 +235,17 @@ stage_mkosi() {
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   # Bundle VERSION is embedded in manifest.raucm, so it must be deterministic
   # (the filename ts may stay wall-clock — it is not part of the .raucb bytes).
-  build_version="$(git -C "${PIPELINE_DIR}" rev-parse --short HEAD 2>/dev/null || true)"
+  # A release build names its OS CalVer, the same value the rootfs carries in
+  # /etc/ceralive/os-release-version, so a slot installed from the bundle shows
+  # that version; the commit stays in the manifest's [update] build field
+  # (lib/build-bundle.sh). Without it the git short SHA stays the default.
+  if [[ -n "${CERALIVE_OS_RELEASE_VERSION:-}" ]]; then
+    [[ "${CERALIVE_OS_RELEASE_VERSION}" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]] \
+      || die "CERALIVE_OS_RELEASE_VERSION must be YYYY.MINOR.PATCH CalVer, got '${CERALIVE_OS_RELEASE_VERSION}'"
+    build_version="${CERALIVE_OS_RELEASE_VERSION}"
+  else
+    build_version="$(git -C "${PIPELINE_DIR}" rev-parse --short HEAD 2>/dev/null || true)"
+  fi
   [[ -n "${build_version}" ]] || build_version="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y%m%dT%H%M%SZ 2>/dev/null || printf '%s' "${SOURCE_DATE_EPOCH}")"
   rootfs_tree="${MKOSI_DIR}/build/app"
   log_info "[5/9] building image layers with mkosi (${mkosi_arch}) — base → platform → runtime → app"
@@ -290,6 +310,9 @@ mkosi_invoke() {
       || die "native build (--native/MKOSI_NATIVE=1) requested but 'mkosi' is not on PATH — install mkosi ${MKOSI_VERSION_PIN} (needs Python ${MKOSI_PYTHON_FLOOR}+), or drop --native to use the container builder"
     [[ -f /usr/share/keyrings/debian-archive-keyring.gpg ]] \
       || log_warn "native build: /usr/share/keyrings/debian-archive-keyring.gpg absent — mkosi may fail to verify the Debian repos (install debian-archive-keyring)"
+    if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" && "$(mkosi --version)" != "mkosi ${MKOSI_VERSION_PIN}" ]]; then
+      die "snapshot image builds require mkosi ${MKOSI_VERSION_PIN}"
+    fi
     assert_cache_privilege_domain "${MKOSI_DIR}/${cache_dir}" "$(id -u)"
     if [[ -n "${APT_GPG_PUBLIC_B64}" ]]; then
       APT_GPG_PUBLIC_B64="$("${DEARMOR_APT_KEYRING_SH}")" \
@@ -362,6 +385,14 @@ mkosi_invoke() {
         export CERALIVE_BUILD_APT_PROXY
         echo "mkosi: nested runtime Debian cache at ${CERALIVE_BUILD_APT_PROXY} (build-only)"
       fi
+      snapshot_args=()
+      if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" ]]; then
+        [[ "$(mkosi --version)" == "mkosi '"${MKOSI_VERSION_PIN}"'" ]] || {
+          echo "FATAL: snapshot image builds require the pinned mkosi version" >&2
+          exit 1
+        }
+        snapshot_args=(--snapshot="${CERALIVE_DEBIAN_SNAPSHOT}")
+      fi
       cd /work/mkosi
       sealed_apt_args=()
       if [[ -n "${CERALIVE_SEALED_INPUTS:-}" ]]; then
@@ -371,7 +402,7 @@ mkosi_invoke() {
         sealed_apt_sandbox "${sealed_sandbox}"
         sealed_apt_args=(--proxy-url http://127.0.0.1:3142 --sandbox-tree "${sealed_sandbox}")
       fi
-      mkosi \
+      mkosi "${snapshot_args[@]}" \
         --architecture='"${mkosi_arch}"' \
         --release='"${RELEASE}"' \
         --with-network=yes \

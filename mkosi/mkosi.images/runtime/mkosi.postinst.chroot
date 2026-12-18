@@ -220,13 +220,21 @@ install_runtime_packages() {
   log "installing ${#pkgs[@]} runtime package(s) from shared.list: ${pkgs[*]}"
   if [[ "${CERALIVE_SEALED_APT:-0}" == 1 ]]; then
     runtime_build_apt_prepare_usr || return 1
+    runtime_debian_apt_install "${pkgs[@]}" || return 1
+    if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+      log "FATAL: sealed runtime install produced no CA store"
+      return 1
+    fi
+  elif [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" ]]; then
+    runtime_build_apt_prepare_usr || return 1
+    runtime_snapshot_apt_scope || return 1
+    # The pinned base already supplied ca-certificates. A failing HTTPS
+    # snapshot must stop the build rather than use the live CA bootstrap.
+    apt-get update || return 1
+    apt-get install -y --no-install-recommends "${pkgs[@]}" || return 1
   else
     bootstrap_ca_trust
-  fi
-  runtime_debian_apt_install "${pkgs[@]}" || return 1
-  if [[ "${CERALIVE_SEALED_APT:-0}" == 1 && ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-    log "FATAL: sealed runtime install produced no CA store"
-    return 1
+    runtime_debian_apt_install "${pkgs[@]}" || return 1
   fi
 }
 
@@ -436,13 +444,9 @@ create_ceralive_structure() {
   mkdir -p /home/ceralive/.config/ceralive /home/ceralive/.local/share/ceralive
   mkdir -p /etc/ceralive
 
-  cat >/etc/ceralive/release <<'EOF'
-NAME="CeraLive"
-PRETTY_NAME="CeraLive Streaming Appliance"
-ID=ceralive
-VERSION_ID="1"
-BUILD_BRANCH="stable"
-EOF
+  # shellcheck source=/dev/null
+  source "${SRCDIR}/customize/board-identity.sh"
+  write_board_identity /etc/ceralive/release "${BOARD_ID}" "${FAMILY}" "${CAPABILITIES:-}"
 
   chown -R ceralive:ceralive /home/ceralive /var/opt/ceralive
 
@@ -482,6 +486,7 @@ setup_rauc_client() {
   local keyring=/etc/rauc/ceralive-keyring.pem
   local sysconf=/etc/rauc/system.conf
   install -D -m 0755 "${CERALIVE_RUNTIME_SRC}/rauc/ceralive-post-install" /usr/lib/rauc/ceralive-post-install
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC}/rauc/ceralive-pre-install" /usr/lib/rauc/ceralive-pre-install
   # ARCH-NEUTRAL fallback. The orchestrator ALWAYS sets COMPATIBLE_STRING from the
   # resolved manifest (lib/orchestrate.sh: COMPATIBLE_STRING=ceralive-${FAMILY}), so
   # this default is only reached when the postinst is run with no env at all. It must
@@ -526,6 +531,7 @@ sandbox-user=ceralive-ota
 send-headers=boot-id;transaction-id
 [handlers]
 bootloader-custom-backend=/usr/lib/rauc/ceralive-rauc-boot-adapter
+pre-install=/usr/lib/rauc/ceralive-pre-install
 post-install=/usr/lib/rauc/ceralive-post-install
 [keyring]
 path=${keyring}
@@ -693,8 +699,8 @@ else
   APT_CLIENT_KEY="${CERALIVE_APT_CLIENT_KEY:-${legacy_certs_dir}/client.key}"
 fi
 
-log()  { printf '%s: %s\n' "${PROG}" "$*"; }
-die()  { printf '%s: ERROR: %s\n' "${PROG}" "$*" >&2; exit 1; }
+log()  { local priority="$1"; shift; printf '<%s>%s: %s\n' "$priority" "${PROG}" "$*"; }
+die()  { printf '<3>%s: ERROR: %s\n' "${PROG}" "$*" >&2; exit 1; }
 
 mark_retry_pending() {
   install -d -m 0700 "$(dirname "${PENDING_FILE}")"
@@ -713,7 +719,10 @@ fetch_token_from_url() {
   local url="$1"
   command -v curl >/dev/null 2>&1 || return 69
   if [ -e "${credentials_dir}/client.crt" ] || [ -e "${credentials_dir}/client.key" ]; then
-    [ -s "${APT_CLIENT_CRT}" ] && [ -s "${APT_CLIENT_KEY}" ] || return 75
+    if [ ! -s "${APT_CLIENT_CRT}" ] || [ ! -s "${APT_CLIENT_KEY}" ]; then
+      log 4 "WARN: provisioning client certificate or key is missing or empty" >&2
+      return 75
+    fi
   fi
   local -a auth=()
   if [ -s "${APT_CLIENT_CRT}" ] && [ -s "${APT_CLIENT_KEY}" ]; then
@@ -728,7 +737,7 @@ fetch_token_from_url() {
 
 main() {
   [ -r "${ENROLL_CONF}" ] || {
-    log "no enrollment file at ${ENROLL_CONF} — device not yet enrolled; nothing to do"
+    log 6 "no enrollment file at ${ENROLL_CONF} — device not yet enrolled; nothing to do"
     exit 0
   }
   local HAWKBIT_SERVER="" HAWKBIT_TARGET_TOKEN="" HAWKBIT_GATEWAY_TOKEN=""
@@ -744,7 +753,7 @@ main() {
   elif [ -n "${HAWKBIT_GATEWAY_TOKEN}" ]; then
     auth_kind="gateway_token"; token="${HAWKBIT_GATEWAY_TOKEN}"
   elif [ -n "${HAWKBIT_PROVISION_URL}" ]; then
-    log "fetching per-device token from provisioning endpoint"
+    log 6 "fetching per-device token from provisioning endpoint"
     auth_kind="auth_token"
     if token="$(fetch_token_from_url "${HAWKBIT_PROVISION_URL}")"; then
       :
@@ -752,8 +761,10 @@ main() {
       fetch_rc=$?
       case "${fetch_rc}" in
         75)
+          local priority=5
+          [ ! -f "${PENDING_FILE}" ] || priority=6
           mark_retry_pending
-          log "provisioning endpoint unavailable; retry pending at ${PENDING_FILE}"
+          log "$priority" "provisioning endpoint unavailable; retry pending at ${PENDING_FILE}"
           return 0
           ;;
         69) die "curl missing — cannot fetch token from ${HAWKBIT_PROVISION_URL}" ;;
@@ -762,7 +773,7 @@ main() {
       esac
     fi
   elif [ -s "${TOKEN_FILE}" ]; then
-    log "reusing previously provisioned token at ${TOKEN_FILE}"
+    log 5 "reusing previously provisioned token at ${TOKEN_FILE}"
     auth_kind="auth_token"; token="$(tr -d '\r\n[:space:]' <"${TOKEN_FILE}")"
   else
     die "${ENROLL_CONF}: provide HAWKBIT_TARGET_TOKEN, HAWKBIT_GATEWAY_TOKEN or HAWKBIT_PROVISION_URL"
@@ -772,13 +783,13 @@ main() {
   install -d -m 0700 "$(dirname "${TOKEN_FILE}")"
   ( umask 077; printf '%s\n' "${token}" >"${TOKEN_FILE}" )
   chmod 0600 "${TOKEN_FILE}"
-  log "token persisted to ${TOKEN_FILE} (mode 0600, on /data)"
+  log 5 "token persisted to ${TOKEN_FILE} (mode 0600, on /data)"
 
   [ -r "${TEMPLATE}" ] || die "template missing: ${TEMPLATE}"
   local target_name="${HAWKBIT_TARGET_NAME}"
   [ -n "${target_name}" ] || target_name="$(hostname)"
   local compatible; compatible="$(read_compatible)"
-  [ -n "${compatible}" ] || log "WARN: no compatible in ${RAUC_SYSTEM_CONF} — rendering empty"
+  [ -n "${compatible}" ] || log 4 "WARN: no compatible in ${RAUC_SYSTEM_CONF} — rendering empty"
 
   local content auth_line
   content="$(cat "${TEMPLATE}")"
@@ -795,7 +806,7 @@ main() {
   ( umask 077; printf '%s\n' "${content}" >"${EFFECTIVE}" )
   chmod 0600 "${EFFECTIVE}"
   rm -f -- "${PENDING_FILE}"
-  log "rendered effective config → ${EFFECTIVE} (auth=${auth_kind}, target=${target_name}, compatible=${compatible:-<none>})"
+  log 5 "rendered effective config → ${EFFECTIVE} (auth=${auth_kind}, target=${target_name}, compatible=${compatible:-<none>})"
 }
 
 main "$@"
@@ -851,6 +862,8 @@ ConditionPathExists=/data/ceralive/hawkbit-provision.pending
 
 [Service]
 Type=oneshot
+LogLevelMax=notice
+SyslogLevel=notice
 ExecStart=/usr/local/sbin/ceralive-hawkbit-provision
 ExecStartPost=-/usr/bin/systemctl --no-block start rauc-hawkbit-updater.service
 HBRETRYSVC
@@ -974,12 +987,20 @@ main() {
   setup_ceralive_repository
   setup_prune_reprune_and_cache # Todo 29: device prune-paths.list, apt cache on /data, reprune hook
   setup_hardware_access
+  generate_modem_slot_uid_rules
+  setup_internal_modem_rfkill
+  setup_internal_modem_fastboot_release
   apply_board_quirks           # board-manifest-gated quirk rows, APPENDED to the rules file setup_hardware_access just truncated (CERALIVE_BOARD_QUIRKS)
   apply_streaming_optimizations
   configure_networking
+  setup_nm_share_helper_shims  # NM's shared-mode probes for NAT helpers this kernel lacks: no-op, not <error>
+  setup_nm_modem_ordering      # NetworkManager After=ModemManager: shutdown stops NM (and CeraUI) before MM
+  select_upstream_regdb        # regulatory.db: the upstream-signed pair the kernel accepts, or the Wi-Fi country never applies (build gate)
   configure_services
+  pin_system_locale            # /etc/locale.conf = C.UTF-8; Debian links /etc/default/locale to it at boot
   setup_hostname_service
   create_ceralive_structure
+  setup_update_preset          # release builds: factory update-channel preset in /opt/ceralive (validated on the host)
   setup_data_persistence       # task 30: relocate mutable state onto /data
   setup_journald_retention     # diagnosability: persistent journal with an explicit /data budget + per-unit rate limits
   setup_machine_id_persistence # diagnosability: ONE validated 32-hex machine-id on /data, committed to /etc (never rotated)
@@ -989,15 +1010,23 @@ main() {
   setup_paseto_public_key      # ADR-0006 D2: bake device-token PUBLIC key into CeraUI runtime env
   setup_avahi_restart          # mDNS reliability: additive Restart=on-failure drop-in so avahi-daemon self-heals after any signal/crash
   setup_cerastream_ordering    # boot race: additive After=cerastream.service drop-in (ordering only, no Requires=) so ceralive.service starts after the engine
+  setup_ceralive_watchdog_margin # live streams: WatchdogSec=90s drop-in (pulse every 45 s instead of 15 s); the app layer drops it if CeraUI has no watchdog
   setup_boot_healthcheck       # task 29: gate mark-good on real streaming health
   setup_hawkbit_updater        # task 41: hawkBit DDI OTA + secure first-boot enrollment
   setup_cert_rotation          # task 42: baked-in intermediate/leaf rotation (root immutable)
   setup_ssh_firstboot          # task 10: first-boot SSH hardening + bounded UART gate bootstrap
+  setup_remote_access          # opt-in release remote access: Tailscale (inert until BOOT-key enrollment), seeded SSH keys, key-only sshd
   setup_provisioning           # task 11: first-boot WiFi provisioning AP (trigger + AP mode)
   setup_tls_proxy              # task 15: nginx TLS front on 443 -> 127.0.0.1:80 (port 80 kept; SC3)
   setup_rtmp_gateway           # todo 14: pinned MediaMTX LAN ingest relay (RTMP :1935 + SRT :4001 publish/live -> loopback for cerastream)
   setup_ingest_firewall        # todo 14: LAN-ingest ingress firewall (drop :1935/:4001 on WAN/modem uplinks; LAN/hotspot only)
+  setup_cellular_clat
+  setup_modem_usbspeed         # RM520N: keep the module on USB 2 (udev-started, once per boot)
+  setup_modem_carrierlock      # FM350-GL: unlock a carrier lock so the profile follows the SIM (udev-started)
+  setup_modem_port_hints       # ModemManager leaves the RM520N secondary AT port alone
   setup_uplink_sharing_carrier # REQ-USB-020..026: ceralive-share.service carrier + teardown script + CeraUI After=nftables drop-in (NOT enabled; CeraUI drives it)
+  setup_power_button
+  setup_button_ingress
   setup_dongle_netns_retirement # phase-C todo 39: teardown for the RETIRED router-dongle netns layer (the /data slot store is the one artifact a slot swap cannot clear)
   freeze_boot_packages         # kernel freeze: apt-mark hold + name+version pin on kernel/DTB/U-Boot/firmware — LAST, after every apt transaction in this layer
   # rauc/rauc-service are excluded: they are installed by the SIBLING, non-chroot
@@ -1005,6 +1034,11 @@ main() {
   # directory, BEFORE this script runs), never from the Debian archive, so this
   # layer's Debian-provenance check must not attempt to verify them against it.
   bash "${SRCDIR}/runtime/packages-lock-capture.sh" runtime rauc rauc-service
+  if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" ]]; then
+    write_build_snapshot_record "${CERALIVE_DEBIAN_SNAPSHOT}" \
+      "${CERALIVE_RUNTIME_SRC}/debian-snapshot.json.in" \
+      /usr/lib/ceralive/build-lock/debian-snapshot.json
+  fi
   # First-party apps + their staging tree are handled by the APPLICATION layer (mkosi.images/app, Stage 3).
   log "CeraLive runtime customization complete"
 }

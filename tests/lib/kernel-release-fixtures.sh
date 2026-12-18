@@ -138,7 +138,7 @@ with open(os.environ['KERNEL_TEST_RUNTIME_LOG'], 'a') as log:
 if args[:1] == ['info']:
     print('Offline native fixture')
 elif args[:2] == ['image', 'inspect']:
-    print('sha256:fixture')
+    print('sha256:' + 'f' * 64)
 elif args[:1] == ['run']:
     assert args[1:3] == ['--cpus=4', '--memory=16g'], args
     assert os.readlink('/proc/self/fd/0') == '/dev/null'

@@ -2,8 +2,8 @@
 
 ## Fork boundary
 
-Pull request checks use GitHub-hosted `ubuntu-latest`, `ubuntu-24.04` or
-`ubuntu-22.04` runners, a token explicitly restricted by workflow- or
+Pull request checks use GitHub-hosted `ubuntu-latest`, `ubuntu-26.04`,
+`ubuntu-24.04` or `ubuntu-22.04` runners, a token explicitly restricted by workflow- or
 job-level permissions, no secrets and no environments. An empty mapping
 grants no scopes; omission at both levels is rejected.
 They cannot call reusable workflows. No workflow uses `pull_request_target`,

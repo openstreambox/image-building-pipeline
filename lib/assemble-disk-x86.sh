@@ -50,6 +50,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 source "${HERE}/common.sh"
 
+# shellcheck source=lib/disk/slot-image.sh
+source "${HERE}/disk/slot-image.sh"
+
 # Sourced (not exec'd) for part_field / sectors_to_mib / part_count on the build +
 # verify paths. verify-disk.sh skips its standalone main() when sourced.
 # shellcheck source=lib/verify-disk.sh

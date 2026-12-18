@@ -66,6 +66,37 @@ if (
   printf 'FAIL: sealed BSP began staging with a spec absent from the committed pin list\n' >&2; exit 1
 fi
 grep -q 'firmware pin list rejected selected spec' "${TMP}/sealed.log"
+# An inconsistent selected spec must fail before either BSP transport downloads,
+# even with an otherwise available keyring.
+printf 'armbian-firmware-full=99.3\n' >"${TMP}/versions"
+printf 'fixture\n' >"${TMP}/keyring"
+if (
+  DRY_RUN="" BSP_DEB_VERSIONS_FILE="${TMP}/versions"
+  ARMBIAN_APT_KEYRING="${TMP}/keyring"
+  collect_declared_bsp_pkgs() { printf 'armbian-firmware-full\n'; }
+  auth_keyring_has_exact_fingerprints() { return 0; }
+  _fetch_bsp_native() { touch "${TMP}/unexpected-download"; return 1; }
+  _fetch_bsp_curl() { touch "${TMP}/unexpected-download"; return 1; }
+  fetch_bsp "${ROOT}/manifests/families/rk3588.yaml" "${TMP}"
+) >"${TMP}/spec.log" 2>&1 || [[ -e "${TMP}/unexpected-download" ]]; then
+  printf 'FAIL: BSP fetch began downloading with a conflicting firmware spec\n' >&2; exit 1
+fi
+grep -q 'firmware.*spec' "${TMP}/spec.log"
+mkdir -p "${TMP}/image/lib" "${TMP}/image/manifests"
+cp "${ROOT}/manifests/armbian-bsp-deb-versions.txt" "${TMP}/image/manifests/"
+jq '.version="99.3"' "${committed_pin}" >"${TMP}/image/manifests/armbian-firmware-content.json"
+if (
+  HERE="${TMP}/image/lib" DRY_RUN="" BSP_DEB_VERSIONS_FILE="${TMP}/versions"
+  ARMBIAN_APT_KEYRING="${TMP}/keyring"
+  collect_declared_bsp_pkgs() { printf 'armbian-firmware-full\n'; }
+  auth_keyring_has_exact_fingerprints() { return 0; }
+  _fetch_bsp_native() { touch "${TMP}/unexpected-download"; return 1; }
+  _fetch_bsp_curl() { touch "${TMP}/unexpected-download"; return 1; }
+  fetch_bsp "${ROOT}/manifests/families/rk3588.yaml" "${TMP}"
+) >"${TMP}/spec.log" 2>&1 || [[ -e "${TMP}/unexpected-download" ]]; then
+  printf 'FAIL: BSP fetch began downloading with a spec absent from the committed pin list\n' >&2; exit 1
+fi
+grep -q 'firmware pin list rejected selected spec' "${TMP}/spec.log"
 pin="${TMP}/pin.json"
 cat >"${pin}" <<'EOF'
 {"package":"armbian-firmware-full","version":"2:99.2~rc1-1","architecture":"all","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","compressed_bytes":123456,"installed_kib":789}

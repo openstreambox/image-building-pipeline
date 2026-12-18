@@ -262,8 +262,9 @@ absent or fails, stop before tagging or publishing. Resolve the identity
 failure and prove a new release branch; do not substitute `origin/master`.
 
 There is no version-bump automation in this repo. Section 1 defines the OS CalVer
-input and tag rule; the resulting rootfs stamp is distinct from the bundle's
-`BUNDLE_VERSION` diagnostic (§4).
+input and tag rule. The rootfs stamp is what update admission compares; the
+bundle's `BUNDLE_VERSION` (§4) only labels the installed slot, and takes the
+same CalVer when it is set.
 
 A workflow rerun for an existing tag always checks out that tag's original SHA.
 If a release fix lands after the tag, rotate any affected secret first; rerunning
@@ -748,7 +749,9 @@ commit. Never move or rerun an older tag expecting it to pick up new code.
 The orchestrator's stage 8 calls [`lib/build-bundle.sh`](../lib/build-bundle.sh)
 to produce `images/<board>/<ts>.raucb` (+ `.sha256`), stamped with the
 board-specific `COMPATIBLE_STRING` (`ceralive-<board-id>`) and a
-`BUNDLE_VERSION` (git short SHA by default). The signing contract:
+`BUNDLE_VERSION`: the OS CalVer when `CERALIVE_OS_RELEASE_VERSION` is set,
+otherwise the git short SHA. The manifest's `[update] build` field carries the
+full pipeline commit either way. The signing contract:
 
 - **Leaf key only, never root.** The bundle is signed with the injected release
   `leaf-signing.key` + `chain.pem` (the intermediate chain; the leaf certificate is
@@ -771,6 +774,64 @@ board-specific `COMPATIBLE_STRING` (`ceralive-<board-id>`) and a
   bit-reproducible**. Rootfs reproducibility and its image-version timestamp
   exception are documented in [the README](../README.md#reproducible-builds).
   Never substitute a plain-format OpenSSL bundle to claim determinism.
+
+### Deferred signing (`CERALIVE_RAUC_SIGNING=deferred`, `sign-bundle.sh`)
+
+By default (`inline`) the build signs the bundle itself, so the signing PKI has
+to be available for the whole run, while package scripts, mkosi and qemu run in
+a privileged container. `CERALIVE_RAUC_SIGNING=deferred` splits that:
+
+1. **The build gets the public root only.** `rauc_keyring_resolve` takes
+   `RAUC_KEYRING_FILE` (explicit in production; `.dev-keys/root-ca.pem` in
+   development), requires it to be exactly one canonical PEM certificate, and
+   refuses any `CERALIVE_RAUC_PKI_DIR`. Stage 8 runs `build-bundle.sh prepare`,
+   which writes the content `rauc bundle` will sign, unsigned:
+   `<ts>.raucb-content/` (`rootfs.ext4`, `manifest.raucm`, `layout-check` on
+   RK3588), a descriptor `<ts>.raucb-content.json` (pipeline commit,
+   compatible, version, `SOURCE_DATE_EPOCH`, the root read back from the slot
+   image's `/etc/rauc/ceralive-keyring.pem`, and the size, mode and SHA-256 of
+   every file) and its digest in `<ts>.raucb-content.json.sha256`. Record the
+   digest and the commit with the build's other outputs. A production or fork
+   release build refuses to prepare from a pipeline tree with tracked changes.
+2. **Sign from a fresh clone, never from the build tree.** The privileged build
+   container mounts the pipeline tree read-write, and the signing scripts run
+   while the key is unlocked. Clone the recorded commit after the build (with
+   `transfer.fsckObjects`), check `HEAD`, and run `lib/sign-bundle.sh` from
+   there. `check` refuses a checkout whose `HEAD` is not the descriptor's
+   `pipeline_commit`.
+3. **Three phases; only `sign` needs the key.**
+   - `check --content <ts>.raucb-content --expect <digest>
+     [--expect-root-sha256 <root>]` (no key) reads the descriptor once, checks
+     it against the digest and copies it into a private 0700 stage (under
+     `TMPDIR`); later phases use only that copy. It copies the content in without
+     following symlinks and verifies the copy (exact set of regular files, size,
+     mode, SHA-256), requires `manifest.raucm` and the install hook to be exactly
+     what this checkout writes, and requires the slot image's keyring to be one
+     root equal to the descriptor's and `--expect-root-sha256`. Prints the stage.
+   - `sign --stage <stage> --expect <digest>` (signing PKI in the environment)
+     re-hashes the stage, requires the signer root to be the image's root, and
+     signs with the host's `rauc` (1.15 or newer) into the stage's empty `out/`,
+     under the build's `SOURCE_DATE_EPOCH` and umask 022. It ignores
+     `RAUC_BUNDLE_MKSQUASHFS_ARGS` and takes `rauc`, `mksquashfs` and `openssl`
+     only from the root-owned system directories (`/usr/local/{s,}bin`,
+     `/usr/{s,}bin`, `/{s,}bin`). No container is involved, so the key stays in
+     the caller's process scope.
+   - `finish --stage <stage> --expect <digest> --out <ts>.raucb` (no key)
+     verifies on the host: `rauc info` under the root read from the image, with
+     the device's default purpose and with codesign; compatible, version,
+     `verity`, adaptive mode and rootfs checksum/size in the signed manifest;
+     the squashfs lists exactly `manifest.raucm`, `rootfs.ext4`,
+     `rootfs.ext4.block-hash-index` (and `layout-check`); `rootfs.ext4` and the
+     hook read back from the squashfs hash to the descriptor. Only then is the
+     bundle copied to `--out`, with `<ts>.raucb.signing` beside it: bundle and
+     descriptor digests, pipeline commit, root, signer, and the `rauc` and
+     `mksquashfs` versions and paths that made it.
+
+   A failure in `sign` or `finish` removes the bundle. Signing with the host's
+   `rauc` and `squashfs-tools` keeps the bundle format, verity and the signer
+   chain; its squashfs is byte-identical to an inline build with the same
+   tools (`tests/deferred-rauc-signing.test.sh`), not necessarily to one made
+   in the builder container with a different `squashfs-tools`.
 
 The RAUC signing PKI itself (root/intermediate/leaf tiers, validity, and how a
 leaf or intermediate rotates through the channel without a reflash) is a
@@ -1250,11 +1311,12 @@ payload against its SHA-256 hash node before authorizing a flash.
 
 ```bash
 ssh ceralive@<device> 'rauc status'
-ssh ceralive@<device> 'systemctl status ceralive-healthcheck.service'
+ssh ceralive@<device> 'systemctl status ceralive-healthcheck.service ceralive-mark-good.service'
 ```
 
-`ceralive-healthcheck.service` is the gate that decides whether the newly
-booted slot gets `rauc mark-good` — see §8 for the full rollback contract this
+`ceralive-healthcheck.service` assesses the newly booted slot before
+`boot-complete.target`; `ceralive-mark-good.service` then confirms it with
+`rauc mark-good` — see §8 for the full rollback contract this
 feeds into. For the legacy tooling only, hawkBit's Management API reports per-target action status
 (`RUNNING` / `FINISHED` / `ERROR`) for anyone tracking a fleet-wide rollout,
 per the integration contract in `fleet/integration-contract.md`.
@@ -1425,9 +1487,11 @@ same shipped scripts without hardware):
    interrupted first, the currently-running slot remains primary.
 2. On reboot, the device boots the new (now-primary) slot with a **bounded
    bootcount budget** (`BOOT_ATTEMPTS`, default 3).
-3. `ceralive-healthcheck.service` runs after boot and decides the slot's fate:
+3. `ceralive-healthcheck.service` assesses health before `boot-complete.target`.
+   The separate `ceralive-mark-good.service` requires and follows that target:
    - **Healthy** (service active, `cerastream`/`srtla_send` load, SRT
-     reachable) → `rauc mark-good`. The slot's bootcount resets, and the
+     reachable) → boot completion, then `rauc mark-good`. The slot's bootcount
+     resets, and the
      switch to the new slot is now **permanent** — a subsequent reboot does
      **not** revert, even after the confirmation.
    - **Unhealthy** (e.g. a stripped/missing encoder binary, service
@@ -1535,7 +1599,8 @@ hawkBit tooling. If a bundle it distributes is found to be bad:
 ### Healthcheck interplay
 
 The healthcheck (`ceralive-healthcheck.sh`, gated by
-`ceralive-healthcheck.service`) is what makes the fallback contract
+`ceralive-healthcheck.service`, followed by `ceralive-mark-good.service` after
+`boot-complete.target`) is what makes the fallback contract
 **self-driving** rather than requiring an operator to watch every device's
 boot log:
 
@@ -1543,6 +1608,11 @@ boot log:
   confirms the slot the board is running on. `ceralive-slot-sync.sh` marks only
   the other slot good (`rauc status mark-good other`), and only after it has
   mirrored the healthy running slot into it and verified the copy.
+- A successful assessment writes the current boot ID to
+  `/run/ceralive/health-assessment`; reassessment clears it first. The confirmation
+  phase requires that verdict even if invoked directly. Hostname recovery starts
+  the confirmation service after restarting consumers, so a failed initial
+  assessment can still confirm once a retry passes.
 - Confirmation is scoped to the current kernel boot ID, stored beside the
   timestamp in `/data/ceralive/.slot-marked-good`. A previous boot's marker,
   including a legacy timestamp-only one, never suppresses checks. Same-slot

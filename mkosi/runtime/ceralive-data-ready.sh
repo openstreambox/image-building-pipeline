@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Finish the factory handoff before migration. Update headroom is not boot health.
+# The receipt's first field names the fault for the startup attention screen.
 set -euo pipefail
 # shellcheck source=mkosi/runtime/ceralive-data-capacity-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/ceralive-data-capacity-lib.sh"
@@ -44,6 +45,8 @@ if [[ -e "$GROW_MARKER" ]]; then
   reason='media-too-small'
   (( media_bytes >= minimum_media )) || capacity_refuse "boot media needs at least $minimum_media measured bytes; got $media_bytes"
 fi
+reason=card-read-only
+[[ "$(lsblk -dnro RO "/dev/$root_parent")" == 0 ]] || refuse 'boot card is read-only or its state is unknown'
 reason=partition-growth
 systemctl is-active --quiet ceralive-grow-data.service || refuse 'partition growth failed or is pending'
 reason=filesystem-growth
@@ -54,7 +57,9 @@ data=$(readlink -f "$(findmnt -nro SOURCE /data)")
 [[ "$root_parent" =~ ^[a-zA-Z0-9._-]+$ && "$(lsblk -dnro PKNAME "$data")" == "$root_parent" ]] || refuse '/data is not on the boot disk'
 case "$(lsblk -dnro PARTLABEL "$data")" in data|xdata) ;; *) refuse 'wrong data partition label' ;; esac
 [[ "$(findmnt -nro FSTYPE /data)" == ext4 ]] || refuse '/data is not ext4'
+reason=card-read-only
 [[ ",$(findmnt -nro OPTIONS /data)," == *,rw,* ]] || refuse '/data is not writable'
+reason='data-unusable'
 partition_bytes=$(lsblk -bdnro SIZE "$data")
 if [[ -e "$GROW_MARKER" ]]; then
   reason=partition-growth
@@ -64,10 +69,12 @@ else
   unmarked_data_valid "$partition_bytes" || refuse 'unmarked data partition must be at least 2 GiB'
 fi
 reason='data-unusable'
-read -r blocks block_size available < <(stat -f -c '%b %S %a' /data)
+read -r blocks block_size available free_inodes < <(stat -f -c '%b %S %a %d' /data)
 [[ "$partition_bytes" =~ ^[1-9][0-9]{0,14}$ && "$blocks" =~ ^[0-9]{1,15}$ && "$block_size" =~ ^[1-9][0-9]{0,5}$ && "$available" =~ ^[0-9]{1,15}$ ]] || refuse 'invalid capacity inventory'
+[[ "$free_inodes" =~ ^[0-9]{1,15}$ ]] || refuse 'invalid free inode count'
 # statfs excludes ext4 overhead from total blocks. Compare the superblock's
 # physical filesystem extent, not statfs payload capacity, to the partition.
+reason=card-io-failed
 metadata=$(LC_ALL=C dumpe2fs -h "$data" 2>/dev/null) || refuse 'cannot read data filesystem geometry'
 read -r filesystem_blocks filesystem_block_size < <(awk -F: '
   $1=="Block count" {blocks=$2; n++}
@@ -86,9 +93,15 @@ if [[ "${1:-}" == --finish && -e "$GROW_MARKER" ]]; then
   rm -- "$GROW_MARKER"
   sync -f "$GROW_BOOT"
 fi
-if [[ "${1:-}" == --update ]] && (( available_bytes < CERALIVE_DATA_MIN_AVAILABLE_BYTES )); then
+if [[ "${1:-}" == --update ]]; then
   reason='data-full'
-  echo 'data readiness: less than 1 GiB available for update staging' >&2
-  exit 78
+  (( free_inodes >= CERALIVE_DATA_MIN_FREE_INODES )) || {
+    echo "data readiness: fewer than $CERALIVE_DATA_MIN_FREE_INODES free inodes for update staging" >&2
+    exit 78
+  }
+  (( available_bytes >= CERALIVE_DATA_MIN_AVAILABLE_BYTES )) || {
+    echo 'data readiness: less than 1 GiB available for update staging' >&2
+    exit 78
+  }
 fi
 echo 'data readiness: partition and filesystem ready'

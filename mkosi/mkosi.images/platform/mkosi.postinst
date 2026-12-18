@@ -3,9 +3,8 @@
 # platform/mkosi.postinst — install the board BSP into the image.
 #
 # Runs in mkosi's package-manager-aware postinstall sandbox after the base
-# packages are present. Every package NAME comes from the environment (manifest-resolved by
-# lib/resolve.sh, forwarded by Environment= in mkosi.conf) — there is NO board
-# name, package name or device path hardcoded here.
+# packages are present. BSP and boot-tool package lists come from the environment
+# (resolved from manifests and forwarded through mkosi).
 #
 # Two classes of BSP:
 #   * HW-accel GStreamer (always installed; part of the ceraui-base.conf parity
@@ -70,7 +69,8 @@ if [[ "${INSTALL_BOOT_BSP}" == "1" ]]; then
   read -r -a _d <<<"${DTB_PACKAGES:-}"
   read -r -a _u <<<"${UBOOT_PACKAGES:-}"
   read -r -a _f <<<"${FIRMWARE_PACKAGES:-}"
-  boot_bsp+=("${_k[@]}" "${_d[@]}" "${_u[@]}" "${_f[@]}")
+  read -r -a _tools <<<"${BOOT_TOOLS_PACKAGES:-}"
+  boot_bsp+=("${_k[@]}" "${_d[@]}" "${_u[@]}" "${_f[@]}" "${_tools[@]}")
 fi
 
 bsp_pkgs=("${compat_pkgs[@]}" "${hw_gst[@]}" "${gst_runtime[@]}" "${boot_bsp[@]}")
@@ -168,5 +168,15 @@ else
   log "INSTALL_BOOT_BSP!=1 — boot BSP (kernel/DTB/U-Boot/firmware) deferred to the bootable/HW build (task 17)."
 fi
 
-mkosi-chroot bash "${CHROOT_SRCDIR:?}/runtime/packages-lock-capture.sh" platform "${bsp_pkgs[@]}"
+# The capture verifies every installed package against the Debian index except the
+# ones named here, whose receipts come from the host-side fetch stage (staged
+# BSP/first-party debs). The family boot tools (dosfstools) are plain Debian
+# packages that apt installs from the archive, with no fetch receipt, so they
+# must be verified here like zstd and initramfs-tools; naming them would leave
+# them unaccounted and the final lock merge refuses the image.
+lock_excluded=()
+for pkg in "${bsp_pkgs[@]}"; do
+  [[ " ${BOOT_TOOLS_PACKAGES:-} " == *" ${pkg} "* ]] || lock_excluded+=("${pkg}")
+done
+mkosi-chroot bash "${CHROOT_SRCDIR:?}/runtime/packages-lock-capture.sh" platform "${lock_excluded[@]}"
 log "authenticated staged BSP layer complete."

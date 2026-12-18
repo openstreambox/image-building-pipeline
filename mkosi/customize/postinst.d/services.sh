@@ -11,8 +11,9 @@
 #                              that drives the hardware and SSH policy modules
 #   * suppress_unusable_boot_units
 #                              the seven stock units this image cannot use
-#   * configure_ntp, setup_boot_healthcheck,
-#     setup_avahi_restart, setup_cerastream_ordering, setup_rtmp_gateway
+#   * configure_ntp, setup_boot_healthcheck, pin_system_locale,
+#     setup_avahi_restart, setup_cerastream_ordering, setup_ceralive_watchdog_margin,
+#     setup_rtmp_gateway
 #
 # NOT to be confused with customize/services.sh one directory up: that is a
 # run-all.sh module (an ENTRY the mkosi hooks dispatch), while this is a library
@@ -125,20 +126,23 @@ mask_service() {
 }
 
 # --- 8c. NTP configuration (chrony pools) --------------------------------
+# CERALIVE_CHRONY_CONF_DIR overrides the target directory for the offline tests.
 configure_ntp() {
-  log "configuring NTP (chrony pools)"
-  mkdir -p /etc/chrony/conf.d
+  log "configuring NTP (chrony pools, no UDP command port)"
+  local dir="${CERALIVE_CHRONY_CONF_DIR:-/etc/chrony/conf.d}"
+  mkdir -p "${dir}"
   # Install the ceralive-ntp.conf drop-in with explicit public NTP pools.
   # This file is staged into the image at build time by the customize layer.
   if [[ -f "${CERALIVE_CUSTOMIZE_SRC:-}/ceralive-ntp.conf" ]]; then
-    cp "${CERALIVE_CUSTOMIZE_SRC}/ceralive-ntp.conf" /etc/chrony/conf.d/ceralive-ntp.conf
+    cp "${CERALIVE_CUSTOMIZE_SRC}/ceralive-ntp.conf" "${dir}/ceralive-ntp.conf"
   else
     # Fallback: inline the config if the file is not available (e.g., in the
     # standalone postinst context where the customize dir is not mounted).
-    cat >/etc/chrony/conf.d/ceralive-ntp.conf <<'EOF'
+    cat >"${dir}/ceralive-ntp.conf" <<'EOF'
 pool pool.ntp.org iburst
 pool ntp.ubuntu.com iburst
 makestep 1 3
+cmdport 0
 EOF
   fi
 }
@@ -160,13 +164,54 @@ configure_services() {
   setup_fan_curve
   setup_fan_kickstart
   setup_led_status
+  setup_reset_evidence
   setup_cpu_governor
   setup_hdmirx_edid
   setup_pipewire_system_mode
+  setup_power_policy
   setup_rauc_activation
   setup_slot_sync
   setup_boot_script_sync
   setup_dpkg_recovery
+  setup_clock_floor
+  setup_clock_gated_timers
+  setup_srtla_send_unit
+}
+
+# ---------------------------------------------------------------------------
+# The appliance speaks only C.UTF-8 (base/mkosi.conf, Task 19). base's Locale=
+# was meant to write /etc/locale.conf, but the shipped image had none, while
+# Debian's tmpfiles.d/debian.conf still links /etc/default/locale to it on every
+# boot. pam_env then warned "Unable to open env file: /etc/default/locale" for
+# each SSH session, and shells got no LANG. Write the file here so it no longer
+# depends on how the layers carry first-boot settings. LOCALE_CONF overrides the
+# path for the offline test.
+# ---------------------------------------------------------------------------
+pin_system_locale() {
+  local conf="${LOCALE_CONF:-/etc/locale.conf}"
+  log "pinning the system locale to C.UTF-8 (${conf})"
+  mkdir -p "$(dirname "${conf}")"
+  printf 'LANG=C.UTF-8\n' >"${conf}.tmp" && chmod 0644 "${conf}.tmp" && mv -f "${conf}.tmp" "${conf}" \
+    || die "cannot write ${conf}"
+}
+
+# The SRTLA sender gets its own unit so a CeraUI restart does not end a live
+# stream. CeraUI starts and stops it on demand, so it is installed, not enabled.
+# The contract is in docs/srtla-send-unit.md.
+setup_srtla_send_unit() {
+  local src="${CERALIVE_RUNTIME_SRC:-}/srtla-send"
+  local helper_dir="${CERALIVE_SRTLA_SEND_HELPER_DIR:-/usr/libexec/ceralive}"
+  local unit_dir="${CERALIVE_SRTLA_SEND_UNIT_DIR:-/etc/systemd/system}"
+  local tmpfiles_dir="${CERALIVE_SRTLA_SEND_TMPFILES_DIR:-/usr/lib/tmpfiles.d}"
+  local artifact
+  for artifact in srtla-send-launch.py srtla-send.service srtla-send.tmpfiles.conf; do
+    [[ -n "${CERALIVE_RUNTIME_SRC:-}" && -f "${src}/${artifact}" ]] \
+      || die "srtla-send unit source not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
+  done
+  log "installing srtla-send.service (started by CeraUI, not at boot)"
+  install -D -m 0755 "${src}/srtla-send-launch.py" "${helper_dir}/srtla-send-launch"
+  install -D -m 0644 "${src}/srtla-send.service" "${unit_dir}/srtla-send.service"
+  install -D -m 0644 "${src}/srtla-send.tmpfiles.conf" "${tmpfiles_dir}/srtla-send.conf"
 }
 
 # Unlike the on-demand slot mirror, recovery must run before the app at boot.
@@ -179,6 +224,107 @@ setup_dpkg_recovery() {
   install -D -m 0755 "${src}/ceralive-dpkg-recover.sh" "${helper_dir}/ceralive-dpkg-recover"
   install -D -m 0644 "${src}/ceralive-dpkg-recover.service" "${unit_dir}/ceralive-dpkg-recover.service"
   enable_service ceralive-dpkg-recover.service
+}
+
+# Install the local clock checkpoint and wire its restore before journald.
+setup_clock_floor() {
+  local src="${CERALIVE_RUNTIME_SRC:?}/clock"
+  local helper_dir="${CERALIVE_CLOCK_GATE_HELPER_DIR:-/usr/libexec/ceralive}"
+  local unit_dir="${CERALIVE_CLOCK_GATE_UNIT_DIR:-/etc/systemd/system}"
+  local unit
+  install -D -m 0755 "${src}/ceralive-clock-floor.py" "${helper_dir}/ceralive-clock-floor"
+  for unit in ceralive-clock-floor.service ceralive-clock-floor-save.service \
+      ceralive-clock-floor-save.timer ceralive-clock-floor-shutdown.service; do
+    install -D -m 0644 "${src}/${unit}" "${unit_dir}/${unit}"
+  done
+  enable_service ceralive-clock-floor.service
+  enable_service ceralive-clock-floor-save.timer
+  enable_service ceralive-clock-floor-shutdown.service
+}
+
+# Persistent calendar timers start only once the wall clock is usable. The
+# board's RTC has no battery, so a cold boot may start at /usr/lib/clock-epoch;
+# a timer started then drops its stamp as "in the future" and runs its job on
+# every boot (fstrim: ~51 GiB of discard each boot instead of weekly). The
+# measurements, the release rule (chrony synchronised, or the boot time past
+# the build-date floor, plus a daily dpkg-db-backup fallback while neither
+# holds) and the reason this is not a time-sync.target waiter are in
+# runtime/clock/. Each listed timer gets the condition drop-in; the gate starts
+# whichever enabled timers carry it, so this list is the only place to add one.
+# cert-rotation-expiry.timer is installed later by setup_cert_rotation; its
+# drop-in does not need the unit yet.
+CLOCK_GATED_TIMERS=(
+  fstrim.timer
+  e2scrub_all.timer
+  dpkg-db-backup.timer
+  apt-daily.timer
+  apt-daily-upgrade.timer
+  cert-rotation-expiry.timer
+)
+
+setup_clock_gated_timers() {
+  local src="${CERALIVE_RUNTIME_SRC:-}/clock"
+  local helper_dir="${CERALIVE_CLOCK_GATE_HELPER_DIR:-/usr/libexec/ceralive}"
+  local unit_dir="${CERALIVE_CLOCK_GATE_UNIT_DIR:-/etc/systemd/system}"
+  local artifact timer
+  for artifact in ceralive-clock-gate.sh ceralive-clock-gate.service 50-ceralive-clock-gate.conf; do
+    [[ -n "${CERALIVE_RUNTIME_SRC:-}" && -f "${src}/${artifact}" ]] \
+      || die "clock gate source not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
+  done
+  log "holding persistent calendar timers until chrony sets the clock (${CLOCK_GATED_TIMERS[*]})"
+  install -D -m 0755 "${src}/ceralive-clock-gate.sh" "${helper_dir}/ceralive-clock-gate"
+  install -D -m 0644 "${src}/ceralive-clock-gate.service" "${unit_dir}/ceralive-clock-gate.service"
+  for timer in "${CLOCK_GATED_TIMERS[@]}"; do
+    install -D -m 0644 "${src}/50-ceralive-clock-gate.conf" "${unit_dir}/${timer}.d/50-ceralive-clock-gate.conf"
+  done
+  enable_service ceralive-clock-gate.service
+}
+
+# Power-key safety and the optional maintenance entrypoint apply without RAUC.
+setup_power_policy() {
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "$src" && -f "$src/60-ceralive-power-key.conf" && -f "$src/ceralive-power.sh" ]] \
+    || die 'power policy source missing'
+  install -D -m 0644 "$src/60-ceralive-power-key.conf" "${CERALIVE_LOGIND_CONF_DIR:-/etc/systemd/logind.conf.d}/60-ceralive-power-key.conf"
+  install -D -m 0755 "$src/ceralive-power.sh" "${CERALIVE_POWER_HELPER_DIR:-/usr/libexec/ceralive}/ceralive-power"
+  setup_power_admission
+}
+
+# The one supported path for a deliberate power-off or reboot: the button's
+# hold, CeraUI's admitted action and an operator's confirmed command go through
+# the broker, which waits for running writes and then asks logind. The drain
+# unit makes every other shutdown wait for running writes too.
+setup_power_admission() {
+  local src="${CERALIVE_RUNTIME_SRC:?}/power" root="${CERALIVE_POWER_ROOT:-}" file
+  for file in ceralive-power-broker.py ceralive-poweroff ceralive-power.socket ceralive-power.service \
+      ceralive-write-drain.service ceralive-power.sysusers.conf 60-ceralive-power-broker.rules \
+      60-ceralive-wait-for-writes.conf; do
+    [[ -f "$src/$file" ]] || die "power admission source missing: $file"
+  done
+  install -D -m 0755 "$src/ceralive-power-broker.py" "$root/usr/libexec/ceralive/ceralive-power-broker"
+  install -D -m 0755 "$src/ceralive-poweroff" "$root/usr/bin/ceralive-poweroff"
+  ln -sfn ceralive-poweroff "$root/usr/bin/ceralive-reboot"
+  for file in ceralive-power.socket ceralive-power.service ceralive-write-drain.service; do
+    install -D -m 0644 "$src/$file" "$root/etc/systemd/system/$file"
+  done
+  install -D -m 0644 "$src/ceralive-power.sysusers.conf" "$root/usr/lib/sysusers.d/ceralive-power.conf"
+  for file in poweroff.target reboot.target halt.target; do
+    install -D -m 0644 "$src/60-ceralive-wait-for-writes.conf" "$root/etc/systemd/system/$file.d/60-ceralive-wait-for-writes.conf"
+  done
+  install -D -m 0644 "$src/60-ceralive-power-broker.rules" "$root/etc/polkit-1/rules.d/60-ceralive-power-broker.rules"
+  setup_power_operators
+  enable_service ceralive-power.socket
+  enable_service ceralive-power.service
+  enable_service ceralive-write-drain.service
+}
+
+# The operator group exists at build time so the socket's group resolves on
+# first boot; the login user is its first member.
+setup_power_operators() {
+  getent group ceralive-power >/dev/null || groupadd --system ceralive-power
+  if id -u ceralive >/dev/null 2>&1; then
+    usermod -aG ceralive-power ceralive
+  fi
 }
 
 # The unit is installed on both architectures from one source; x86's GRUB ESP
@@ -247,9 +393,15 @@ setup_pipewire_system_mode() {
   for artifact in pipewire.socket pipewire.service wireplumber.service \
                   10-ceralive-system.conf 10-ceralive-headless.conf \
                   ceralive-pipewire.tmpfiles.conf ceralive-pipewire-bluez.dbus.conf \
-                  ceralive-cerastream-pipewire.dropin.conf; do
+                  ceralive-cerastream-pipewire.dropin.conf \
+                  ceralive-hdmirx-audio-watch.service \
+                  ceralive-hdmirx-audio-watch.tmpfiles.conf; do
     [[ -f "${src}/${artifact}" ]] \
       || die "pipewire artifact not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
+  done
+  for artifact in ceralive-audio-reprobe.sh ceralive-hdmirx-audio-watch.py; do
+    [[ -f "${CERALIVE_RUNTIME_SRC}/${artifact}" ]] \
+      || die "audio runtime script not found: ${CERALIVE_RUNTIME_SRC}/${artifact}"
   done
 
   [[ -f "${CERALIVE_RUNTIME_SRC}/ceralive-audio-reprobe.sh" ]] \
@@ -298,6 +450,18 @@ setup_pipewire_system_mode() {
   # exists. A /dev/null symlink is what `systemctl --global mask` writes; writing it
   # directly avoids depending on systemctl's user-scope behaviour inside a build
   # chroot, and it is VERIFIED rather than assumed, like mask_service.
+  local libexec_dir="${CERALIVE_LIBEXEC_DIR:-/usr/libexec/ceralive}"
+  # The card re-probe helper and the HDMI-RX watcher that calls it once the
+  # receiver locks (WirePlumber probes that card before a source can answer).
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC}/ceralive-audio-reprobe.sh" \
+    "${libexec_dir}/ceralive-audio-reprobe"
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC}/ceralive-hdmirx-audio-watch.py" \
+    "${libexec_dir}/ceralive-hdmirx-audio-watch"
+  install -D -m 0644 "${src}/ceralive-hdmirx-audio-watch.service" \
+    "${unit_dir}/ceralive-hdmirx-audio-watch.service"
+  install -D -m 0644 "${src}/ceralive-hdmirx-audio-watch.tmpfiles.conf" \
+    "${tmpfiles_dir}/ceralive-hdmirx-audio-watch.conf"
+
   local user_unit
   install -d -m 0755 "${user_unit_dir}"
   for user_unit in pipewire.service pipewire.socket filter-chain.service wireplumber.service; do
@@ -313,6 +477,7 @@ setup_pipewire_system_mode() {
   enable_service pipewire.socket
   enable_service pipewire.service
   enable_service wireplumber.service
+  enable_service ceralive-hdmirx-audio-watch.service
 }
 
 # Seven stock Debian/systemd units that this image either can NEVER satisfy or must
@@ -383,6 +548,10 @@ setup_pipewire_system_mode() {
 # ordering edge between the two units, so masking removes no guarantee that ever
 # existed. chronyd itself is untouched and still steps the clock (`makestep 1 3`);
 # only the boot-readiness GATE goes away. Never mask chrony.service.
+# One edge did exist: systemd orders every OnCalendar= timer after
+# time-sync.target. Without the waiter that target is reached with the clock
+# still at the build date, so persistent timers ran on every boot;
+# setup_clock_gated_timers holds them back without a boot gate.
 suppress_unusable_boot_units() {
   log "masking structural wait-online gates and stock units this image cannot use (networkd stack, machine-id commit, standalone dnsmasq, chrony-wait)"
   local svc
@@ -414,6 +583,8 @@ setup_boot_healthcheck() {
   mkdir -p /usr/local/bin
   install -m 0755 "${src}/ceralive-healthcheck.sh" /usr/local/bin/ceralive-healthcheck.sh
   install -m 0644 "${src}/ceralive-healthcheck.service" /etc/systemd/system/ceralive-healthcheck.service
+  install -m 0644 "${src}/ceralive-mark-good.service" /etc/systemd/system/ceralive-mark-good.service
+  enable_service ceralive-mark-good.service
   enable_service ceralive-healthcheck.service
   [[ -f "${src}/ceralive-partlabel-guard.service" ]] \
     || die "PARTLABEL guard unit source not found: ${src}/ceralive-partlabel-guard.service"
@@ -469,6 +640,29 @@ setup_cerastream_ordering() {
   local dropin_dir="${CERASTREAM_ORDERING_DROPIN_DIR:-/etc/systemd/system/ceralive.service.d}"
   mkdir -p "${dropin_dir}"
   install -m 0644 "${src}/ceralive-cerastream-ordering.dropin.conf" "${dropin_dir}/30-cerastream-ordering.conf"
+}
+
+# ---------------------------------------------------------------------------
+# ceralive.service watchdog margin. The CeraUI .deb ships WatchdogSec=30s with
+# WatchdogSignal=SIGKILL and KillMode=mixed, and the backend pulses every
+# WATCHDOG_USEC/2 from its main loop. A kill takes srtla_send with the cgroup,
+# so a 15-30 s main-loop stall ends a live stream until an operator Stop. This
+# drop-in raises only WatchdogSec to 90 s (pulse every 45 s, tolerated stall
+# about 45-90 s); signal, kill mode and restart policy stay as packaged. The app
+# layer removes it again unless the installed CeraUI unit sets one plain
+# WatchdogSec under 90 s (app/mkosi.postinst.chroot::gate_ceralive_watchdog_margin,
+# fail closed). Installed from the
+# committed artifact under CERALIVE_RUNTIME_SRC, like setup_cerastream_ordering.
+# CERALIVE_WATCHDOG_DROPIN_DIR overrides the drop-in directory for the offline unit test.
+# ---------------------------------------------------------------------------
+setup_ceralive_watchdog_margin() {
+  log "widening the ceralive.service watchdog to 90 s (additive WatchdogSec drop-in)"
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/ceralive-watchdog-margin.dropin.conf" ]] \
+    || die "watchdog-margin source not found: ${src}/ceralive-watchdog-margin.dropin.conf (is \$SRCDIR/runtime mounted?)"
+  local dropin_dir="${CERALIVE_WATCHDOG_DROPIN_DIR:-/etc/systemd/system/ceralive.service.d}"
+  mkdir -p "${dropin_dir}"
+  install -m 0644 "${src}/ceralive-watchdog-margin.dropin.conf" "${dropin_dir}/60-watchdog-margin.conf"
 }
 
 # ---------------------------------------------------------------------------
@@ -581,4 +775,47 @@ setup_rtmp_gateway() {
   rm -rf "${tmpdir}"
 
   enable_service ceralive-rtmp-gateway.service
+}
+
+# No daemon is started in the build chroot. Reject incompatible systemd images.
+# systemctl is on PATH in the chroot; the systemd binary itself is not
+# (/usr/lib/systemd/systemd), and both print the same "systemd N" first line.
+setup_power_button() {
+  local src="${CERALIVE_RUNTIME_SRC:?}/power-button"
+  local version
+  version="$(systemctl --version | head -n 1 | awk '{print $2}')"
+  [[ "$version" =~ ^[0-9]+$ && "$version" -ge 251 ]] || die "power button requires systemd >=251"
+  install -D -m 0644 "$src/button.py" /usr/local/lib/ceralive-button/button.py
+  install -D -m 0644 "$src/ceralive-button.service" /etc/systemd/system/ceralive-button.service
+  install -D -m 0644 "$src/60-ceralive-button.conf" /etc/systemd/logind.conf.d/60-ceralive-button.conf
+  enable_service ceralive-button.service
+}
+
+# Replaces the nginx TLS front and gives the backend one fenced internal port.
+setup_button_ingress() {
+  local src="${CERALIVE_RUNTIME_SRC:?}/button-ingress"
+  local dest="${BUTTON_INGRESS_ROOT:-}"
+  local file
+  for file in ingress.py cleanup.py backend.nft; do
+    install -D -m 0644 "$src/$file" "$dest/usr/local/lib/ceralive-button-ingress/$file"
+  done
+  for file in ceralive-button-ingress.service ceralive-button-backend-fence.service; do
+    install -D -m 0644 "$src/$file" "$dest/etc/systemd/system/$file"
+  done
+  install -D -m 0644 "$src/50-button-ingress.conf" "$dest/etc/systemd/system/ceralive.service.d/50-button-ingress.conf"
+  # nginx would compete for 443. Keep its installed config for rollback only.
+  mask_service nginx.service
+  enable_service ceralive-button-ingress.service
+}
+
+# Stock pstore owns archiving and acknowledgement in every rootfs slot.
+setup_reset_evidence() {
+  local src="${CERALIVE_RUNTIME_SRC:-}" dest="${PSTORE_DESTROOT:-}"
+  [[ -n "$src" && -f "$src/ceralive-pstore-rotate.sh" ]] || die "pstore runtime source not found"
+  install -D -m 0755 "${src}/ceralive-pstore-rotate.sh" "${dest}/usr/lib/ceralive/ceralive-pstore-rotate"
+  install -D -m 0644 "${src}/ceralive-pstore.conf" "${dest}/etc/systemd/pstore.conf.d/60-ceralive.conf"
+  install -D -m 0644 "${src}/ceralive-pstore.service.conf" "${dest}/etc/systemd/system/systemd-pstore.service.d/60-ceralive.conf"
+  install -D -m 0644 "${src}/ceralive-pstore.tmpfiles.conf" "${dest}/etc/tmpfiles.d/ceralive-pstore.conf"
+  install -D -m 0644 "${src}/ceralive-pstore-tmpfiles.service.conf" "${dest}/etc/systemd/system/systemd-tmpfiles-setup.service.d/60-ceralive-pstore.conf"
+  enable_service systemd-pstore.service
 }

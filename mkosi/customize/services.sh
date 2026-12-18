@@ -57,7 +57,13 @@ configure_network_services() {
   setup_tls_proxy               # task 15: nginx TLS front on 443 -> 127.0.0.1:80 (port 80 kept; SC3)
   setup_rtmp_gateway            # todo 14: pinned MediaMTX LAN ingest relay (RTMP :1935 + SRT :4001 publish/live -> loopback for cerastream)
   setup_ingest_firewall         # todo 14: LAN-ingest ingress firewall (drop :1935/:4001 on WAN/modem uplinks; LAN/hotspot only)
+  setup_cellular_clat
+  setup_modem_usbspeed         # RM520N: keep the module on USB 2 (udev-started, once per boot)
+  setup_modem_carrierlock      # FM350-GL: unlock a carrier lock so the profile follows the SIM (udev-started)
+  setup_modem_port_hints       # ModemManager leaves the RM520N secondary AT port alone
   setup_uplink_sharing_carrier  # REQ-USB-020..026: ceralive-share.service carrier + teardown script + CeraUI After=nftables drop-in (NOT enabled; CeraUI drives it)
+  setup_power_button
+  setup_button_ingress
   setup_dongle_netns_retirement # phase-C todo 39: teardown for the RETIRED router-dongle netns layer (the /data slot store is the one artifact a slot swap cannot clear)
   log_success "services configured"
 }

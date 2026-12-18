@@ -117,6 +117,14 @@ ARMBIAN_APT_KEY_FINGERPRINTS=(
 )
 BSP_DEB_VERSIONS_FILE="${BSP_DEB_VERSIONS_FILE:-${HERE}/../manifests/armbian-bsp-deb-versions.txt}"
 FIRST_PARTY_DEB_VERSIONS_FILE="${FIRST_PARTY_DEB_VERSIONS_FILE:-${HERE}/../manifests/first-party-deb-versions.txt}"
+FIRST_PARTY_LOCAL_SHA256_FILE="${FIRST_PARTY_LOCAL_SHA256_FILE:-${HERE}/../manifests/first-party-local-sha256.txt}"
+# Debian packages replaced by a reviewed downstream rebuild (NetworkManager and wpa_supplicant
+# on arm64), and the modem lending service moblink-lend (arm64). They come only through
+# --first-party-local-debs; see the manifest header.
+DEBIAN_REBUILD_DEBS_FILE="${DEBIAN_REBUILD_DEBS_FILE:-${HERE}/../manifests/debian-rebuild-debs.txt}"
+# arch:package for each rebuild the image depends on. Fixed here, apart from the manifest, so
+# a row dropped together with its deb, or a missing manifest, fails instead of shipping stock.
+DEBIAN_REBUILD_REQUIRED="${DEBIAN_REBUILD_REQUIRED-arm64:network-manager arm64:libnm0 arm64:wpasupplicant arm64:moblink-lend}"
 # RK3588 HW-accel userspace (Mali blob, MPP, RGA, gst-rockchip, multimedia-config)
 # is NOT in the Armbian pool; it is pinned to exact upstream release-asset URLs and
 # verified by SHA-256. package<TAB-or-space>filename<...>sha256<...>url per line.
@@ -190,7 +198,13 @@ assert_repos_integrity
 # closure is self-contained: modemmanager depends on
 # libmm-glib0, and the libmbim/libqmi/libqrtr packages provide the QMI/MBIM
 # transport its glib libs bind to — all nine carry the v1.4.0 release's
-# per-source `~ceralive.3` rebuild counter.
+# per-source `~ceralive.3` rebuild counter. On arm64, modemmanager and libmm-glib0
+# are the downstream `~ceralive.3+osb3` rebuild (fm350gl +CGCONTRDP fix, two-digit
+# AcT in +CREG/+CGREG/+CEREG, fm350gl radio cycle after CME 5847), which is
+# not on apt.ceralive.tv and comes in through --first-party-local-debs
+# (docs/first-party-pin-currency.md). The same holds for the arm64 sender
+# `srtla` 4.2.0+osb2 (4.2.0 plus fresh-link probation, early signal handlers and
+# off-loop reload lookups).
 # The companion is separately versioned at bare SemVer. They are staged like every
 # other first-party .deb (exact pins in
 # first-party-deb-versions.txt) and installed by the app layer (RUNTIME_APP_PKGS).

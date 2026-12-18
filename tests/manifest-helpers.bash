@@ -161,6 +161,10 @@ SH
   cat >"$bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >>"$HOSTNAME_CALLS"
+if [[ "$*" = 'show --property=ActiveState --value ceralive-healthcheck.service' ]]; then
+  printf '%s\n' "${HOSTNAME_HEALTH_ACTIVE_STATE:-active}"
+  exit 0
+fi
 [[ "${HOSTNAME_SYSTEMCTL_SCENARIO:-normal}" != fail ]]
 SH
   cat >"$bin/ip" <<'SH'
@@ -346,6 +350,7 @@ run_hostname_script() {
       AVAHI_CLIENT_ID="$client" \
       AVAHI_DEVICE_STATE="$root/avahi" \
       AVAHI_SHARED_DIR="$shared" \
+      CERALIVE_BASE_HOSTNAME="${HOSTNAME_BASE_OVERRIDE-ceralive}" \
       CERALIVE_HOSTNAME_STATE_DIR="$root/state" \
       CERALIVE_HOSTNAME_LOCK_FILE="$root/run/hostname.lock" \
       CERALIVE_HOSTS_FILE="$root/hosts" \
@@ -1095,17 +1100,124 @@ typec_rock_fixture() {
   export CERALIVE_TYPEC_CLASS_DIR="$root/typec"
   export CERALIVE_TYPEC_PROC="$root/proc"
   export CERALIVE_TYPEC_PLATFORM_DIR="$root/platform"
-  export CERALIVE_TYPEC_WAIT=0 CERALIVE_TYPEC_ADC_RETRY=0
+  export CERALIVE_TYPEC_WAIT=0 CERALIVE_TYPEC_ADC_RETRY=0 CERALIVE_TYPEC_SINK_RESET_SETTLE=0
+}
+
+# typec_now — the clock the policy stamps its volatile state with (uptime).
+typec_now() {
+  local up
+  read -r up _ <"$([[ -r "${CERALIVE_TYPEC_PROC:-/proc}/uptime" ]] && echo "${CERALIVE_TYPEC_PROC:-/proc}/uptime" || echo /proc/uptime)"
+  printf '%s\n' "${up%%.*}"
+}
+
+# typec_rock_reprobe_fixture <root> — the field state the FUSB302 rebind targets:
+# back power present, J11 source with the source preference, no partner, all
+# no-partner cycles used 30 s ago, and port0 owned by I2C device 4-0022. The OTG
+# controller is in host mode with only its two root hubs (each has an N-0:1.0
+# interface of its own), i.e. nothing enumerated. The
+# driver directory carries the kernel's driver name, typec_fusb302 (fusb302.ko
+# registers it so; modinfo shows alias i2c:typec_fusb302), not the module name.
+typec_rock_reprobe_fixture() {
+  local root="$1"
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  printf '[source] sink\n' >"$root/typec/port0/power_role"
+  printf '[host] device\n' >"$root/typec/port0/data_role"
+  printf 'sink [source]\n' >"$root/typec/port0/preferred_role"
+  mkdir -p "$root/i2c/drivers/typec_fusb302" "$root/i2c/devices/4-0022" "$root/run" \
+    "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-0:1.0" \
+    "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb4/4-0:1.0"
+  : >"$root/i2c/drivers/typec_fusb302/unbind"
+  : >"$root/i2c/drivers/typec_fusb302/bind"
+  : >"$root/i2c/drivers_probe"
+  ln -sfn "$root/i2c/drivers/typec_fusb302" "$root/i2c/devices/4-0022/driver"
+  ln -sfn "$root/i2c/devices/4-0022" "$root/typec/port0/device"
+  printf '3 %s\n' "$(( $(typec_now) - 30 ))" >"$root/run/nopartner"
+  export TYPEC_FAKE_I2C="$root/i2c"
+  export CERALIVE_TYPEC_OTG_DEV="$root/otg/fc000000.usb"
+  export CERALIVE_TYPEC_MODE=recheck CERALIVE_TYPEC_POLL=0
+  export CERALIVE_TYPEC_REBIND_GAP=0 CERALIVE_TYPEC_BIND_WAIT=0
+}
+
+# typec_rock_wake_fixture <root> — the J11 state measured on a ROCK 5B+ with a
+# modem on J11 at power-on: back power present, a partner,
+# port0 source/host, the OTG role switch at host, and nothing enumerated under
+# the OTG controller (only its two root hubs). Settle times, spacing and the
+# device-role gap are zero, so each recheck run is one decision.
+typec_rock_wake_fixture() {
+  local root="$1"
+  typec_rock_reprobe_fixture "$root"
+  rm -f "$root/run/nopartner"
+  mkdir -p "$root/typec/port0-partner" \
+    "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch"
+  printf 'host\n' >"$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  # One switch, seen through its class link and its parent device.
+  rm -rf "$root/usb_role/fc000000.usb-role-switch"
+  ln -s "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch" "$root/usb_role/fc000000.usb-role-switch"
+  printf 'host\n' >"$root/iio/role-held"
+  export CERALIVE_TYPEC_WAKE_SETTLE=0 CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
+  export CERALIVE_TYPEC_WAKE_SPACING=0 CERALIVE_TYPEC_WAKE_GAP=0 CERALIVE_TYPEC_WAKE_READBACK=0 CERALIVE_TYPEC_WAKE_YIELD=0
+}
+
+# typec_fake_rest_state <root> — the unattached state the fake tcpm rests in:
+# SRC_UNATTACHED or SNK_UNATTACHED, or `none` when no reset or probe has run.
+# A port_type write leaves a reset pending; the fake resolves it at the next
+# sleep from the preference active then (tcpm picks it about 100 ms after the
+# write), and a reset still pending when the policy exits resolves from the
+# final preference. A successful bind is a fresh probe and ends sink-first.
+typec_fake_rest_state() {
+  local iio="$1/iio" raw
+  if [[ -e "$iio/reset-pending" ]]; then
+    raw="$(cat "$1/typec/port0/preferred_role")"
+    [[ "$raw" != *'['* ]] || raw="$(printf '%s\n' "$raw" | sed -n 's/.*\[\([a-z]*\)\].*/\1/p')"
+    if [[ "${raw//[[:space:]]/}" == sink ]]; then echo SNK_UNATTACHED; else echo SRC_UNATTACHED; fi
+  elif [[ -s "$iio/rest-states" ]]; then
+    tail -n 1 "$iio/rest-states"
+  else
+    echo none
+  fi
 }
 
 # Observe the actual redirected writes; emulate only the kernel's post-cycle
-# detach and ADC changes, which regular files cannot produce themselves.
+# detach, the FUSB302 rebind, the reset's resting state and ADC changes, which
+# regular files cannot produce themselves.
 run_typec_rock() {
   bash -c '
+    typec_fake_resolve_reset() {
+      [[ -e "$CERALIVE_TYPEC_IIO_DIR/reset-pending" ]] || return 0
+      local raw
+      raw="$(command cat "$CERALIVE_TYPEC_CLASS_DIR/port0/preferred_role" 2>/dev/null)"
+      rm -f "$CERALIVE_TYPEC_IIO_DIR/reset-pending"
+      if [[ "$raw" == "sink" || "$raw" == *"[sink]"* ]]; then
+        builtin printf "SNK_UNATTACHED\n" >>"$CERALIVE_TYPEC_IIO_DIR/rest-states"
+      else
+        builtin printf "SRC_UNATTACHED\n" >>"$CERALIVE_TYPEC_IIO_DIR/rest-states"
+      fi
+    }
     peer="$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
     switch="$CERALIVE_TYPEC_CLASS_DIR/../usb_role/fc000000.usb-role-switch/role"
+    # clock-step-after-bind / -after-cycle: once the fake bind or the cycle'"'"'s
+    # dual write has run, the first poll steps the wall clock (and with it
+    # SECONDS) two weeks ahead, as NTP does on a board without an RTC, and the
+    # partner shows up on the third poll.
     # Advance the real policy deadlines, with one add inside the requested wait.
     sleep() {
+      typec_fake_resolve_reset
+      # kill-in-gap: the unit is killed while a role wake holds device.
+      if [[ -e "$CERALIVE_TYPEC_IIO_DIR/kill-in-gap" &&
+            "$(command cat "$CERALIVE_TYPEC_OTG_DEV"/usb_role/*/role 2>/dev/null)" == device ]]; then
+        rm -f "$CERALIVE_TYPEC_IIO_DIR/kill-in-gap"
+        exit 143
+      fi
+      if [[ -e "$CERALIVE_TYPEC_IIO_DIR/clock-armed" ]]; then
+        local n=0
+        [[ ! -r "$CERALIVE_TYPEC_IIO_DIR/sleeps" ]] || n="$(command cat "$CERALIVE_TYPEC_IIO_DIR/sleeps")"
+        n=$((n + 1))
+        builtin printf "%s\n" "$n" >"$CERALIVE_TYPEC_IIO_DIR/sleeps"
+        (( n != 1 )) || SECONDS=$((SECONDS + 1209600))
+        (( n < 3 )) || mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+      fi
       case "${TYPEC_DURING:-}:$1" in
         rebind:0.25|rebind-offline:0.25)
           # TCPM registers a fresh partner only after reset and negotiation.
@@ -1160,6 +1272,10 @@ run_typec_rock() {
           ;;
         "$CERALIVE_TYPEC_CLASS_DIR/port0/port_type")
           builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/writes"
+          # The writes without the sink-first resets that follow empty cycles.
+          if [[ "$(command cat "$CERALIVE_TYPEC_CLASS_DIR/port0/preferred_role" 2>/dev/null)" != sink ]]; then
+            builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/cycle-writes"
+          fi
           if [[ "$2" == source ]]; then
             if [[ "${TYPEC_DURING:-}" == rebind* ]]; then mv "$peer" "$peer-old-$$"; fi
             case "${TYPEC_TEST_SOURCE:-}" in
@@ -1183,17 +1299,175 @@ run_typec_rock() {
             touch "$CERALIVE_TYPEC_IIO_DIR/dual-rejected"
             return 1
           fi
+          if [[ "$2" == dual && -e "$CERALIVE_TYPEC_IIO_DIR/clock-step-after-cycle" ]]; then
+            : >"$CERALIVE_TYPEC_IIO_DIR/clock-armed"
+          fi
           if [[ "$2" == dual && -e "$CERALIVE_TYPEC_IIO_DIR/detach" ]]; then
             rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
           fi
+          # The sink-first reset (dual written while sink is preferred): a
+          # kernel that rejects it, or a device that attaches on it as source
+          # (a modem) or as sink (a camera or charger).
+          if [[ "$2" == dual && "$(command cat "$CERALIVE_TYPEC_CLASS_DIR/port0/preferred_role" 2>/dev/null)" == sink ]]; then
+            [[ ! -e "$CERALIVE_TYPEC_IIO_DIR/reject-sink-reset-dual" ]] || return 1
+            if [[ -e "$CERALIVE_TYPEC_IIO_DIR/attach-on-sink-reset" ]]; then
+              mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner/identity"
+              builtin printf "0x5ec0ffee\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0-partner/identity/id_header"
+              builtin printf "%s\n" "$(command cat "$CERALIVE_TYPEC_IIO_DIR/attach-on-sink-reset")" \
+                >"$CERALIVE_TYPEC_CLASS_DIR/port0/power_role"
+            fi
+          fi
+          # A camera stuck in SNK_DEBOUNCED that the cycle makes charge: it
+          # attaches with the board as source.
+          if [[ "$2" == dual && -e "$CERALIVE_TYPEC_IIO_DIR/attach-on-cycle" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            builtin printf "[source] sink\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/power_role"
+          fi
           if [[ -f "$CERALIVE_TYPEC_IIO_DIR/accepted-port-type" ]]; then
             builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/accepted-port-type"
+          fi
+          # An accepted write resets the port (a rejected one returned above).
+          : >"$CERALIVE_TYPEC_IIO_DIR/reset-pending"
+          ;;
+        "${TYPEC_FAKE_I2C:-/nonexistent}"/drivers/*/unbind)
+          # Fake kernel: unbinding removes the driver link and the Type-C port.
+          builtin printf "unbind %s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/i2c-writes"
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reject-unbind" ]]; then
+            [[ ! -e "$CERALIVE_TYPEC_IIO_DIR/write-error-text" ]] ||
+              builtin printf "printf: write error: Permission denied\n" >&2
+            return 1
+          fi
+          rm -f "$TYPEC_FAKE_I2C/devices/$2/driver"
+          rm -rf "$CERALIVE_TYPEC_IIO_DIR/port0.unbound"
+          mv "$CERALIVE_TYPEC_CLASS_DIR/port0" "$CERALIVE_TYPEC_IIO_DIR/port0.unbound"
+          return 0
+          ;;
+        "${TYPEC_FAKE_I2C:-/nonexistent}"/drivers/*/bind | "${TYPEC_FAKE_I2C:-/nonexistent}"/drivers_probe)
+          # Fake kernel: a successful probe restores the link and a fresh port0
+          # (DT defaults: Try.SNK); reprobe-attaches also brings up the partner.
+          builtin printf "%s %s\n" "${target##*/}" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/i2c-writes"
+          local probes
+          probes="$(grep -cE "^(bind|drivers_probe) " "$CERALIVE_TYPEC_IIO_DIR/i2c-writes")"
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reject-bind" ]] ||
+              { [[ -e "$CERALIVE_TYPEC_IIO_DIR/fail-probes" ]] &&
+                (( probes <= $(cat "$CERALIVE_TYPEC_IIO_DIR/fail-probes") )); }; then
+            return 1
+          fi
+          if [[ -L "$TYPEC_FAKE_I2C/devices/$2/driver" ]]; then
+            return 1  # EBUSY: already bound
+          fi
+          ln -s "$TYPEC_FAKE_I2C/drivers/typec_fusb302" "$TYPEC_FAKE_I2C/devices/$2/driver"
+          rm -f "$CERALIVE_TYPEC_IIO_DIR/reset-pending"
+          builtin printf "SNK_UNATTACHED\n" >>"$CERALIVE_TYPEC_IIO_DIR/rest-states"
+          if [[ ! -e "$CERALIVE_TYPEC_IIO_DIR/port-not-back" ]]; then
+            mv "$CERALIVE_TYPEC_IIO_DIR/port0.unbound" "$CERALIVE_TYPEC_CLASS_DIR/port0"
+            builtin printf "[sink] source\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/preferred_role"
+          fi
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reprobe-attaches" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+          fi
+          [[ ! -e "$CERALIVE_TYPEC_IIO_DIR/clock-step-after-bind" ]] || : >"$CERALIVE_TYPEC_IIO_DIR/clock-armed"
+          [[ ! -e "$CERALIVE_TYPEC_IIO_DIR/bind-errors-but-binds" ]] || return 1
+          return 0
+          ;;
+        "$CERALIVE_TYPEC_CLASS_DIR/port0/preferred_role")
+          # A kernel that accepts the write but keeps reporting its own value.
+          [[ ! -e "$CERALIVE_TYPEC_IIO_DIR/ignore-preferred" ]] || return 0
+          # A partner that tcpm registers just as the sink preference is written.
+          if [[ "$2" == sink && -e "$CERALIVE_TYPEC_IIO_DIR/attach-on-sink-pref" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            builtin printf "[source] sink\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/power_role"
+          fi
+          [[ "$2" != sink || ! -e "$CERALIVE_TYPEC_IIO_DIR/reject-preferred-sink" ]] || return 1
+          ;;
+        "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role)
+          # Fake dwc3 role switch: every write is recorded. wake-enumerates: the
+          # device stuck behind the xHCI enumerates once host is written back.
+          # detach-on-device: the partner leaves during the device step; tcpm
+          # sets none, which dwc3 reads back as its default role, device.
+          # reject-role-<value>: the kernel refuses that write. role-lag-on-host
+          # <n>: after a host write the next n reads still show device (dwc3 applies roles in a work item).
+          # The shell truncates the file before the write; sysfs never does, so
+          # a refused write puts the role the fake kernel holds back.
+          # role-queued: like the dwc3 work item, a write only replaces the
+          # pending request (the last one wins) and the role reads unchanged;
+          # kill-after-device-queued then kills the unit right after the device
+          # request. data-device-on-device / reattach-on-device: tcpm swaps the
+          # data role, or a new partner attaches, during the device step.
+          # data-device-on-host-reject: the data role swaps as host is refused.
+          builtin printf "%s\n" "$2" >>"$CERALIVE_TYPEC_IIO_DIR/role-writes"
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/reject-role-$2" ]]; then
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-host-reject" ]]; then
+              builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+            fi
+            return 1
+          fi
+          if [[ -e "$CERALIVE_TYPEC_IIO_DIR/role-queued" ]]; then
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-pending"
+            if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/kill-after-device-queued" ]]; then
+              rm -f "$CERALIVE_TYPEC_IIO_DIR/kill-after-device-queued"
+              exit 143
+            fi
+            return 0
+          fi
+          # data-device-on-host / detach-on-host: tcpm swaps the data role, or
+          # the partner leaves, right as host is written, and publishes it after.
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-host" ]]; then
+            builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+          fi
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-host" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/data-device-on-device" ]]; then
+            builtin printf "host [device]\n" >"$CERALIVE_TYPEC_CLASS_DIR/port0/data_role"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/reattach-on-device" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            mkdir -p "$CERALIVE_TYPEC_IIO_DIR/spacer"   # take an inode so the new partner differs
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+          fi
+          if [[ "$2" == device && -e "$CERALIVE_TYPEC_IIO_DIR/detach-on-device" ]]; then
+            rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+            builtin printf "device\n" | tee "$CERALIVE_TYPEC_IIO_DIR/role-held" >"$target"
+            return 0
+          fi
+          builtin printf "%s\n" "$2" >"$CERALIVE_TYPEC_IIO_DIR/role-held"
+          [[ "$2" != host || ! -e "$CERALIVE_TYPEC_IIO_DIR/role-lag-on-host" ]] ||
+            command cat "$CERALIVE_TYPEC_IIO_DIR/role-lag-on-host" >"$CERALIVE_TYPEC_IIO_DIR/role-lag"
+          if [[ "$2" == host && -e "$CERALIVE_TYPEC_IIO_DIR/wake-enumerates" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_OTG_DEV/xhci-hcd.3.auto/usb3/3-1"
+          fi
+          ;;
+        "$CERALIVE_TYPEC_RUN_DIR/reprobe")
+          if [[ "$2" == attempted &&
+                -e "$CERALIVE_TYPEC_IIO_DIR/partner-on-attempt" ]]; then
+            mkdir -p "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
           fi
           ;;
       esac
       builtin printf "$@"
     }
     cat() {
+      # A dwc3 role switch whose work item has not run yet.
+      if [[ "${*: -1}" == "${CERALIVE_TYPEC_OTG_DEV:-/nonexistent}"/usb_role/*/role &&
+            -s "$CERALIVE_TYPEC_IIO_DIR/role-lag" ]]; then
+        local lag
+        lag="$(command cat "$CERALIVE_TYPEC_IIO_DIR/role-lag")"
+        if (( lag > 0 )); then
+          builtin printf "%s\n" "$((lag - 1))" >"$CERALIVE_TYPEC_IIO_DIR/role-lag"
+          builtin printf "device\n"
+          return 0
+        fi
+      fi
+      # A partner that leaves right after the settle wait reads its role.
+      if [[ -n "${CERALIVE_TYPEC_SETTLED_POWER_ROLE:-}" && "${*: -1}" == "$CERALIVE_TYPEC_SETTLED_POWER_ROLE" &&
+            -e "$CERALIVE_TYPEC_IIO_DIR/detach-after-role-read" ]]; then
+        command cat "$@"
+        rm -rf "$CERALIVE_TYPEC_CLASS_DIR/port0-partner"
+        return 0
+      fi
       if [[ "${*: -1}" == "$CERALIVE_TYPEC_CLASS_DIR/port0/port_type" &&
             -f "$CERALIVE_TYPEC_IIO_DIR/accepted-port-type" ]]; then
         command cat "$CERALIVE_TYPEC_IIO_DIR/accepted-port-type"
@@ -1734,7 +2008,7 @@ dev_delta_expected() {
   # `pipewire-bin`'s pw-cli/pw-dump/pw-top, which ship on EVERY image.
   printf '%s\n' \
     alsa-utils can-utils ffmpeg htop i2c-tools iotop iperf3 lsof nano \
-    netcat-openbsd nethogs pciutils python3 socat strace \
+    netcat-openbsd nethogs pciutils socat strace \
     tcpdump usbutils vnstat | sort
 }
 

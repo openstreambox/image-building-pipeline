@@ -121,4 +121,51 @@ grep -Fq 'unclassified first-party package in staging: not-a-known-first-party-p
   || { printf '%s\n' "${neg_out}" >&2; fail "unclassified failure did not name the offending package"; }
 echo "app-layer-modem-closure: PASS negative (unclassified deb fails the build)"
 
+# --- Lock exclusions: a reviewed Debian rebuild name is exempt only when installed here ---
+# The app layer hands packages-lock-capture.sh the names it owns; capture skips their earlier
+# receipts. network-manager, libnm0 and wpasupplicant are the app layer's only where it staged
+# the reviewed rebuild (arm64). Elsewhere the runtime layer's Debian package stays, and its
+# receipt must still be checked against the Debian index. moblink-lend follows the same rule:
+# where it was not staged it is not installed at all, so nothing may claim it.
+run_exclusions() {
+  local dir="$1"
+  PATH="${STUB_BIN}:${PATH}" bash -c '
+    set -euo pipefail
+    log() { :; }
+    die() { printf "[app] FATAL: %s\n" "$*" >&2; exit 1; }
+    source "'"${APP_POSTINST}"'"
+    FIRST_PARTY_DIR="'"${dir}"'"
+    install_first_party_apps
+    app_lock_exclusions
+  ' 2>&1
+}
+REBUILDS=(network-manager libnm0 wpasupplicant moblink-lend)
+NOREB_DIR="${RUN_DIR}/staging-no-rebuilds"
+stage_debs "${NOREB_DIR}" "${MODEM_CLOSURE[@]}"
+noreb_out="$(run_exclusions "${NOREB_DIR}")" \
+  || { printf '%s\n' "${noreb_out}" >&2; fail "app_lock_exclusions failed without staged rebuilds"; }
+for pkg in "${REBUILDS[@]}"; do
+  ! grep -qx "${pkg}" <<<"${noreb_out}" \
+    || { printf '%s\n' "${noreb_out}" >&2; fail "'${pkg}' exempted from the lock check although the app layer did not install it"; }
+done
+for pkg in "${MODEM_CLOSURE[@]}" ceralive-device; do
+  grep -qx "${pkg}" <<<"${noreb_out}" \
+    || { printf '%s\n' "${noreb_out}" >&2; fail "'${pkg}' missing from the app layer's lock exclusions"; }
+done
+REB_DIR="${RUN_DIR}/staging-rebuilds"
+stage_debs "${REB_DIR}" "${MODEM_CLOSURE[@]}" "${REBUILDS[@]}"
+reb_out="$(run_exclusions "${REB_DIR}")" \
+  || { printf '%s\n' "${reb_out}" >&2; fail "app_lock_exclusions failed with staged rebuilds"; }
+for pkg in "${REBUILDS[@]}"; do
+  grep -qx "${pkg}" <<<"${reb_out}" \
+    || { printf '%s\n' "${reb_out}" >&2; fail "installed rebuild '${pkg}' missing from the app layer's lock exclusions"; }
+done
+# main passes exactly that list to the capture.
+# shellcheck disable=SC2016 # literal source text, not an expansion
+if ! grep -Eq '^[[:space:]]+mapfile -t lock_exclusions < <\(app_lock_exclusions\)$' "${APP_POSTINST}" \
+  || ! grep -Fq 'runtime/packages-lock-capture.sh" app "${lock_exclusions[@]}"' "${APP_POSTINST}"; then
+  fail "main does not hand app_lock_exclusions to packages-lock-capture.sh"
+fi
+echo "app-layer-modem-closure: PASS lock exclusions (rebuild names only when installed here)"
+
 echo "app-layer-modem-closure regression: PASS"

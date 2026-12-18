@@ -105,8 +105,8 @@ is reachable:
 
 | Service | What it does | Source |
 |---------|-------------|--------|
-| `ceralive-hostname.service` | Establishes one exact Avahi-owned identity: `ceralive.local`, then `ceralive2.local`, `ceralive3.local`, ... | `mkosi/customize/postinst-lib.sh` |
-| `ceralive-ssh-firstboot.service` | Regenerates per-device SSH host keys, disables root password login, arms forced password change | `mkosi/runtime/ceralive-ssh-firstboot.sh` |
+| `ceralive-hostname.service` | Claims the device's selected `.local` name with Avahi | `mkosi/customize/postinst.d/hostname.sh` |
+| `ceralive-ssh-firstboot.service` | Regenerates per-device SSH host keys, disables root password login, puts the default user's password entry from the backend's settings onto the booted slot (locked until the backend sets one when the settings hold none), marks the password expired once per card (cleared by the backend's first password) | `mkosi/runtime/ceralive-ssh-firstboot.sh` |
 | `ceralive-tls-firstboot.service` | Keeps a per-device self-signed TLS cert aligned with the committed hostname | `mkosi/runtime/ceralive-tls-firstboot.sh` |
 | `ceralive-provision.service` | Evaluates whether to start the WiFi provisioning portal | `mkosi/runtime/ceralive-provision.sh` |
 | `ceralive.service` | Starts the CeraUI backend (binds port 80) | CeraUI `.deb` |
@@ -184,34 +184,32 @@ WiFi credentials are stored in NetworkManager's `/data`-backed profile store.
 A RAUC A/B update preserves `/data`, so the portal does not start after an
 update — the device rejoins your network automatically.
 
-Source: `ceralive-provision.sh` lines 196-200 (`stored_wifi_profile_count`,
-EC4 comment).
+Source: `ceralive-provision.sh` `stored_wifi_profile_count` (EC4 comment).
+A network the portal saved but never managed to join does not count: if the
+device lost power before the join was verified and the network does not come
+up within the grace window on the next boot, the profile is deleted and the
+setup hotspot comes back with an error banner.
 
 ---
 
 ## 4. Finding the device on your network
 
-The device first tries to register itself as `ceralive.local` via mDNS
-(Avahi). If another CeraLive device already owns that name on the LAN, it tries
-the next predictable name: `ceralive2.local`, then `ceralive3.local`, and so on.
-There is no `ceralive-2`, random-number, or random-suffix fallback. Avahi is the
-claim authority, so devices powered on together are resolved by the same mDNS
-probing that controls the name actually published on the LAN.
+Fresh installs use a per-device hostname such as `ceralive-012345abcdef.local`.
+Look for the selected hostname on the device console or in your router's
+device list. The image derives the suffix from the persistent machine ID and
+sets the hostname before NetworkManager starts DHCP and Avahi publishes mDNS.
+Updates preserve existing names such as `ceralive.local` and `ceralive2.local`.
 
-If no publishable LAN address exists yet, the service first commits `ceralive`
-(or the already-selected deterministic index) as a **provisional local identity**
-to the runtime hostname, `/etc/hostname`, `/etc/hosts`, and `/data`, then exits
-successfully. It does not ask Avahi to claim a name across a collision domain that
-does not exist. This lets CeraUI and the rest of the appliance start normally on
-an offline board.
+The boot seed commits a provisional local identity to the runtime hostname,
+`/etc/hostname`, `/etc/hosts`, and `/data`. If there is no publishable LAN
+address yet, CeraUI starts normally and the reconciliation timer checks
+publication once the interface has an address.
 
 Once a publishable address exists, the service accepts a final claim only after
-Avahi repeatedly reports that exact name in the running state. The 30-second
-reconciliation timer reuses the provisional index rather than allocating a new
-one. If another live device already owns it, the ordinary deterministic sequence
-advances to `ceralive2`, `ceralive3`, and so on; consumers restart only after every
-identity surface commits the replacement name. Only the selected index is
-persistent identity state; the local allocation lock stays under `/run`.
+Avahi confirms ownership. If another live device already owns the name, the
+reconciler appends an index to the base, starting at 2. The per-device base and
+selected index are kept under `/data/ceralive/`. The local allocation lock stays
+under `/run`.
 
 A claim attempt waits for at most 120 seconds, with each Avahi command bounded to
 3 seconds; systemd caps the full attempt at 150 seconds. Once a shared collision
@@ -219,8 +217,12 @@ domain exists, unavailable or malformed Avahi responses fail closed rather than
 guessing ownership. The local allocation lock is bounded to 10 seconds. The
 private setup-hotspot address is deliberately excluded because separate devices
 cannot arbitrate ownership across isolated APs; Ethernet IPv4 link-local is still
-accepted as a real shared collision domain. After reconciliation succeeds,
-systemd requeues CeraUI, TLS/nginx, hawkBit enrollment, and the boot healthcheck.
+accepted as a real shared collision domain. After a local name change, the
+reconciler refreshes TLS/nginx and hawkBit enrollment and requeues boot
+assessment. CeraUI and its stream keep running. An HTTPS client may need to
+reconnect using the new name. If only Avahi's publication drifted, reclaiming
+the same name leaves consumers running. A pending refresh from an interrupted
+attempt is still retried.
 
 The periodic check detects a conflict within 30 seconds after Avahi exposes it.
 Any resulting re-claim uses the same 120-second global budget and 3-second call
@@ -234,10 +236,10 @@ avahi-resolve-host-name <selected-hostname>.local
 # Or ping it
 ping <selected-hostname>.local
 
-# On the device, all four values should agree (index 1 maps to ceralive,
-# index 2 maps to ceralive2, and so on)
+# Compare the selected runtime, static, and published names on the device.
 hostname
 cat /etc/hostname
+cat /data/ceralive/hostname_base  # per-device installs
 cat /data/ceralive/host_index
 busctl --system call org.freedesktop.Avahi / \
   org.freedesktop.Avahi.Server GetHostName
@@ -286,15 +288,19 @@ until you set a password. The intended first-access paths are:
 
 Source: `ceralive-ssh-firstboot.sh` lines 56-64 (hardening drop-in).
 
-### 5.3 Forced password change
+### 5.3 The password-expired mark
 
-On the very first boot, `ceralive-ssh-firstboot.service` runs `chage -d 0
-ceralive` exactly once (flag-guarded at `/data/ceralive/ssh/ssh-firstboot.done`).
-This marks the account's password as expired. The moment you set any password
-via console or out-of-band provisioning, the system immediately prompts you to
-choose a new one.
+On the very first boot, while the account is still locked,
+`ceralive-ssh-firstboot.service` runs `chage -d 0 ceralive`, at most once per
+card (flag-guarded at `/data/ceralive/ssh/ssh-firstboot.done`). This marks the
+account's password as expired. Setting a password clears the
+mark. The backend sets the account's password at its first start (a random one
+made on the device, shown to the signed-in owner in the web interface's SSH
+dialog), and the guard is ordered before the backend, so the mark is always set
+first and cleared by that step. The first login with the shown password asks
+for no new password.
 
-Source: `ceralive-ssh-firstboot.sh` lines 171-184.
+Source: `ceralive-ssh-firstboot.sh`, the block headed "(3) Force default-user password change at first login".
 
 ### 5.4 SSH host key fingerprint
 
@@ -417,7 +423,9 @@ connectivity appears within 75 seconds. Check:
 - Is a wired cable plugged in? The device may have found connectivity via
   Ethernet and skipped the portal.
 - Did a previous provisioning attempt leave a stored profile? Check on the
-  device console: `nmcli connection show`.
+  device console: `nmcli connection show`. A profile saved through the portal
+  whose join was never verified (`/data/ceralive/provision/pending-join`
+  exists) does not count; the hotspot returns once the grace window expires.
 - To force the portal regardless: create the file
   `/data/ceralive/provision/force-portal` and reboot.
 
@@ -426,9 +434,8 @@ Source: `ceralive-provision.sh` `should_start_portal()`.
 ### Device does not appear on the network after provisioning
 
 After the hotspot disappears, wait 10-15 seconds for the device to join your
-network and for CeraUI to restart. Then try the selected hostname shown by the
-device, starting with `ping ceralive.local`; if another device already had that
-name, try `ceralive2.local`, `ceralive3.local`, and so on.
+network and start CeraUI. Try the selected `.local` hostname shown on the device
+or look up its address in your router's device list.
 
 If it still does not appear, check the journal on the device console:
 
@@ -464,3 +471,28 @@ If the cert is missing, run the firstboot service manually:
 systemctl start ceralive-tls-firstboot.service
 systemctl restart nginx.service
 ```
+
+### Hostname retries and boot health
+
+Hostname allocation allows six starts per two-minute window, with ten seconds
+between automatic retries. This tolerates short Avahi/D-Bus startup faults while
+bounding persistent failures, without a ten-minute identity outage. After a
+start limit, the reconciliation timer should request another attempt once the
+window expires; timer recovery still needs device verification. Operators can
+retry immediately after fixing the cause with:
+
+```sh
+systemctl reset-failed ceralive-hostname.service
+systemctl start ceralive-hostname.service
+```
+
+Identity refresh restarts TLS-firstboot. The nginx Requires/After drop-in refreshes
+an already-running nginx and orders its initial start after certificate setup;
+identity refresh never explicitly starts a masked, missing or stopped nginx.
+
+Reconciliation restarts an activating boot healthcheck after a name change,
+giving it a fresh assessment deadline. Completed checks are only started, so
+completed boot confirmation is not restarted. Slot-sync wants and follows
+mark-good and checks that it is active before starting; a later stop/restart
+does not interrupt an admitted mirror. Its script also refuses a missing or
+stale current-boot/build/package health receipt before copying anything.

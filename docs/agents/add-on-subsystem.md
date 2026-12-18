@@ -338,7 +338,9 @@ state — reproduced live: same-name set → exit 1, different-name → exit 0).
   `ceralive-tls-firstboot.service`, and `ceralive-hawkbit-provision.service`. A failed
   claim no longer cascades; the device boots on the baked default hostname
   (degraded-but-functional), `After=` keeps ordering, the unit's own
-  `Restart=on-failure` + the 30s reconcile timer keep retrying, and `ExecStartPost`
+  `Restart=on-failure` is limited to six starts per two minutes (ten-second
+  spacing); the 30s reconcile timer can request a new attempt after that window.
+  `ExecStartPost`
   restarts consumers once a claim succeeds. Only `ceralive-hostname-reconcile.service`
   keeps a hard `Requires=` (its failure is harmless — the timer refires). This
   supersedes the "every `Requires=` consumer cascades" description above.
@@ -680,11 +682,14 @@ credentials with no screen or keyboard. Standalone artifacts under
 The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-assets.lock.json` and covered by `BRAND-ASSETS-NOTICE.md`; missing, unreadable or oversized artwork is logged and omitted without interrupting setup.
 
 - **Trigger** (runtime decision, not a static unit Condition): the AP starts IFF
-  there are **no stored (non-AP) NM WiFi profiles** on `/data` **AND** no link-up
+  there are **no stored NM WiFi station profiles** on `/data` **AND** no link-up
   connectivity appears within a **60-90s boot grace window** (default 75s). Either
   a stored profile or any connectivity (NM `full`/`limited`/`portal`, or a default
   route) suppresses it. A `/data/ceralive/provision/force-portal` flag
-  (factory-reset hook) re-triggers it even when profiles exist.
+  (factory-reset hook) re-triggers it even when profiles exist. A portal-saved
+  `ceralive-wifi` whose join was never verified (`pending-join`, e.g. power lost
+  mid-handoff) does not count; if it does not come up within the grace window it is
+  deleted, `last-error` says `not_verified` and the AP returns.
 - **EC4 — OTA-safe:** a RAUC update that preserves `/data` keeps the WiFi profiles,
   so the portal correctly does **not** start after an update.
 - **Conflict safety:** the AP only runs when there is zero connectivity, so srtla
@@ -720,6 +725,26 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   2026-07-16; the RTL8852BE `rtw89_8852be` chip enumerates + trains PCIe fine — the
   missing DB is a distinct gap). Guard: `mkosi-image-contract.bats` "wireless-regdb is installed
   so cfg80211 loads regulatory.db".
+- **The image ships the upstream-signed regulatory.db, not Debian's default.** The
+  kernel is built with `CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y` and trusts only the
+  upstream regdb keys. `wireless-regdb` registers two copies of the same database
+  behind one alternative, `regulatory.db-debian` (priority 100, Debian's signature)
+  and `regulatory.db-upstream` (priority 50), with the `.p7s` as a slave link. On auto
+  the Debian pair wins, the kernel logs "loaded regulatory.db is malformed or
+  signature is missing/invalid", cfg80211 stays on the world domain 00 and every
+  `iw reg set` (the operator's country setting) is silently ignored. On 00 the 5 GHz
+  bands are no-IR, so a 5 GHz AP cannot count on starting and scans there are passive.
+  `select_upstream_regdb` (postinst.d/networking.sh, runtime layer) sets the
+  alternative to manual on the upstream pair; dpkg keeps a manual choice across
+  package upgrades. `runtime/regdb-upstream.sh` holds the selection and the build
+  gate, which runs in the runtime layer and again on the sealed rootfs at the end of
+  the app layer: manual mode on the upstream value, both links resolving to the
+  upstream pair, the signature verifying against the kernel's own two regdb
+  certificates (`runtime/regdb/kernel-regdb-certs.pem`, `-nointern` so a certificate
+  embedded in the `.p7s` cannot pass), and no unverified copy in a directory the
+  firmware loader searches first (`updates/`, `updates/<kver>/`, `<kver>/`). Guard:
+  `postinst-wiring.bats` section 24. The alternative, shipping Debian's certificate
+  through `CONFIG_CFG80211_EXTRA_REGDB_KEYDIR`, would need a kernel rebuild.
 - **Captive portal (Task 14):** while the AP is up, `ceralive-provision` stops the
   CeraUI backend (`ceralive.service`) to free port 80 and starts
   `ceralive-portal.socket` — a systemd socket-activated (`Accept=yes`) **bash** HTTP
@@ -748,15 +773,13 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   restarted). A successful `connect` runs the teardown **keeping** the freshly-joined
   client link; the out-of-band `ceralive-provision teardown` verb (or a
   `/data/ceralive/provision/teardown-requested` flag) also releases `wlan0` and clears
-  the portal-active + force flags. The unit's `service-stop` retains the AP profile
-  and flags in both paths. Only manager output `stopping` selects shutdown,
-  regardless of exit status. It requests both portal stops without waiting for
-  the jobs and does not request a CeraUI start. Otherwise it waits for the portal
-  stop commands to return before attempting the remaining cleanup and requesting
-  CeraUI start. These are best effort requests, not proof of completion.
-  `tests/provision-portal.test.sh` checks the staged systemd fixture, manual
-  cleanup and cleanup after a rejected shutdown request. See
-  [verification scope](../wifi-provisioning.md#verification) for its limits.
+  the portal-active + force flags. Plain `systemctl stop` (ExecStop) is link-down +
+  portal-down only and RETAINS the AP profile + flags (shutdown must not disarm a
+  pending factory reset); a manual stop drops the `portal-active` setup marker before
+  CeraUI restarts, shutdown keeps it. The marker is written before the AP profile is
+  created, so CeraUI never sees the setup AP without it (docs/wifi-provisioning.md,
+  *Setup marker*). Offline proof harness:
+  `tests/provision-portal.test.sh` (gated in `postinst-wiring.bats`).
 
 **CeraUI TLS front — nginx on 443 (Task 15, SC3)** [EXISTS]
 

@@ -26,6 +26,13 @@ make_deb() {
 mkdir -p "${WORK}/overrides" "${WORK}/cache"
 make_deb ceralive-device 99.2 arm64 "${WORK}/overrides/local.deb"
 export TEST_PINS="${WORK}/pins" TEST_OVERRIDE="${WORK}/overrides" TEST_ROOT="${WORK}"
+# The shipped reviewed Debian rebuild manifest requires its arm64 debs in every override
+# directory; the cases that are not about it run without rebuild rows.
+: >"${WORK}/no-debian-rebuilds"
+export DEBIAN_REBUILD_DEBS_FILE="${WORK}/no-debian-rebuilds"
+# The required rebuild names (lib/fetch-debs.sh) are fixed to the shipped manifest's; these cases
+# require none, and the rebuild cases below name their own fixture packages.
+export DEBIAN_REBUILD_REQUIRED=""
 printf 'ceralive-device=1.0\nceralive-modem-support=1.0\n' >"${TEST_PINS}"
 export APT_GPG_PUBLIC_B64
 APT_GPG_PUBLIC_B64="$(printf key | base64 -w0)"
@@ -53,6 +60,14 @@ assert rows == [{'package': 'ceralive-device', 'version': '99.2', 'arch': 'arm64
                  'sha256': sys.argv[2], 'filename': 'ceralive-device_99.2_arm64.deb'}]
 PY
 then ok 'manifest has exact control identity, digest and staged filename'; else bad 'manifest shape/content'; fi
+# The app layer pins what this record names; its reader takes only this writer's shape.
+rows="$(bash -c 'eval "$(perl -0777 -ne '"'"'print $1 if /(^local_override_rows\(\) \{.*?^\})/ms'"'"' "$1")"; local_override_rows "$2"' \
+  _ "${ROOT}/mkosi/mkosi.images/app/mkosi.postinst.chroot" "${WORK}/accepted/first-party-local-override.json" 2>&1)"
+if [[ "${rows}" == $'ceralive-device\t99.2\tarm64' ]]; then
+  ok "the app layer's local override reader parses the fetch record"
+else
+  bad "app layer reader on the fetch record: ${rows}"
+fi
 staged="${WORK}/accepted/debs/ceralive-device_99.2_arm64.deb"
 if [[ -f "${staged}" && "$(stat -c %a "${staged}")" == 644 ]]; then
   ok 'local bytes stage atomically as mode 0644'
@@ -253,5 +268,215 @@ elif grep -Fq 'verified digest identity mismatch for ceralive-device=99.2/arm64'
 else
   bad "sidecar rejected tampering for the wrong reason: $(<"${WORK}/tampered-lock.log")"
 fi
+# Reviewed downstream rebuild: a package pinned to a version listed in the sha256 manifest
+# accepts only that version and those bytes.
+mkdir -p "${WORK}/rebuild" "${WORK}/rebuild-in"
+make_deb modemmanager 1.0+osb1 arm64 "${WORK}/rebuild/reviewed.deb"
+make_deb modemmanager 1.0 arm64 "${WORK}/rebuild/released.deb"
+printf 'modemmanager[arm64]=1.0+osb1\nmodemmanager=1.0\n' >"${WORK}/rebuild-pins"
+printf '# comment line\n%s  modemmanager_1.0+osb1_arm64.deb\n' \
+  "$(sha256sum "${WORK}/rebuild/reviewed.deb" | cut -d' ' -f1)" >"${WORK}/rebuild-sha"
+export TEST_REBUILD_PINS="${WORK}/rebuild-pins" TEST_REBUILD_SHA="${WORK}/rebuild-sha"
+rebuild_case() {
+  local name="$1" deb="$2" dest="${WORK}/rebuild-${1}"
+  rm -rf "${WORK}/rebuild-in" && mkdir -p "${WORK}/rebuild-in" "${dest}/debs"
+  [[ -z "${deb}" ]] || cp "${deb}" "${WORK}/rebuild-in/x.deb"
+  env DEST="${dest}" ARCH=arm64 CERALIVE_DEBCACHE=0 CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${WORK}/rebuild-in" bash -c '
+    source "$1"
+    FIRST_PARTY_APT_PKGS=(modemmanager)
+    FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_REBUILD_PINS"
+    FIRST_PARTY_LOCAL_SHA256_FILE="$TEST_REBUILD_SHA"
+    fetch_first_party "$DEST/debs"
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${WORK}/rebuild-${name}.log" 2>&1
+}
+if rebuild_case reviewed "${WORK}/rebuild/reviewed.deb"; then
+  ok 'reviewed rebuild override with the listed version and sha256 is accepted'
+else
+  bad "reviewed rebuild override rejected: $(<"${WORK}/rebuild-reviewed.log")"
+fi
+if ! rebuild_case released "${WORK}/rebuild/released.deb" \
+   && grep -Fq 'is not the reviewed rebuild modemmanager=1.0+osb1' "${WORK}/rebuild-released.log"; then
+  ok 'override with the released version instead of the reviewed rebuild is refused'
+else
+  bad "released-version override not refused: $(<"${WORK}/rebuild-released.log")"
+fi
+dpkg-deb -R "${WORK}/rebuild/reviewed.deb" "${WORK}/rebuild-x2"
+printf 'other\n' >"${WORK}/rebuild-x2/usr/share/ceralive/fixture"
+dpkg-deb --root-owner-group -b "${WORK}/rebuild-x2" "${WORK}/rebuild/other.deb" >/dev/null 2>&1
+if ! rebuild_case other-bytes "${WORK}/rebuild/other.deb" \
+   && grep -Fq 'not the reviewed' "${WORK}/rebuild-other-bytes.log" \
+   && grep -Fq 'has sha256' "${WORK}/rebuild-other-bytes.log"; then
+  ok 'override with the reviewed version but other bytes is refused'
+else
+  bad "other-bytes override not refused: $(<"${WORK}/rebuild-other-bytes.log")"
+fi
+
+for broken in missing duplicate malformed; do
+  case "${broken}" in
+    missing) export TEST_REBUILD_SHA="${WORK}/no-such-sha256.txt" ;;
+    duplicate) cat "${WORK}/rebuild-sha" "${WORK}/rebuild-sha" >"${WORK}/sha-${broken}.txt"
+               export TEST_REBUILD_SHA="${WORK}/sha-${broken}.txt" ;;
+    malformed) printf 'abc  modemmanager_1.0+osb1_arm64.deb\n' >"${WORK}/sha-${broken}.txt"
+               export TEST_REBUILD_SHA="${WORK}/sha-${broken}.txt" ;;
+  esac
+  if ! rebuild_case "sha-${broken}" "${WORK}/rebuild/released.deb" \
+     && ! rebuild_case "sha-${broken}-reviewed" "${WORK}/rebuild/reviewed.deb" \
+     && grep -Fq 'no single reviewed sha256' "${WORK}/rebuild-sha-${broken}-reviewed.log"; then
+    ok "${broken} reviewed sha256 row refuses every override of a +osb pin"
+  else
+    bad "${broken} reviewed sha256 row did not fail closed: $(<"${WORK}/rebuild-sha-${broken}.log")"
+  fi
+done
+export TEST_REBUILD_SHA="${WORK}/rebuild-sha"
+
+# A +osb pin with no local file is refused before any transport is asked for it, with an
+# empty override directory and with no override directory at all. Both transports are
+# stubs on PATH that only record a call, so a regression can never reach a real index.
+STUB="${WORK}/transport-stub"; CALLS="${WORK}/transport-calls"
+mkdir -p "${STUB}"
+for tool in apt-get curl; do
+  printf '#!/bin/sh\nprintf "%%s %%s\\n" "${0##*/}" "$*" >>"%s"\nexit 97\n' "${CALLS}" >"${STUB}/${tool}"
+  chmod +x "${STUB}/${tool}"
+done
+rm -f "${CALLS}"
+if ! PATH="${STUB}:${PATH}" rebuild_case no-local "" \
+   && grep -Fq 'modemmanager=1.0+osb1 is a reviewed downstream rebuild' "${WORK}/rebuild-no-local.log" \
+   && ! grep -Eq 'apt-get|curl' "${WORK}/rebuild-no-local.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a +osb pin without its local file is refused before any download'
+else
+  bad "+osb pin without a local file was not refused up front: $(<"${WORK}/rebuild-no-local.log") $(cat "${CALLS}" 2>/dev/null)"
+fi
+rm -f "${CALLS}"
+mkdir -p "${WORK}/rebuild-unset/debs"
+if ! env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR PATH="${STUB}:${PATH}" DEST="${WORK}/rebuild-unset" ARCH=arm64 CERALIVE_DEBCACHE=0 bash -c '
+    source "$1"
+    FIRST_PARTY_APT_PKGS=(modemmanager)
+    FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_REBUILD_PINS"
+    FIRST_PARTY_LOCAL_SHA256_FILE="$TEST_REBUILD_SHA"
+    fetch_first_party "$DEST/debs"
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${WORK}/rebuild-unset.log" 2>&1 \
+   && grep -Fq 'is a reviewed downstream rebuild' "${WORK}/rebuild-unset.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a +osb pin is refused when no local override directory is given'
+else
+  bad "+osb pin without an override directory was not refused: $(<"${WORK}/rebuild-unset.log") $(cat "${CALLS}" 2>/dev/null)"
+fi
+
+# Reviewed Debian rebuilds (manifests/debian-rebuild-debs.txt): Debian package names the
+# override accepts only at the listed version and bytes, and requires for that architecture.
+DR="${WORK}/debian-rebuild"
+mkdir -p "${DR}/src"
+make_deb network-manager 1.0-1+r.1 arm64 "${DR}/src/nm.deb"
+make_deb wpasupplicant 2:1.0-1+r.1 arm64 "${DR}/src/wpa.deb"
+make_deb wpasupplicant 2:1.0-1 arm64 "${DR}/src/wpa-stock.deb"
+make_deb ceralive-device 99.2 arm64 "${DR}/src/device.deb"
+make_deb network-manager 1.0-1+r.1 amd64 "${DR}/src/nm-amd64.deb"
+make_deb ceralive-device 99.2 amd64 "${DR}/src/device-amd64.deb"
+# Same identity, other bytes.
+rm -rf "${WORK}/package" && mkdir -p "${WORK}/package/DEBIAN" "${WORK}/package/usr/share/ceralive"
+printf 'Package: network-manager\nVersion: 1.0-1+r.1\nArchitecture: arm64\nMaintainer: Fixture <test@example.com>\nDescription: Local test package\n' \
+  >"${WORK}/package/DEBIAN/control"
+printf 'other payload\n' >"${WORK}/package/usr/share/ceralive/fixture"
+dpkg-deb -b "${WORK}/package" "${DR}/src/nm-other.deb" >/dev/null
+printf '# package  version  arch  sha256\nnetwork-manager  1.0-1+r.1  arm64  %s\nwpasupplicant  2:1.0-1+r.1  arm64  %s\n' \
+  "$(sha256sum "${DR}/src/nm.deb" | cut -d' ' -f1)" "$(sha256sum "${DR}/src/wpa.deb" | cut -d' ' -f1)" >"${DR}/manifest.good"
+cp "${DR}/manifest.good" "${DR}/manifest"
+export TEST_DR_MANIFEST="${DR}/manifest" TEST_DR_REQUIRED="arm64:network-manager arm64:wpasupplicant"
+debian_rebuild_case() {
+  local name="$1" arch="$2" dest="${DR}/run-$1" deb; shift 2
+  rm -rf "${DR}/in" "${dest}" && mkdir -p "${DR}/in" "${dest}/debs"
+  for deb in "$@"; do cp "${DR}/src/${deb}" "${DR}/in/${deb}"; done
+  env DEST="${dest}" ARCH="${arch}" CERALIVE_DEBCACHE=0 CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${DR}/in" \
+    DEBIAN_REBUILD_DEBS_FILE="${TEST_DR_MANIFEST}" DEBIAN_REBUILD_REQUIRED="${TEST_DR_REQUIRED}" bash -c '
+    source "$1"
+    FIRST_PARTY_APT_PKGS=(ceralive-device)
+    FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_PINS"
+    fetch_first_party "$DEST/debs" && fetch_lock_sidecar
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${DR}/${name}.log" 2>&1
+}
+dr_reject() {
+  local title="$1" expected="$2"; shift 2
+  if debian_rebuild_case "${title}" "$@"; then
+    bad "${title}: accepted"
+  elif grep -Fq "${expected}" "${DR}/${title}.log"; then
+    ok "${title}: refused"
+  else
+    bad "${title}: wrong refusal: $(<"${DR}/${title}.log")"
+  fi
+}
+if debian_rebuild_case accepted arm64 device.deb nm.deb wpa.deb; then
+  ok 'reviewed Debian rebuilds at the listed versions and bytes are accepted'
+else
+  bad "reviewed Debian rebuilds rejected: $(<"${DR}/accepted.log")"
+fi
+if python3 - "${DR}/run-accepted" <<'PY'
+import hashlib, json, pathlib, sys
+dest = pathlib.Path(sys.argv[1])
+rows = {row["package"]: row for row in json.loads((dest / "first-party-local-override.json").read_text())}
+assert sorted(rows) == ["ceralive-device", "network-manager", "wpasupplicant"], rows
+# Debian file names leave out the epoch; the record keeps the full version.
+assert rows["wpasupplicant"]["version"] == "2:1.0-1+r.1", rows
+assert rows["wpasupplicant"]["filename"] == "wpasupplicant_1.0-1+r.1_arm64.deb", rows
+receipts = {r["name"]: r for r in map(json.loads, (dest / "packages-lock/fetch.jsonl").read_text().splitlines())}
+for name, row in rows.items():
+    assert receipts[name]["origin"] == "first-party-local-override", receipts[name]
+    assert receipts[name]["version"] == row["version"], receipts[name]
+    assert receipts[name]["sha256"] == hashlib.sha256((dest / "debs" / row["filename"]).read_bytes()).hexdigest()
+PY
+then ok 'rebuilds stage under their Debian file name and lock as local overrides with their sha256'; else bad 'rebuild record, staged name or lock receipt'; fi
+rows="$(bash -c 'eval "$(perl -0777 -ne '"'"'print $1 if /(^local_override_rows\(\) \{.*?^\})/ms'"'"' "$1")"; local_override_rows "$2"' \
+  _ "${ROOT}/mkosi/mkosi.images/app/mkosi.postinst.chroot" "${DR}/run-accepted/first-party-local-override.json" 2>&1)"
+if [[ "${rows}" == *$'wpasupplicant\t2:1.0-1+r.1\tarm64'* && "${rows}" == *$'network-manager\t1.0-1+r.1\tarm64'* ]]; then
+  ok "the app layer's reader takes the rebuild rows, epoch included, so it pins them"
+else
+  bad "app layer reader on rebuild rows: ${rows}"
+fi
+dr_reject rebuild-missing 'reviewed Debian rebuild wpasupplicant=2:1.0-1+r.1 (arm64) is missing' arm64 device.deb nm.deb
+dr_reject rebuild-stock-version 'is not the reviewed rebuild wpasupplicant=2:1.0-1+r.1' arm64 device.deb nm.deb wpa-stock.deb
+dr_reject rebuild-other-bytes 'not the reviewed' arm64 device.deb nm-other.deb wpa.deb
+# An architecture without rows keeps the Debian packages: the names are not overridable there.
+if debian_rebuild_case amd64-none amd64 device-amd64.deb; then
+  ok 'an architecture without rebuild rows requires none'
+else
+  bad "amd64 without rebuild rows refused: $(<"${DR}/amd64-none.log")"
+fi
+dr_reject rebuild-unlisted-arch 'unknown first-party local override package: network-manager' amd64 device-amd64.deb nm-amd64.deb
+printf 'network-manager  1.0-1+r.1  arm64\n' >>"${DR}/manifest"
+dr_reject rebuild-malformed 'unreadable reviewed Debian rebuild manifest' arm64 device.deb nm.deb wpa.deb
+{ cat "${DR}/manifest.good"; grep -v '^#' "${DR}/manifest.good" | head -1; } >"${DR}/manifest"
+dr_reject rebuild-duplicate 'unreadable reviewed Debian rebuild manifest' arm64 device.deb nm.deb wpa.deb
+cp "${DR}/manifest.good" "${DR}/manifest"
+# A required name never depends on the manifest listing it: dropping its row together with its
+# deb, or losing the whole manifest, must not leave the stock Debian package in the image.
+grep -v '^wpasupplicant ' "${DR}/manifest.good" >"${DR}/manifest"
+dr_reject rebuild-row-and-deb-missing 'has no row for required rebuild wpasupplicant (arm64)' arm64 device.deb nm.deb
+TEST_DR_MANIFEST="${DR}/absent-manifest"
+dr_reject rebuild-manifest-absent 'reviewed Debian rebuild manifest is missing' arm64 device.deb nm.deb wpa.deb
+TEST_DR_MANIFEST="${DR}/manifest"
+# Required names are per architecture: amd64 requires none even with the arm64 set in force.
+cp "${DR}/manifest.good" "${DR}/manifest"
+if debian_rebuild_case amd64-required-arm64 amd64 device-amd64.deb; then
+  ok 'the arm64 required set requires nothing on amd64'
+else
+  bad "amd64 refused under the arm64 required set: $(<"${DR}/amd64-required-arm64.log")"
+fi
+# The shipped required set is the four image packages on arm64 and nothing else.
+shipped_required="$(env -u DEBIAN_REBUILD_REQUIRED bash -c 'source "$1"; printf "%s" "${DEBIAN_REBUILD_REQUIRED}"' \
+  _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
+if [[ "${shipped_required}" == 'arm64:network-manager arm64:libnm0 arm64:wpasupplicant arm64:moblink-lend' ]]; then
+  ok 'the shipped required set is network-manager, libnm0, wpasupplicant and moblink-lend on arm64'
+else
+  bad "shipped required rebuild set: ${shipped_required}"
+fi
+# The shipped manifest parses, for arm64, to exactly the four image packages.
+real="$(env -u DEBIAN_REBUILD_REQUIRED DEBIAN_REBUILD_DEBS_FILE="${ROOT}/manifests/debian-rebuild-debs.txt" ARCH=arm64 DEST="${WORK}/real-manifest" \
+  bash -c 'source "$1"; debian_rebuild_rows | cut -f1,2 | sort | tr "\t\n" "= "' _ "${ROOT}/lib/fetch-debs.sh" 2>&1)"
+if [[ "${real}" == 'libnm0=1.52.1-1+ceralive.1 moblink-lend=1.1.0+git202612170157.c5e6aec2 network-manager=1.52.1-1+ceralive.1 wpasupplicant=2:2.10-24+deb13u2+ceralive.1 ' ]]; then
+  ok 'the shipped manifest parses to network-manager, libnm0, wpasupplicant and moblink-lend on arm64'
+else
+  bad "shipped reviewed Debian rebuild manifest: ${real}"
+fi
+
 printf '\n== %d passed, %d failed\n' "${PASS}" "${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

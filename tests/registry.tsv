@@ -62,13 +62,23 @@ tests/postinst-wiring.bats	bats	unit	default-bats	runtime postinst executor wiri
 tests/mkosi-image-contract.bats	bats	unit	default-bats	mkosi config, PassEnvironment lockstep, size-gate wiring, runtime packages
 tests/runtime-services.bats	bats	unit	default-bats	hostname/mDNS, typec, fan curve, fan kickstart, LED status units
 tests/healthcheck-boot-marker.bats	bats	unit	default-bats	boot-scoped health confirmation, stale shared marker and exhausted slot budget regressions
+tests/slot-sync-fallback-hold.bats	bats	unit	default-bats	OTA fallback hold, durable boot counts, confirmation and kernel admission
 tests/kernel-state-machine.bats	bats	unit	default-bats	kernel activation and healthcheck crash boundaries, identity prerequisites, quarantine and atomic state writes
 tests/hdmirx-edid-contract.bats	bats	unit	default-bats	HDMI-RX EDID install/enable wiring, unit ordering, per-profile blob hashes, runtime profile resolution + fallback, negative conformance fixtures
-tests/journal-diagnosability.bats	bats	unit	default-bats	journald retention budget, validated persistent machine-id, one-time journal-dir migration
+tests/wifi-powersave.bats	bats	unit	default-bats	NetworkManager drop-in turns Wi-Fi power saving off for Wi-Fi devices only
+tests/journal-diagnosability.bats	bats	unit	default-bats	journald retention budget, age limit out of reach of the build clock, validated persistent machine-id, one-time journal-dir migration
+tests/clock-gated-timers.bats	bats	unit	default-bats	persistent calendar timers held until chrony sets the clock (no RTC battery), gate script, units, installer
+tests/ceralive-watchdog-margin.bats	bats	unit	default-bats	ceralive.service WatchdogSec=90s drop-in, installer, app-layer gate on the packaged unit's own watchdog, and the value a real manager hands the backend
+tests/srtla-send-unit.bats	bats	unit	default-bats	srtla_send in its own unit so a CeraUI restart keeps the stream: launcher, unit, installer, real user manager
 tests/variant-contract.bats	bats	unit	default-bats	family variants, kernel-source pins, production-baseline byte parity
 tests/bootloader-variant.bats	bats	unit	default-bats	per-variant U-Boot selection, committed blob-identity map, readback verification and unmapped-tuple refusal
 tests/rk3588-ab-contract.bats	bats	integration	default-bats	real RK3588 A/B disk geometry and preflash gate, no hardware
 tests/bench-partlabels.bats	bats	unit	default-bats	opt-in bench PARTLABEL overlay and its production no-op
+tests/migrate-data-recovery.bats	bats	unit	default-bats	persistent config and connection profiles across interrupted seeds and slot changes
+tests/release-preset.bats	bats	unit	default-bats	release root pin and update-channel preset: validation, forwarding, runtime writer
+tests/fixtures/release-preset-cases.py	tool	support	invoked-by-suite	differential update-preset cases with CeraUI reader verdicts, driven by release-preset.bats
+tests/remote-access.bats	bats	unit	default-bats	opt-in Tailscale BOOT-key enrollment, /data state, seeded SSH keys and key-only sshd
+tests/reseed-root-keys.bats	bats	unit	default-bats	reseeding root SSH keys on a built image reaches the /data store, not the replaced home file
 tests/boot-artifacts.bats	bats	unit	default-bats	/boot completeness and raw ARM64 Image magic on both kernel paths
 tests/kernel-boot-staging.bats	bats	unit	default-bats	shipped staging CLI, package upgrades, board identity and root/tar verifier equivalence
 tests/kernel-only-build.test.sh	shell	integration	default-shell	family kernel-only CLI, atomic outputs, boot and firmware gates, epoch and fingerprint identity
@@ -76,7 +86,7 @@ tests/kernel-version-monotonic.test.sh	shell	integration	default-shell	offline D
 tests/candidate-os-version.test.sh	shell	integration	default-shell	publish guard: candidate baked OS version must equal the requested version
 tests/os-version-month.test.sh	shell	integration	default-shell	publish guard: a new OS version must be in the current UTC month
 tests/kernel-producer-identity.test.sh	shell	integration	default-shell	stack-frozen kernel producer digests and exclusion of release orchestration from identity
-tests/fixtures/kernel-producer.sha256	fixture	support	not-executed	stack 9b89e6f plus revision-5 nftables reject and revision-9 hardware exclusions, including the coverage function
+tests/fixtures/kernel-producer.sha256	fixture	support	not-executed	Reviewed kernel producer digests including ramoops injection, WWAN rfkill, hardware exclusions and fingerprint coverage
 tests/kernel-release-command.test.sh	shell	integration	default-shell	local kernel candidates, existing gates, immutable bundles and side-effect-free publication refusal
 tests/kernel-release-environment.test.sh	shell	integration	default-shell	exact command contract result parity with and without inherited workflow and runner context
 tests/kernel-release-workflow.test.sh	shell	integration	default-shell	owner-approved VM workflow provenance, immutable Release and bench-bound authorization/dispatch sequences
@@ -100,6 +110,7 @@ tests/mkosi-contract.bats	bats	unit	default-bats	build-log census signatures and
 
 # --- shell suites (run order) --------------------------------------------
 tests/audio-card-reprobe.test.sh	shell	unit	default-shell	Selected sound card reprobe, input refusal, per-card throttle and bounded udev failures
+tests/hdmirx-audio-watch.test.sh	shell	unit	default-shell	HDMI-RX audio watcher: re-probe only a locked receiver's card without an input profile, bounded per signal episode
 tests/brand-assets-integrity.test.sh	shell	unit	default-shell	vendored brand mark matches brand-assets.lock.json; notice and installer wiring
 tests/fetch-debs-apt-chain.test.sh	shell	integration	default-shell	first-party apt chain: gpg, mTLS, curl fallback, fatal failure legs
 tests/fetch-debs-retry.test.sh	shell	unit	default-shell	fetch retry bounds and backoff
@@ -107,7 +118,16 @@ tests/fetch-retry-flags.test.sh	shell	unit	default-shell	all build curl retry fl
 tests/fetch-debs-apt-sandbox.test.sh	shell	integration	default-shell	real apt-get against a signed fixture repo, privileged and unprivileged
 tests/debcache.test.sh	shell	integration	default-shell	verified .deb cache: hit/miss/corrupt/eviction plus live concurrency legs
 tests/packages-lock.test.sh	shell	integration	default-shell	verified apt/fetch/generated receipts, source-built kernel and unaccounted-package refusal
-tests/packages-lock-capture.test.sh	shell	integration	default-shell	mkosi Debian receipt parity, fail-closed lookup and bounded index scans
+tests/packages-lock-capture.test.sh	shell	integration	default-shell	single-pass Debian receipt lookup matches the per-package lookup on real and edge-case stanzas and reads the index a fixed number of times; re-run, layering, inherited-receipt conflicts, no partial receipts and fail-closed capture
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian-debug_dists_trixie-debug_InRelease	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian-debug_dists_trixie-debug_main_binary-arm64_Packages	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian-security_dists_trixie-security_InRelease	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian-security_dists_trixie-security_main_binary-arm64_Packages	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian_dists_trixie-updates_InRelease	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian_dists_trixie-updates_main_binary-arm64_Packages	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian_dists_trixie_InRelease	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/lists/deb.debian.org_debian_dists_trixie_main_binary-arm64_Packages	fixture	support	not-executed	real trixie arm64 stanzas (or Release headers) read by packages-lock-capture.test.sh
+tests/fixtures/packages-lock-capture/status	fixture	support	not-executed	real dpkg status stanzas of a built image, read by packages-lock-capture.test.sh
 tests/bsp-auth-contract.test.sh	shell	integration	default-shell	Armbian archive-key set, InRelease identity, per-package SHA-256
 tests/firmware-content.test.sh	shell	unit	default-shell	strict firmware pin, authenticated-index lockstep and kernel-only no-spec calls
 tests/bsp-package-resolution.test.sh	shell	unit	default-shell	exact BSP package/version resolution and fail-closed misses
@@ -116,10 +136,14 @@ tests/rauc-pki-contract.test.sh	shell	unit	default-shell	signer root/chain/leaf 
 tests/rauc-source-fetch.test.sh	shell	unit	default-shell	offline exit-56 retries for all RAUC source fetches, bounded exhaustion and digest refusal
 tests/rauc-transition-contract.test.sh	shell	unit	default-shell	verity migration retains compatible, signing chain, and six RAUC writer invariants
 tests/verity-bundle.test.sh	shell	integration	default-shell	real RAUC (whatever is on PATH) verity adaptive fixture plus shipped producer contract
+tests/deferred-rauc-signing.test.sh	shell	integration	default-shell	unsigned build plus separate signing step: keyring-only build, descriptor digest, fail-closed refusals, same squashfs payload as inline signing
+tests/bundle-version.test.sh	shell	unit	default-shell	bundle version is the OS CalVer when set (short SHA otherwise), manifest build field carries the commit
 tests/rauc-bundle-arch.test.sh	shell	unit	default-shell	Stage-4 bundle install uses a host-native rauc pair, never the target-arch one, on both Stage-4 adapters
 tests/rauc-post-install-label.test.sh	shell	unit	default-shell	post-install relabel reads each target's own GPT label and fails closed on missing metadata
 tests/slot-image-identity.test.sh	shell	unit	default-shell	factory slots and the OTA image of one tree differ only in superblocks (shared checksum seed, per-slot UUID after)
 tests/update-capabilities.test.sh	shell	unit	default-shell	build-generated update capability schema, UID identities and complete feature set
+tests/image-apt-source.test.sh	shell	unit	default-shell	optional single signed image apt source: host resolution, written files, one-source assertion, derived capabilities
+tests/export-debs.test.sh	shell	unit	default-shell	single-source image: the exact non-Debian .debs of the lock exported as one reproducible tar
 tests/release-candidate-contract.test.sh	shell	integration	default-shell	candidate sealing, loader handoff, bounded cleanup, interrupt safety
 tests/publish-release.test.sh	shell	integration	default-shell	stubbed R2 publisher and CMS signature, serial, promotion, refresh, retention contracts
 tests/publisher-dry-run.test.sh	shell	integration	default-shell	recording R2 fixture: every dry-run mode is read-only, authenticated interruption plans recovery, real JSON CAS unchanged
@@ -131,16 +155,19 @@ tests/flash-remote-guard.test.sh	shell	integration	default-shell	remote-destruct
 tests/maskrom-first-realhw.test.sh	shell	integration	default-shell	maskrom-first flash sequencing and one-use retention markers
 tests/hardware-candidate-bench-labels.test.sh	shell	integration	default-shell	--bench-labels is required, exported to ./build and recorded in the artifact tuple
 tests/first-party-local-override.test.sh	shell	integration	default-shell	bench-only local Debian overrides preserve identity, cache isolation, production refusal and plan parity
+tests/first-party-local-override-pin.test.sh	shell	integration	default-shell	real offline APT keeps a locally overridden first-party package at its version when apt.ceralive.tv publishes a newer one
 tests/uart-console-path.test.sh	shell	unit	default-shell	CI-UART bootstrap targets ttyFIQ0 while serial_console stays ttyS2
 tests/uart-bootstrap-tty.test.sh	shell	unit	default-shell	tty-class-aware stty: tolerant on FIQ, fatal on a real UART
 tests/postinst-module-contract.test.sh	shell	unit	default-shell	every postinst registry function resolves from a bare source
 tests/systemd-ordering-cycle.test.sh	shell	unit	default-shell	zero ordering cycles plus the sysinit-phase ordering probe
 tests/ssh-firstboot-privsep.test.sh	shell	unit	default-shell	/run/sshd is created before sshd -t on an empty-/run first boot
+tests/ssh-firstboot-password-entry.test.sh	shell	unit	default-shell	the default user's password entry comes from the backend's settings and is put onto the booted slot before sshd; no boot lets an older password in over SSH
 tests/ssh-enablement-contract.test.sh	shell	unit	default-shell	production ssh stays disabled: no SIGPIPE-racing unit probe, landed-disable assertion, first-boot preset
 tests/data-persistence-public-symlink.test.sh	shell	unit	default-shell	the /data seeding loop preserves the frontend public symlink
+tests/ceraui-workdir-helpers.test.sh	shell	unit	default-shell	the captive-portal helper stays reachable through the /data bind over /opt/ceralive and follows OTAs
 tests/resolv-conf-symlink.test.sh	shell	unit	default-shell	/etc/resolv.conf ends up the systemd-resolved stub symlink
 tests/resolv-conf-bind-mount.test.sh	shell	unit	default-shell	the resolv.conf bind-mount variant of the same contract
-tests/ceraui-build-stamps.test.sh	shell	unit	default-shell	CeraUI revision/version stamps on /data follow the booted slot after an OTA, package upgrades keep their own
+tests/ceraui-build-stamps.test.sh	shell	unit	default-shell	CeraUI revision/version/build-id stamps on /data follow the booted slot after an OTA, package upgrades keep their own
 tests/interface-naming-path-match.test.sh	shell	unit	default-shell	.link Path= matches on both the retired-vendor and mainline ID_PATH spellings
 tests/board-quirk-udev-rules.test.sh	shell	unit	default-shell	the board-manifest-gated M.2 SIM quirk rows reach the LIVE ./build writer via the QUIRKS_* -> CERALIVE_BOARD_QUIRKS -> PassEnvironment plumbing, and reach ONLY boards that declare the quirk
 mkosi/customize/test-quirks.sh	shell	unit	default-shell	hermetic dispatch_quirks unit test: usb_power_optimization + m2_modem_sim_workaround handlers invoked, hdmi_input_emi_shield logged-deferred with no handler, unknown quirk warns-and-continues (exit 0)
@@ -175,6 +202,7 @@ tests/mkosi-package-staging.test.sh	shell	integration	default-shell	staged packa
 tests/mkosi-cache-privilege-domain.test.sh	shell	unit	default-shell	the mkosi cache stays in one privilege domain; Docker Desktop is refused
 tests/kernel-src-mirror.test.sh	shell	unit	default-shell	persistent kernel-source mirror: reuse with the upstream destroyed, its non-vacuity leg, the per-mirror flock and the auto/0/1 modes
 tests/kernel-artifact-cache.test.sh	shell	unit	default-shell	content-keyed kernel artifacts: input mutations, verified hit, one-byte corruption, config validation and off mode
+tests/kernel-pin.test.sh	shell	unit	default-shell	SHA-pinned kernel reuse through released.sh: content lookup, pinned sources, provenance refusal, require/verify/auto/off modes
 tests/immutable-r2-publication.test.sh	shell	integration	default-shell	create-only immutable publication with exact-byte recovery
 tests/recovery-script-contract.test.sh	shell	unit	default-shell	recovery.scr loads boot artifacts directly from p2 or p3
 tests/production-ci-scope-contract.test.sh	shell	unit	default-shell	production CI scope stays disjoint from bench-only knobs
@@ -189,6 +217,7 @@ tests/boot-state-core.test.sh	shell	unit	default-shell	the shared A/B state core
 tests/dongle-netns-retirement.test.sh	shell	unit	default-shell	retired router-dongle netns layer: absence from every installer, teardown of the OTA-surviving /data slot store, bounded slot enumeration, both-track wiring
 tests/slot-sync.test.sh	shell	unit	default-shell	verified local slot mirror: full refusal-gate matrix, check JSON, dpkg-verify comparison, mark-bad/good ordering, SIGTERM handling; internal real loop-mounted-ext4 leg gated on CERALIVE_RUN_REAL_SLOT_SYNC_CONTRACT=required
 tests/boot-script-sync.test.sh	shell	unit	default-shell	boot.scr field update: guarded device sync (replace, current-by-body, refusals, restore), boot-payload build output, debugfs slot-image injection, wiring
+tests/boot-script-slot-power.test.sh	shell	unit	default-shell	ROCK 5B+ B-key slot power held off by the A/B selector before the kernel loads, in the compiled field and partition copies
 tests/kernel-stage.test.sh	shell	unit	default-shell	real flock ownership, write-ahead, gates, reserves, mount order and crash recovery
 tests/kernel-stage-real.test.sh	shell	privileged	default-shell	native Debian chroot and two loop slots; required in CI, opt-in locally
 mkosi/platform/boot/test-fallback.sh	shell	unit	default-shell	RK3588 offline bootcount/fallback proof against the shipped state engine
@@ -205,8 +234,10 @@ tests/manifest-helpers.bash	helper	support	invoked-by-suite	shared bats setup an
 tests/lib/assertions.sh	helper	support	invoked-by-suite	the one ok/bad/assert_eq/assert_contains library for the collecting shell harnesses
 tests/lib/loader-pin-fixture.sh	helper	support	invoked-by-suite	synthetic loader pins for release-cache, release-candidate, preflash-cross-board and flash-remote-guard contract suites
 tests/lib/x86-slot-image-identity.sh	helper	support	invoked-by-suite	real native/container x86 factory p2 identity against OTA, driven by slot-image-identity.test.sh
+tests/lib/migrate-data.sh	helper	support	invoked-by-suite	renders the shipped migrate-data body inside a fixture for release-preset.bats and migrate-data-recovery.bats
 tests/lib/kernel-stage-fixture.sh	helper	support	invoked-by-suite	directory-backed slots and real kernel archive for kernel staging
 tests/lib/firmware-closure-patterns.sh	helper	support	invoked-by-suite	final-rootfs module wildcard cases on the real closure CLI and stage
+tests/lib/modem-port-hints-udev.sh	helper	support	invoked-by-suite	fake-sysfs udevadm match proof for modem-port-hints.bats (runs inside a user + mount namespace)
 tests/kernel-stage-contract-fixtures.sh	tool	support	invoked-by-suite	real producer serialization for self-contained consumer fixture copies
 tests/fixtures/kernel-stage-contract/staged-state.json	fixture	support	not-executed	byte-identical real producer staged record for the adopted consumer contract
 tests/fixtures/kernel-stage-contract/pending-overlay.json	fixture	support	not-executed	byte-identical real producer pending overlay with observed RAUC byte identity
@@ -216,7 +247,6 @@ tests/fixtures/kernel-stage-tool.sh	fixture	support	invoked-by-suite	command bou
 tests/lib/edid-conformance.py	tool	support	invoked-by-suite	per-profile EDID validity + capability checker and negative-fixture generator, driven by hdmirx-edid-contract.bats
 tests/preflash-verify.sh	tool	support	invoked-by-suite	operator preflash gate; its --self-test is driven by rk3588-ab-contract.bats and lib/stages/boot-verify.sh
 tests/provision-portal.test.sh	shell	unit	invoked-by-suite	offline captive-portal proof, gated and executed by postinst-wiring.bats
-tests/lib/provision-stop.sh	helper	support	invoked-by-suite	manual and shutdown stop scenarios for provision-portal.test.sh
 tests/lib/provision-units.sh	helper	support	invoked-by-suite	native offline systemd lifecycle contracts for provisioning and portal units
 tests/lib/provision-observables.awk	helper	support	invoked-by-suite	normalizes native provisioning unit and target observations
 tests/fixtures/provision-units/ceralive-provision.service	fixture	support	not-executed	expected provisioning activation and shutdown contract
@@ -282,3 +312,44 @@ tests/grow-data-loop-257.test.sh	shell	integration	opt-in	Privileged target257 l
 tests/data-readiness.test.sh	shell	unit	default-shell	ROCK data growth readiness and health refusal
 tests/rock-ota.test.sh	shell	unit	default-shell	Signed update geometry and measured-media policy
 tests/real-rauc-fixture-lib.sh	helper	support	invoked-by-suite	Shared real RAUC slot geometry and isolated service device lookup
+tests/power-button.bats	bats	unit	default-bats	Power-key gesture, fake evdev and local socket contracts
+tests/power-button-contract.py	helper	support	invoked-by-suite	Production gesture and socket tests driven by power-button.bats
+tests/button-ingress.bats	bats	unit	default-bats	Device-bound browser front door and Unix ingress contracts
+tests/button-ingress-contract.py	helper	support	invoked-by-suite	Synthetic ingress and actual Unix transport contracts
+tests/button-ingress-kernel.py	helper	support	invoked-by-suite	Isolated actual kernel device binding contract
+tests/board-identity.bats	bats	unit	default-bats	image board identity contract
+tests/bounded-apt.test.sh	shell	unit	default-shell	Bounded APT metadata rendering and real APT configuration
+tests/bounded-apt-runtime.test.sh	shell	integration	opt-in	Real APT transaction and size-limited volatile index mount
+tests/attention.test.sh	shell	unit	default-shell	Shared attention producers, output activation, expiry and safety
+tests/attention-console.bats	bats	unit	default-bats	Dedicated diagnostic VT startup persistence and login/font hand-back
+tests/attention-console.test.py	tool	unit	invoked-by-suite	Fake VT state machine driven by attention-console.bats
+tests/storage-page-front-door.bats	bats	unit	default-bats	Storage page fallback yields and hands back the browser front door on port 80
+tests/attention-vt-vm.test.sh	shell	integration	opt-in	Disposable RAM-only guest exercises real getty and VT persistence/font hand-back
+tests/unsafe-storage.test.sh	shell	unit	default-shell	Terminal unsafe storage messages and onboarding HTTP probe
+tests/host-test-harness.test.sh	shell	unit	default-shell	checks scratch forwarding across the privilege boundary and failure propagation
+tests/ext4-population.test.sh	shell	unit	default-shell	x86 native and container formatter tool floor, explicit epoch and filesystem identity
+tests/reset-evidence.bats	bats	unit	default-bats	Reset evidence persistence and RK3588 reserved memory
+tests/fixtures/tmpfiles-clock.c	fixture	support	not-executed	Test-only realtime jump for tmpfiles retention regression; compiled with cc by reset-evidence.bats
+tests/checked-shutdown.bats	bats	unit	default-bats	planned power actions honor shutdown inhibitors
+tests/real-logind-contract.sh	shell	privileged	opt-in	CERALIVE_LOGIND_TEST_CONTAINER names an exclusive disposable systemd 257 container
+tests/power-admission.bats	bats	unit	default-bats	Power admission broker installer, unit, rule and drain contracts
+tests/power-admission-contract.py	helper	support	invoked-by-suite	Broker socket, terminal prompt, fencing and logind submission tests driven by power-admission.bats
+tests/real-power-admission.sh	shell	privileged	opt-in	CERALIVE_POWER_TEST_CONTAINER names an exclusive disposable systemd 257 container with polkitd
+tests/real-rauc-admission.sh	shell	privileged	opt-in	CERALIVE_RAUC_TEST_CONTAINER names a disposable systemd container with the RAUC under test and its packaged unit
+tests/fixtures/logind/input-ioctl.c	fixture	support	not-executed	synthetic evdev ioctl boundary for real logind
+tests/fixtures/logind/mock-logind.sh	fixture	support	not-executed	private sysfs and FIFO input fixture
+tests/fixtures/logind/key.py	fixture	support	not-executed	short and long synthetic power-key events
+tests/rock5bplus-internal-modem.bats	bats	unit	default-bats	Internal B-key kernel pin, radio default, position identity, fastboot release and power-control boundary
+tests/slot-dell-fastboot-release.test.py	helper	support	invoked-by-suite	Shipped fastboot release against a fake sysfs and transport, driven by rock5bplus-internal-modem.bats
+tests/modem-slot-uid-grouping.py	helper	support	invoked-by-suite	Slot Dell udev event-order replay grouped as ModemManager does, driven by rock5bplus-internal-modem.bats
+tests/cellular-clat.bats	bats	unit	default-bats	RFC 7050, link lifecycle and image-owned service packaging
+tests/clat-test.py	helper	unit	invoked-by-suite	CLAT discovery and state regression tests
+tests/clat-netns.py	helper	privileged	opt-in	two synthetic cellular links, hotspot and real SRTLA through tayga
+tests/clat-nm-fixture.py	helper	privileged	invoked-by-suite	private NetworkManager D-Bus fixture for the CLAT network test
+tests/modem-usbspeed.bats	bats	unit	default-bats	RM520N USB 2 quirk: udev rule, oneshot template, install wiring
+tests/modem-port-hints.bats	bats	unit	default-bats	ModemManager port hints: rule content, install wiring, udevadm match against recorded modem compositions
+tests/modem-usbspeed-test.py	helper	unit	invoked-by-suite	RM520N USB 2 quirk decisions against fake sysfs, mmcli and a pty modem
+tests/modem-carrierlock.bats	bats	unit	default-bats	FM350-GL carrier unlock: udev rule, oneshot template, install wiring
+tests/modem-carrierlock-test.py	helper	unit	invoked-by-suite	FM350-GL carrier unlock decisions against fake sysfs, mmcli and a pty modem replaying recorded answers
+tests/image-sbom.test.sh	shell	integration	default-shell	Opt-in Debian snapshot, verified APT scope and final CycloneDX inventory
+tests/hdmirx-audio-watch.test.py	helper	unit	invoked-by-suite	Watcher decisions and sysfs/pw-dump/helper probes, driven by hdmirx-audio-watch.test.sh

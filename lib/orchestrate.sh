@@ -95,8 +95,19 @@ INSTALL_BOOT_BSP="${INSTALL_BOOT_BSP:-1}"
 source "${RAUC_PKI_CONTRACT_SH}"
 # shellcheck source=lib/rootfs-measurement.sh
 source "${HERE}/rootfs-measurement.sh"
+# shellcheck source=lib/release-preset.sh
+source "${HERE}/release-preset.sh"
+# shellcheck source=lib/image-apt-source.sh
+source "${HERE}/image-apt-source.sh"
+# shellcheck source=lib/release-remote-access.sh
+source "${HERE}/release-remote-access.sh"
 CERALIVE_BUILD_MODE="${CERALIVE_BUILD_MODE:-development}"
 export CERALIVE_BUILD_MODE
+# inline (default): the build signs the RAUC bundle itself and needs the signing
+# PKI for its whole run. deferred: the build gets the PUBLIC keyring only and
+# leaves unsigned bundle content for lib/sign-bundle.sh, a separate short step.
+CERALIVE_RAUC_SIGNING="${CERALIVE_RAUC_SIGNING:-inline}"
+export CERALIVE_RAUC_SIGNING
 CHANNEL="${CHANNEL:-stable}"
 VARIANT="${VARIANT:-standard}"
 # Target userspace suite + its os-release VERSION_ID, from the ONE mapping in
@@ -252,6 +263,13 @@ main() {
   [[ -n "${board}" ]]    || { usage; die "--board is required"; }
   [[ -n "${manifest}" ]] || { usage; die "--manifest is required"; }
   require_cmd python3
+  export CERALIVE_DEBIAN_SNAPSHOT="${CERALIVE_DEBIAN_SNAPSHOT:-}"
+  if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT}" ]]; then
+    (( kernel_only == 0 )) || die "CERALIVE_DEBIAN_SNAPSHOT applies to image builds only"
+    python3 "${HERE}/image-sbom.py" validate-snapshot "${CERALIVE_DEBIAN_SNAPSHOT}" \
+      || die "CERALIVE_DEBIAN_SNAPSHOT must be a past UTC timestamp in YYYYMMDDTHHMMSSZ format"
+    log_info "Debian build snapshot: ${CERALIVE_DEBIAN_SNAPSHOT}"
+  fi
   require_cmd ar
   require_cmd tar
   require_cmd flock
@@ -266,10 +284,25 @@ main() {
     fi
   fi
   if (( kernel_only == 0 )); then
-    if (( rootfs_measurement == 0 )) && [[ "${DRY_RUN:-0}" != "1" ]]; then
-      rauc_pki_resolve "${CERALIVE_BUILD_MODE}" "${CERALIVE_RAUC_PKI_DIR:-}" "${RAUC_KEYRING_FILE:-}"
-    fi
-    export CERALIVE_RAUC_PKI_DIR RAUC_KEYRING_FILE RAUC_ROOT_SHA256
+    case "${CERALIVE_RAUC_SIGNING}" in
+      inline)
+        if (( rootfs_measurement == 0 )) && [[ "${DRY_RUN:-0}" != "1" ]]; then
+          rauc_pki_resolve "${CERALIVE_BUILD_MODE}" "${CERALIVE_RAUC_PKI_DIR:-}" "${RAUC_KEYRING_FILE:-}"
+        fi
+        export CERALIVE_RAUC_PKI_DIR RAUC_KEYRING_FILE RAUC_ROOT_SHA256
+        ;;
+      deferred)
+        rauc_keyring_resolve "${CERALIVE_BUILD_MODE}" "${CERALIVE_RAUC_PKI_DIR:-}" "${RAUC_KEYRING_FILE:-}"
+        export RAUC_KEYRING_FILE RAUC_ROOT_SHA256
+        ;;
+      *) die "CERALIVE_RAUC_SIGNING must be inline or deferred, not '${CERALIVE_RAUC_SIGNING}'" ;;
+    esac
+    # Release builds: optional root pin + update-channel preset (lib/release-preset.sh).
+    release_preset_resolve
+    # Optional single signed apt source (needs the preset above): lib/image-apt-source.sh.
+    image_apt_source_resolve
+    # Opt-in remote access (Tailscale, seeded SSH keys, key-only SSH): lib/release-remote-access.sh.
+    release_remote_access_resolve
     acquire_board_lock "${board}"
     prune_local_conf_install_traps
     prune_local_conf_preflight
@@ -336,6 +369,7 @@ main() {
   stage_size_gate
   stage_firmware_closure_gate
   stage_packages_lock
+  stage_export_debs
   stage_parity
   stage_assemble
   if (( rootfs_measurement )); then
@@ -383,18 +417,23 @@ run_mkosi_build() {
   local cache_domain
   cache_domain="$(ceralive_mkosi_cache_domain)"
   local cache_dir="cache/${BOARD_ID}/${cache_domain}"
+  local -a snapshot_args=()
+  if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT}" ]]; then
+    cache_dir+="/snapshot-${CERALIVE_DEBIAN_SNAPSHOT}"
+    snapshot_args=(--snapshot="${CERALIVE_DEBIAN_SNAPSHOT}")
+  fi
 
   # The board/product/secret values mkosi must forward into the post-install
   # scripts. Passed as `--environment NAME` CLI flags (bare name = inherit from
   # the invoking environment) so the same set works on host mkosi 26 and the
   # trixie-builder mkosi 25.3 (which disagree on the [Content]/[Build] section).
   local env_names=(
-    ARCH RELEASE CHANNEL VARIANT BOARD_ID FAMILY SERIAL_CONSOLE DTB_NAME
+    ARCH RELEASE CHANNEL VARIANT BOARD_ID FAMILY CAPABILITIES SERIAL_CONSOLE DTB_NAME UPDATE_BOARD
     OS_VERSION_ID APT_SUITE APT_SUITE_UPDATES APT_SUITE_SECURITY
-    CERALIVE_BUILD_APT_PROXY CERALIVE_SEALED_APT
-    CERALIVE_SEALED_MEDIAMTX_SHA256
+    CERALIVE_BUILD_APT_PROXY CERALIVE_DEBIAN_SNAPSHOT
+    CERALIVE_SEALED_APT CERALIVE_SEALED_MEDIAMTX_SHA256
     INSTALL_BOOT_BSP ARMBIAN_APT_URL ARMBIAN_SUITE
-    KERNEL_PACKAGES DTB_PACKAGES UBOOT_PACKAGES FIRMWARE_PACKAGES
+    KERNEL_PACKAGES DTB_PACKAGES UBOOT_PACKAGES FIRMWARE_PACKAGES BOOT_TOOLS_PACKAGES
     FIRMWARE_SWEEP_PREFIXES FIRMWARE_SWEEP_FILES FIRMWARE_PRESERVED_ROOTS
     KERNEL_VARIANT KERNEL_SOURCE_DTB_DEB_DIR KERNEL_SOURCE_DTB_BOOT_DIR
     KERNEL_SOURCE_KERNEL_RELEASE
@@ -409,6 +448,9 @@ run_mkosi_build() {
     CERALIVE_BENCH_LABELS CERALIVE_BOARD CERALIVE_MKOSI_CACHE_DIR
     CERALIVE_DTB_KEEP_OVERLAYS
     CERALIVE_PRUNE_PATHS_B64 CERALIVE_FIRST_PARTY_NAMES_B64
+    CERALIVE_UPDATE_PRESET_SETTINGS_B64 CERALIVE_UPDATE_PRESET_CHANNEL_B64
+    CERALIVE_IMAGE_APT_SOURCE CERALIVE_IMAGE_APT_URI_B64 CERALIVE_IMAGE_APT_KEYRING_B64
+    CERALIVE_TAILSCALE CERALIVE_SSH_ROOT_KEYS_B64 CERALIVE_SSH_PASSWORD_AUTH
     SOURCE_DATE_EPOCH
   )
   # Export each (default empty for the secrets) so both `--environment NAME`
@@ -416,7 +458,7 @@ run_mkosi_build() {
   # platform bootloader integration (mkosi.finalize → install-boot.sh): the U-Boot
   # boot.scr / recovery.scr fdtfile and the board env come from the manifest, never
   # hardcoded.
-  export ARCH RELEASE CHANNEL VARIANT BOARD_ID FAMILY SERIAL_CONSOLE DTB_NAME
+  export ARCH RELEASE CHANNEL VARIANT BOARD_ID FAMILY CAPABILITIES SERIAL_CONSOLE DTB_NAME UPDATE_BOARD
   export INSTALL_BOOT_BSP ARMBIAN_APT_URL ARMBIAN_SUITE
   export KERNEL_PACKAGES DTB_PACKAGES UBOOT_PACKAGES FIRMWARE_PACKAGES
   export FIRMWARE_SWEEP_PREFIXES FIRMWARE_SWEEP_FILES FIRMWARE_PRESERVED_ROOTS
@@ -483,7 +525,20 @@ run_mkosi_build() {
   # (like the apt GPG key) so the self-contained runtime postinst can write it
   # without repo access.
   RAUC_ROOT_CA_B64="$(base64 -w0 <"${RAUC_KEYRING_FILE}")"
+  # A pinned release root is re-checked on these exact bytes (lib/release-preset.sh).
+  release_preset_check_keyring_b64 "${RAUC_ROOT_CA_B64}"
   export RAUC_ROOT_CA_B64
+  # Release update-channel preset (lib/release-preset.sh); empty on a normal build.
+  export CERALIVE_UPDATE_PRESET_SETTINGS_B64="${CERALIVE_UPDATE_PRESET_SETTINGS_B64:-}"
+  export CERALIVE_UPDATE_PRESET_CHANNEL_B64="${CERALIVE_UPDATE_PRESET_CHANNEL_B64:-}"
+  # Single image apt source (lib/image-apt-source.sh); off on a normal build.
+  export CERALIVE_IMAGE_APT_SOURCE="${CERALIVE_IMAGE_APT_SOURCE:-0}"
+  export CERALIVE_IMAGE_APT_URI_B64="${CERALIVE_IMAGE_APT_URI_B64:-}"
+  export CERALIVE_IMAGE_APT_KEYRING_B64="${CERALIVE_IMAGE_APT_KEYRING_B64:-}"
+  # Remote-access options (lib/release-remote-access.sh); off on a normal build.
+  export CERALIVE_TAILSCALE="${CERALIVE_TAILSCALE:-0}"
+  export CERALIVE_SSH_ROOT_KEYS_B64="${CERALIVE_SSH_ROOT_KEYS_B64:-}"
+  export CERALIVE_SSH_PASSWORD_AUTH="${CERALIVE_SSH_PASSWORD_AUTH:-}"
 
   # Add-on signing keyring (task 24): the PUBLIC add-on keyring baked at
   # /usr/share/ceralive/addon-keyring.gpg so the device can verify optional add-on
@@ -592,6 +647,7 @@ run_mkosi_build() {
 
   local mkosi_args=(
     --architecture="${mkosi_arch}"
+    "${snapshot_args[@]}"
     --release="${RELEASE}"
     --with-network=yes
     "${env_cli[@]}"

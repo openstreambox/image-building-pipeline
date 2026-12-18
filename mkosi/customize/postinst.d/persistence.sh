@@ -61,11 +61,25 @@ if ! declare -F die >/dev/null 2>&1; then
 fi
 
 
+# A separate helper permits rendering and APT config tests without touching the host.
+install_bounded_apt_metadata() {
+  local root="${1%/}"
+  mkdir -p "$root/var/lib/apt/lists" "$root/etc/apt/apt.conf.d"
+  local entry='tmpfs /var/lib/apt/lists tmpfs nosuid,nodev,noexec,size=192M,mode=0755 0 0'
+  if ! grep -Fxq "$entry" "$root/etc/fstab" 2>/dev/null; then
+    printf '%s\n' "$entry" >>"$root/etc/fstab"
+  fi
+  printf 'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n' >"$root/etc/apt/apt.conf.d/82bounded-metadata"
+}
+
 # --- 12. Persist user-mutable state on /data (verbatim, postinst section 12) -
 setup_data_persistence() {
   local data_root="/data" data_partlabel
   data_partlabel="$(resolve_partlabel data)"
   local workdir="/opt/ceralive" nm_conn="/etc/NetworkManager/system-connections"
+  # The app layer keeps image-owned copies of CeraUI's working-dir helpers here
+  # (mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_workdir_helpers).
+  local ceraui_helpers="/usr/libexec/ceralive/ceraui-workdir"
 
   log "persisting CeraLive state on ${data_root} (config/logs/wifi/srtla)"
 
@@ -83,6 +97,18 @@ setup_data_persistence() {
       "${data_partlabel}" "${data_root}" "$grow_order" >>/etc/fstab
   fi
 
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC:?}/ceralive-data-diagnostic.sh" /usr/libexec/ceralive/ceralive-data-diagnostic
+  install -D -m 0755 "${CERALIVE_RUNTIME_SRC:?}/ceralive-attention.py" /usr/libexec/ceralive/ceralive-attention
+  mkdir -p /etc/systemd/system/multi-user.target.wants
+  ln -sfn ../ceralive-attention.service /etc/systemd/system/multi-user.target.wants/ceralive-attention.service
+  # VT8 belongs to attention; tty1/tty2 remain independent rescue logins.
+  ln -sfn /dev/null /etc/systemd/system/getty@tty8.service
+  ln -sfn /dev/null /etc/systemd/system/autovt@tty8.service
+  local diagnostic_unit
+  for diagnostic_unit in ceralive-attention.service ceralive-data-diagnostic.socket ceralive-data-diagnostic@.service; do
+    install -m 0644 "${CERALIVE_RUNTIME_SRC:?}/${diagnostic_unit}" "/etc/systemd/system/${diagnostic_unit}"
+  done
+  [[ "${BOARD_ID:-}" != rock-5b-plus ]] || install_bounded_apt_metadata /
   if [[ -n "$grow_order" ]]; then
     mkdir -p /etc/systemd/system/ceralive-migrate-data.service.d
     install -D -m 0755 "${CERALIVE_RUNTIME_SRC:?}/ceralive-grow-data.sh" /usr/libexec/ceralive/ceralive-grow-data
@@ -115,12 +141,13 @@ UNIT
     cat >/etc/systemd/system/ceralive-data-ready.service <<UNIT
 [Unit]
 Description=Verify persistent data readiness for health and updates
-Wants=ceralive-grow-data.service data.mount systemd-growfs@data.service
+Wants=ceralive-attention.service ceralive-grow-data.service data.mount systemd-growfs@data.service
 After=ceralive-grow-data.service data.mount systemd-growfs@data.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/libexec/ceralive/ceralive-data-ready --check ${boot_mount}
+ExecStartPost=-/usr/bin/systemctl stop ceralive-data-diagnostic.socket
 TimeoutStartSec=30s
 Restart=no
 RemainAfterExit=yes
@@ -160,10 +187,30 @@ set -euo pipefail
 DATA="${data_root}"
 WORKDIR="${workdir}"
 NM_CONN="${nm_conn}"
+CERAUI_HELPERS="${ceraui_helpers}"
 EOF
   cat >>/usr/local/sbin/ceralive-migrate-data <<'EOF'
 
 log() { logger -t ceralive-migrate -- "$*" 2>/dev/null || true; echo "ceralive-migrate: $*"; }
+
+seed_missing() {
+    local src=$1 dest=$2 rc=0 changes
+    shift 2
+    rsync -aAX --ignore-existing --fsync "$@" -- "$src" "$dest" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        23) log 'WARN: partial migration transfer, retrying without ACLs and xattrs' ;;
+        *) return "$rc" ;;
+    esac
+    rsync -a --ignore-existing --fsync "$@" -- "$src" "$dest" || return 1
+    # A partial transfer can publish a file before reporting a metadata error.
+    # Verify its bytes and ordinary archive attributes before retiring a source.
+    # Directory imports intentionally keep differing, operator-owned profiles.
+    if [[ "$src" != */ ]]; then
+        changes=$(rsync -acni "$@" -- "$src" "$dest") || return 1
+        [[ -z "$changes" ]] || { log "ERROR: incomplete migration of ${src##*/}"; return 1; }
+    fi
+}
 
 [ -d "$DATA" ] || { log "ERROR: $DATA missing (data partition not mounted?)"; exit 1; }
 
@@ -175,6 +222,20 @@ mkdir -p "$DATA/ceralive/rauc-downloads" "$DATA/ceralive/hawkbit-updater"
 chmod 0755 "$DATA/ceralive" "$DATA/log" "$DATA/srtla" "$DATA/ceralive/rauc-downloads"
 chmod 0700 "$DATA/nm" "$DATA/nm/system-connections" "$DATA/ceralive/hawkbit-updater"
 
+# Tailscale state (only on images that ship tailscaled): root-only, on /data so
+# the node identity survives A/B slot changes; bound over /var/lib/tailscale.
+# Enrollment keys stay root-only, outside tailscaled's account-owned state.
+# NON-FATAL by design: this script gates every /data bind, so a problem here may
+# cost remote access but must never stop the box's own persistence.
+if [ -x /usr/local/sbin/tailscaled ]; then
+    { mkdir -p "$DATA/tailscale" && chmod 0700 "$DATA/tailscale"; } \
+        || log "WARN: could not prepare $DATA/tailscale; remote access may not work"
+    { { [ ! -L "$DATA/tailscale-enroll" ] || rm -f "$DATA/tailscale-enroll"; } \
+        && mkdir -p "$DATA/tailscale-enroll" && chown 0:0 "$DATA/tailscale-enroll" \
+        && chmod 0700 "$DATA/tailscale-enroll"; } \
+        || log "WARN: could not prepare $DATA/tailscale-enroll; remote access enrollment may not work"
+fi
+
 # Cert-rotation store (task 42): persistent intermediate/leaf certs + the staging
 # dir a rotation bundle's install hook drops candidates into. The .rauc-certs-slot
 # placeholder is the [slot.certs.0] device referenced by /etc/rauc/system.conf so a
@@ -184,10 +245,18 @@ chmod 0755 "$DATA/ceralive/certs" "$DATA/ceralive/certs/incoming"
 [ -e "$DATA/ceralive/certs/.rauc-certs-slot" ] || : >"$DATA/ceralive/certs/.rauc-certs-slot"
 
 # ONE-TIME legacy config migration: /etc/ceralive/config.json -> /data, then drop
-# the legacy copy so /data is the single source of truth.
-if [ -f /etc/ceralive/config.json ] && [ ! -e "$DATA/ceralive/config.json" ]; then
+# the legacy copy so /data is the single source of truth. rsync publishes a
+# completed file by rename. Flush its directory before unlinking the source on
+# the other filesystem; after a reset either copy can finish the migration.
+# The image's copy belongs to the login account, and ceralive-ssh-firstboot
+# refuses settings another account can write. So the copy does not take over the
+# owner: rsync creates it as root, the user running this script, and it is root's
+# before the rename shows it under its final name (mode kept). A chown afterwards
+# could be cut off by a reset, and the next run would leave the file as it is.
+if [ -f /etc/ceralive/config.json ] && [ ! -e "$DATA/ceralive/config.json" ] && [ ! -L "$DATA/ceralive/config.json" ]; then
     log "migrating legacy /etc/ceralive/config.json -> $DATA/ceralive/config.json"
-    cp -a /etc/ceralive/config.json "$DATA/ceralive/config.json"
+    seed_missing /etc/ceralive/config.json "$DATA/ceralive/" --no-owner --no-group
+    sync "$DATA/ceralive"
     rm -f /etc/ceralive/config.json
 fi
 
@@ -195,21 +264,198 @@ fi
 # them (missing entries can be seeded again after rollback). "public" is the frontend
 # static-serving symlink ($WORKDIR/public -> /var/www/ceralive) the CeraUI .deb
 # ships; the $DATA/ceralive:$WORKDIR bind below shadows it, so it must be seeded
-# onto /data or the frontend 404s. cp -a copies the symlink itself (never the bulk
+# onto /data or the frontend 404s. Archive mode copies the symlink itself (never the bulk
 # /var/www asset tree, which stays on the rootfs to track image/OTA updates); the
 # -L guards catch a target-absent symlink and never clobber an existing /data entry.
 if [ -d "$WORKDIR" ] && ! mountpoint -q "$WORKDIR"; then
     for f in "$WORKDIR"/*.json "$WORKDIR/revision" "$WORKDIR/public"; do
         [ -e "$f" ] || [ -L "$f" ] || continue
         base="$(basename "$f")"
+        # The update preset pair is seeded below as one unit, never one file alone.
+        case "$base" in update-settings.json|update-image-channel.json) continue ;; esac
         if [ -e "$DATA/ceralive/$base" ] || [ -L "$DATA/ceralive/$base" ]; then
             continue
         fi
         if [ "$base" = revision ]; then
             # Rollback can leave this label absent. It must not block the binds.
-            cp -a "$f" "$DATA/ceralive/$base" || log "WARN: could not seed CeraUI revision"
+            seed_missing "$f" "$DATA/ceralive/" || log "WARN: could not seed CeraUI revision"
         else
-            cp -a "$f" "$DATA/ceralive/$base"
+            seed_missing "$f" "$DATA/ceralive/"
+        fi
+    done
+    # Release update preset (postinst.d/update-preset.sh): CeraUI reads the two
+    # files together, so seed them only when the image carries both and /data has
+    # neither. A box that already saved any update settings keeps all of its own
+    # choices; half a preset would mix its old auto-update flags with our channel.
+    us="update-settings.json" uc="update-image-channel.json"
+    if [ -f "$WORKDIR/$us" ] && [ -f "$WORKDIR/$uc" ] \
+       && [ ! -e "$DATA/ceralive/$us" ] && [ ! -L "$DATA/ceralive/$us" ] \
+       && [ ! -e "$DATA/ceralive/$uc" ] && [ ! -L "$DATA/ceralive/$uc" ]; then
+        log "seeding the update preset pair onto $DATA/ceralive"
+        cp -a "$WORKDIR/$us" "$DATA/ceralive/.$us.seed"
+        cp -a "$WORKDIR/$uc" "$DATA/ceralive/.$uc.seed"
+        # Flush the contents before the renames make them visible, so a power cut
+        # right after first boot cannot leave an empty or partial preset file.
+        sync "$DATA/ceralive/.$us.seed" "$DATA/ceralive/.$uc.seed"
+        # The sidecar first: CeraUI treats a settings file without a sidecar as a
+        # pre-sidecar install and migrates it, so it must never see that state.
+        mv -f "$DATA/ceralive/.$uc.seed" "$DATA/ceralive/$uc"
+        mv -f "$DATA/ceralive/.$us.seed" "$DATA/ceralive/$us"
+        sync "$DATA/ceralive"
+    elif [ -f "$WORKDIR/$us" ] && [ -f "$WORKDIR/$uc" ] \
+       && [ ! -e "$DATA/ceralive/$us" ] && [ ! -L "$DATA/ceralive/$us" ] \
+       && [ -f "$DATA/ceralive/$uc" ] && [ ! -L "$DATA/ceralive/$uc" ] \
+       && cmp -s "$WORKDIR/$uc" "$DATA/ceralive/$uc"; then
+        # Power was lost between the two renames above: finish the same pair.
+        log "completing an interrupted update preset seed"
+        cp -a "$WORKDIR/$us" "$DATA/ceralive/.$us.seed"
+        sync "$DATA/ceralive/.$us.seed"
+        mv -f "$DATA/ceralive/.$us.seed" "$DATA/ceralive/$us"
+        sync "$DATA/ceralive"
+    fi
+    # Programs CeraUI runs from its working dir (captive-portal-window.py). The
+    # bind hides the .deb's copy, so link each one to the image-owned copy the app
+    # layer keeps outside it. A link, not a copy, so that after an OTA the box runs
+    # the helper of its new slot.
+    #
+    # When the kept copy is the installed ceralive-device's own file (its bytes
+    # match the md5sums record for exactly opt/ceralive/<name> of the installed
+    # instance, as dpkg-query reports it), whatever else is there is replaced by
+    # the link: a regular file left by another image's CeraUI (the previous
+    # image's copy after an OTA), a copy of the same bytes, or a link elsewhere.
+    # Otherwise (an in-place CeraUI package upgrade on this slot changed the
+    # helper, or dpkg cannot name one installed instance or one valid record) only
+    # absent and dangling entries are (re)linked: a regular file then belongs to
+    # the upgraded package, which dpkg wrote through the bind, and stays (logged).
+    #
+    # Order of a replacement, each step safe to stop after:
+    #   1. a regular file whose bytes differ from the kept copy is hard-linked,
+    #      no-clobber, to its final name .<name>.pre-link.<its md5> (one per
+    #      distinct content; an existing name is never overwritten);
+    #   2. a symlink to the kept copy is created, no-clobber, at a fresh name
+    #      .<name>.link-XXXXXX next to the entry;
+    #   3. that symlink is renamed over the entry.
+    # If step 1 fails (logged), steps 2 and 3 still run: the stale helper breaks
+    # the box now, while the kept file only serves a manual rollback, and the
+    # old bytes can be rebuilt from their package.
+    # The old bytes are never held only under a temporary name. A stop after 2
+    # leaves a symlink to the kept copy, which the next boot removes (only
+    # symlinks with that name pattern whose target is exactly the kept copy).
+    # An older image without a kept copy that this box rolls back to finds a
+    # dangling link and nothing there relinks it; support then restores the
+    # kept file whose md5 that slot's package records.
+    #
+    # The block acts only when $DATA and $DATA/ceralive are real directories (no
+    # symlink anywhere in the path) owned by the user running it (root at boot)
+    # and writable by nobody else, so no other user can change the directory
+    # between the checks and the writes.
+    # Optional: a failed check, unlink, link or rename is logged and the migration
+    # goes on, so it can never hold back the binds that need this script to
+    # succeed. A real directory in the way is never touched.
+    helpers_dir="$DATA/ceralive" helpers_anchored=1 p="$DATA/ceralive"
+    helpers_uid="$(id -u)"
+    case "$DATA" in /*) ;; *) helpers_anchored="" ;; esac
+    while [ -n "$helpers_anchored" ] && [ -n "$p" ] && [ "$p" != / ]; do
+        if [ -L "$p" ] || [ ! -d "$p" ]; then helpers_anchored=""; break; fi
+        if [ "$p" = "$DATA" ] || [ "$p" = "$helpers_dir" ]; then
+            owner_mode="$(stat -c '%u %a' -- "$p" 2>/dev/null)" || owner_mode=""
+            if [ "${owner_mode%% *}" != "$helpers_uid" ] \
+               || ! printf '%s' "${owner_mode#* }" | grep -Eqx '[0-7]{3,4}' \
+               || [ $(( 0${owner_mode#* } & 022 )) -ne 0 ]; then
+                helpers_anchored=""; break
+            fi
+        fi
+        p="${p%/*}"
+    done
+    [ -n "$helpers_anchored" ] \
+        || log "WARNING: $helpers_dir or a parent is a symlink, not a directory, or writable by another user; CeraUI's working-dir helpers are not linked"
+    helper_sums="$(dpkg-query --control-show ceralive-device md5sums 2>/dev/null)" || helper_sums=""
+    for f in "$CERAUI_HELPERS"/*; do
+        [ -n "$helpers_anchored" ] || break
+        [ -f "$f" ] || continue
+        name="${f##*/}"
+        dest="$helpers_dir/$name"
+        # readlink's own newline keeps the comparison exact (a command
+        # substitution would strip trailing newlines from the target).
+        want_target="$(printf '%s\nx' "$f")"
+        # A symlink to the kept copy left by a replacement stopped before step 3.
+        for l in "$helpers_dir/.$name.link-"*; do
+            [ -L "$l" ] || continue
+            [ "$(readlink -- "$l" 2>/dev/null; printf x)" = "$want_target" ] || continue
+            rm -f -- "$l" 2>/dev/null || log "WARNING: cannot remove the leftover link $l"
+        done
+        target="$(readlink -- "$dest" 2>/dev/null; printf x)" || target=""
+        if [ -L "$dest" ] && [ -e "$dest" ] && [ "$target" = "$want_target" ]; then
+            continue
+        fi
+        if [ -L "$dest" ] || [ ! -d "$dest" ]; then
+            why=""
+            have="$(md5sum < "$f" 2>/dev/null | awk '{ print $1 }')" || have=""
+            if [ -z "$helper_sums" ]; then
+                why="dpkg-query has no md5sums for one installed ceralive-device"
+            else
+                want="$(printf '%s\n' "$helper_sums" | awk -v p="opt/ceralive/$name" '
+                    length($0) == length(p) + 34 && substr($0, 33, 2) == "  " && substr($0, 35) == p \
+                        && substr($0, 1, 32) ~ /^[0-9a-f]+$/ { n++; d = substr($0, 1, 32) }
+                    END { if (n == 1) print d }')" || want=""
+                if [ -z "$want" ]; then
+                    why="the installed ceralive-device has no single md5sums record for opt/ceralive/$name"
+                elif [ "${#have}" -ne 32 ] || [ "$have" != "$want" ]; then
+                    why="the image copy $f is not the installed ceralive-device's opt/ceralive/$name"
+                fi
+            fi
+            tmp=""
+            if [ -z "$why" ]; then
+                tmp="$(mktemp -u "$helpers_dir/.$name.link-XXXXXX" 2>/dev/null)" || tmp=""
+                case "$tmp" in "$helpers_dir/.$name.link-"??????) ;; *) tmp="" ;; esac
+                if [ -z "$tmp" ]; then
+                    why="no temporary name could be made in $helpers_dir"
+                    log "WARNING: cannot name a temporary link in $helpers_dir"
+                fi
+            fi
+            if [ -n "$tmp" ]; then
+                log "pointing $dest at the image copy $f, the installed ceralive-device's helper"
+                # 1. Keep the old bytes under their final name first.
+                if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+                    old="$(md5sum < "$dest" 2>/dev/null | awk '{ print $1 }')" || old=""
+                    if [ "${#old}" -eq 32 ] && [ "$old" != "$have" ]; then
+                        kept="$helpers_dir/.$name.pre-link.$old"
+                        if [ -f "$kept" ] && [ ! -L "$kept" ] \
+                           && [ "$(md5sum < "$kept" 2>/dev/null | awk '{ print $1 }')" = "$old" ]; then
+                            log "the replaced $dest is already kept as $kept"
+                        elif ln -T -- "$dest" "$kept" 2>/dev/null; then
+                            log "keeping the replaced $dest as $kept"
+                        else
+                            log "WARNING: cannot keep the replaced $dest as $kept"
+                        fi
+                    elif [ "${#old}" -ne 32 ]; then
+                        log "WARNING: cannot read the replaced $dest to keep it"
+                    fi
+                fi
+                # 2 and 3. A fresh symlink (ln without -f never overwrites),
+                # renamed over the entry.
+                if ! ln -sT -- "$f" "$tmp" 2>/dev/null; then
+                    log "WARNING: cannot create the temporary link $tmp; $dest stays as it is"
+                elif ! mv -fT -- "$tmp" "$dest"; then
+                    log "WARNING: cannot replace $dest with a link to $f; CeraUI may run another build's helper"
+                    if [ -L "$tmp" ] && [ "$(readlink -- "$tmp" 2>/dev/null; printf x)" = "$want_target" ]; then
+                        rm -f -- "$tmp" 2>/dev/null || true
+                    fi
+                fi
+                continue
+            fi
+            if [ -e "$dest" ] && [ ! -L "$dest" ]; then
+                log "keeping the regular file $dest: $why"
+            fi
+        fi
+        if [ -L "$dest" ] && [ ! -e "$dest" ]; then
+            rm -f -- "$dest" \
+                || { log "WARNING: cannot remove the dangling $dest; CeraUI's helper stays unavailable"; continue; }
+        fi
+        if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            log "linking $dest to the image copy $f"
+            ln -sT -- "$f" "$dest" \
+                || log "WARNING: cannot link $dest to $f; CeraUI's helper stays unavailable"
         fi
     done
 fi
@@ -217,14 +463,20 @@ if ! mountpoint -q /var/log; then
     cp -a /var/log/. "$DATA/log/" 2>/dev/null || true
 fi
 if [ -d "$NM_CONN" ] && ! mountpoint -q "$NM_CONN"; then
-    cp -a "$NM_CONN"/. "$DATA/nm/system-connections/" 2>/dev/null || true
+    # Only import missing keyfiles. The shared copy can contain newer operator
+    # settings than either slot. Keep the bind directory private even when the
+    # empty image directory is 0755.
+    seed_missing "$NM_CONN/" "$DATA/nm/system-connections/" -H --chmod=D700 \
+        || log "WARN: could not seed all NetworkManager profiles; will retry missing files next boot"
 fi
 
-# CeraUI's build stamps (`revision` = its commit, `version` = its CalVer). CeraUI
-# reads them from its working dir, which the bind replaces with $DATA/ceralive, so
-# a copy seeded there once would name the first image's CeraUI forever, even after
-# OTAs. While the installed ceralive-device is the one this slot's image was built
-# with, link both to the copies its app layer kept
+# CeraUI's build stamps (`revision` = its commit, `version` = its CalVer,
+# `build-id` = the UI build its backend accepts Live writes from; not every
+# version ships one). CeraUI reads them from its working dir, which the bind
+# replaces with $DATA/ceralive, so a copy seeded there once would name the first
+# image's CeraUI forever, even after OTAs, and a stale build-id makes the backend
+# refuse every Live write from the new page. While the installed ceralive-device
+# is the one this slot's image was built with, link them to the copies its app layer kept
 # (mkosi.images/app/mkosi.postinst.chroot::keep_ceraui_build_stamps), replacing
 # any older file. Both slots use the same link target path, so a link is only
 # right on a slot whose installed package matches its kept copies.
@@ -236,13 +488,14 @@ fi
 # and one that differs is a stale seed or another slot's and goes. When dpkg
 # cannot name one installed instance, or its md5sums lack a valid entry for the
 # file, regular files are left alone. Without stamps CeraUI shows the dpkg
-# version.
-# NON-FATAL: a problem here costs a version label, never the binds below.
+# version, and without a build-id its backend skips the UI build check.
+# NON-FATAL: a problem here costs a version label or that check, never the binds
+# below.
 CERAUI_STAMPS=/usr/libexec/ceralive/ceraui-stamps
 installed="$(dpkg-query -W -f='${Version}' ceralive-device 2>/dev/null)" || installed=""
 stamped_for="$(cat "$CERAUI_STAMPS/package-version" 2>/dev/null)" || stamped_for=""
 unset sums
-for name in revision version; do
+for name in revision version build-id; do
     src="$CERAUI_STAMPS/$name"
     dest="$DATA/ceralive/$name"
     if [ -n "$installed" ] && [ "$installed" = "$stamped_for" ] && [ -f "$src" ]; then
@@ -284,9 +537,15 @@ done
 
 # Relocate first-boot hostname state onto /data (contract §6). The local
 # allocation lock stays under /run because it is process coordination only.
-for n in host_index hostname_consumers_pending; do
+for n in host_index hostname_base hostname_consumers_pending; do
     if [ -e "/etc/ceralive/$n" ] && [ ! -L "/etc/ceralive/$n" ]; then
-        [ -e "$DATA/ceralive/$n" ] || cp -a "/etc/ceralive/$n" "$DATA/ceralive/$n"
+        if [ -L "$DATA/ceralive/$n" ] || { [ -e "$DATA/ceralive/$n" ] && [ ! -f "$DATA/ceralive/$n" ]; }; then
+            log "WARN: unexpected persistent $n entry; keeping the slot copy"
+            continue
+        fi
+        [ -e "$DATA/ceralive/$n" ] || \
+            seed_missing "/etc/ceralive/$n" "$DATA/ceralive/"
+        sync "$DATA/ceralive"
         rm -f "/etc/ceralive/$n"
     fi
     [ -L "/etc/ceralive/$n" ] || ln -s "$DATA/ceralive/$n" "/etc/ceralive/$n" 2>/dev/null || true
@@ -333,6 +592,10 @@ Description=CeraLive one-time data migration + /data skeleton
 DefaultDependencies=no
 Conflicts=shutdown.target
 RequiresMountsFor=${data_root}
+# Do not seed or expose writable state until online filesystem growth succeeds.
+# Keep this in local-fs; the late readiness service has default dependencies.
+Requires=systemd-growfs@data.service
+After=systemd-growfs@data.service
 Before=local-fs.target shutdown.target ceralive-hostname.service ceralive.service
 ConditionPathIsMountPoint=${data_root}
 
@@ -347,9 +610,13 @@ EOF
   enable_service ceralive-migrate-data.service
 
   local spec src dst unit
-  for spec in "${data_root}/ceralive:${workdir}" \
-              "${data_root}/log:/var/log" \
-              "${data_root}/nm/system-connections:${nm_conn}"; do
+  local -a specs=("${data_root}/ceralive:${workdir}"
+                  "${data_root}/log:/var/log"
+                  "${data_root}/nm/system-connections:${nm_conn}")
+  # Remote access (postinst.d/remote-access.sh): Tailscale's node identity must
+  # survive A/B updates, or the box drops off the tailnet at the first OTA.
+  [[ "${CERALIVE_TAILSCALE:-0}" == 1 ]] && specs+=("${data_root}/tailscale:/var/lib/tailscale")
+  for spec in "${specs[@]}"; do
     src="${spec%%:*}"
     dst="${spec#*:}"
     unit="$(systemd-escape -p --suffix=mount "${dst}")"
@@ -487,7 +754,7 @@ setup_boot_script_sync() {
 # ci/postinst-drift-check.sh line ceiling on the runtime executor, and the same
 # standalone-artifact idiom as setup_avahi_restart / setup_tls_proxy).
 #
-# Test seams: JOURNALD_DROPIN_DIR, MACHINE_ID_{SBIN,UNIT}_DIR,
+# Test seams: JOURNALD_DROPIN_DIR, JOURNAL_FLUSH_DROPIN_DIR, JOURNALD_THP_UNIT_DIR, MACHINE_ID_{SBIN,UNIT}_DIR,
 # JOURNAL_GC_{SBIN,UNIT}_DIR.
 # ---------------------------------------------------------------------------
 
@@ -498,15 +765,18 @@ setup_journald_retention() {
   log "installing journald retention and flush-ordering drop-ins (persistent storage, explicit /data budget, per-unit rate limits)"
   local src="${CERALIVE_RUNTIME_SRC:-}/journald"
   local artifact
-  for artifact in 10-ceralive-journal.conf 10-ceralive-journal-flush.conf; do
+  for artifact in 10-ceralive-journal.conf 10-ceralive-journal-flush.conf ceralive-journal-thp.service; do
     [[ -n "${CERALIVE_RUNTIME_SRC:-}" && -f "${src}/${artifact}" ]] \
       || die "journald drop-in source not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
   done
   local dropin_dir="${JOURNALD_DROPIN_DIR:-/etc/systemd/journald.conf.d}"
   local flush_dropin_dir="${JOURNAL_FLUSH_DROPIN_DIR:-/etc/systemd/system/systemd-journal-flush.service.d}"
-  mkdir -p "${dropin_dir}" "${flush_dropin_dir}"
+  local unit_dir="${JOURNALD_THP_UNIT_DIR:-/etc/systemd/system}"
+  mkdir -p "${dropin_dir}" "${flush_dropin_dir}" "${unit_dir}"
   install -m 0644 "${src}/10-ceralive-journal.conf" "${dropin_dir}/10-ceralive-journal.conf"
   install -m 0644 "${src}/10-ceralive-journal-flush.conf" "${flush_dropin_dir}/10-ceralive-persistence.conf"
+  # Pulled in by the flush drop-in above, so it needs no enablement of its own.
+  install -m 0644 "${src}/ceralive-journal-thp.service" "${unit_dir}/ceralive-journal-thp.service"
 }
 
 # The A/B-stable board identity. Its whole reason for existing is that the

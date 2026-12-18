@@ -14,8 +14,28 @@
 # Reads from main()'s frame: board, ts, out_dir, artifact, build_version,
 # bsp_dir, rootfs_tree, rauc_build_dir_host.
 # ---------------------------------------------------------------------------
+# bundle_plan_log / bundle_done_log — the [8/9] bundle lines for both signing
+# modes. In deferred mode (CERALIVE_RAUC_SIGNING=deferred) build-bundle.sh
+# writes unsigned content plus its descriptor; lib/sign-bundle.sh signs it later.
+bundle_plan_log() {
+  local bundle_artifact="$1"
+  if [[ "${CERALIVE_RAUC_SIGNING:-inline}" == deferred ]]; then
+    log_info "[8/9] Stage-4 RAUC bundle content → ${bundle_artifact}-content (UNSIGNED, deferred signing, compatible=${COMPATIBLE_STRING:-unset}, device root=${RAUC_ROOT_SHA256:-unset})"
+  else
+    log_info "[8/9] Stage-4 RAUC bundle → ${bundle_artifact} (signed, compatible=${COMPATIBLE_STRING:-unset}, pki=${CERALIVE_RAUC_PKI_DIR:-unset})"
+  fi
+}
+bundle_done_log() {
+  local bundle_artifact="$1"
+  if [[ "${CERALIVE_RAUC_SIGNING:-inline}" == deferred ]]; then
+    log_success "unsigned bundle content: ${bundle_artifact}-content, descriptor sha256 $(cut -d' ' -f1 <"${bundle_artifact}-content.json.sha256") in ${bundle_artifact}-content.json.sha256; sign it with lib/sign-bundle.sh"
+  else
+    log_success "signed bundle: ${bundle_artifact} ($(du -h "${bundle_artifact}" | cut -f1)), sha256 in ${bundle_artifact}.sha256"
+  fi
+}
+
 stage_assemble() {
-  local raw_artifact=""
+  local raw_artifact="" boot_payload_dir=""
   if [[ "${CERALIVE_BUILD_PURPOSE:-full}" == rootfs-measurement ]]; then
     CERALIVE_RETAIN_SLOT_DIR="${out_dir}/measurement-slots"
     mkdir -m 0700 "${CERALIVE_RETAIN_SLOT_DIR}"
@@ -41,7 +61,6 @@ stage_assemble() {
       # Compile boot.scr once (mkimage is host-side only) and hand the same files to the
       # disk and the bundle: ceralive-boot-script-sync ships them to /boot after a
       # health-confirmed boot, so devices that only take RAUC bundles get selector fixes.
-      local boot_payload_dir
       boot_payload_dir="$(mktemp -d)"
       SINGLE_SLOT_FALLBACK="${SINGLE_SLOT_FALLBACK:-false}" BOARD_ID="${BOARD_ID}" \
         DTB_NAME="${DTB_NAME:-}" SERIAL_CONSOLE="${SERIAL_CONSOLE:-}" \
@@ -67,14 +86,14 @@ stage_assemble() {
         # stamped with the same board-specific COMPATIBLE_STRING and timestamp as
         # the .raw, emitted ALONGSIDE it as a verity/adaptive full-slot image.
         local bundle_artifact="${out_dir}/${ts}.raucb"
-        log_info "[8/9] Stage-4 RAUC bundle → ${bundle_artifact} (signed, compatible=${COMPATIBLE_STRING:-unset}, pki=${CERALIVE_RAUC_PKI_DIR})"
+        bundle_plan_log "${bundle_artifact}"
         CERALIVE_BOOT_PAYLOAD_DIR="${boot_payload_dir}" \
         BUNDLE_VERSION="${build_version}" BUNDLE_OUT_DIR="${out_dir}" BUNDLE_TS="${ts}" \
           MKOSI_BUILDER_IMAGE="${MKOSI_BUILDER_IMAGE}" MKOSI_NATIVE="${MKOSI_NATIVE:-0}" \
           RAUC_DEB_DIR="${rauc_build_dir_host}" \
           "${BUILD_BUNDLE_SH}" "${BOARD_ID}" "${rootfs_tree}" \
           || die "Stage-4 RAUC bundle build failed for board '${board}'"
-        log_success "signed bundle: ${bundle_artifact} ($(du -h "${bundle_artifact}" | cut -f1)), sha256 in ${bundle_artifact}.sha256"
+        bundle_done_log "${bundle_artifact}"
       fi
     else
       log_warn "[8/9] INSTALL_BOOT_BSP=0 — config+package parity build; Stage-4 disk assembly (flashable .raw) deferred to the full device build"
@@ -109,13 +128,13 @@ stage_assemble() {
       # COMPATIBLE_STRING from the env), so the x86 path mirrors the custom path
       # verbatim — same rootfs tree, same BUNDLE_* env, verity/adaptive image.
       local bundle_artifact="${out_dir}/${ts}.raucb"
-      log_info "[8/9] Stage-4 RAUC bundle → ${bundle_artifact} (signed, compatible=${COMPATIBLE_STRING:-unset}, pki=${CERALIVE_RAUC_PKI_DIR})"
+      bundle_plan_log "${bundle_artifact}"
       BUNDLE_VERSION="${build_version}" BUNDLE_OUT_DIR="${out_dir}" BUNDLE_TS="${ts}" \
         MKOSI_BUILDER_IMAGE="${MKOSI_BUILDER_IMAGE}" MKOSI_NATIVE="${MKOSI_NATIVE:-0}" \
         RAUC_DEB_DIR="${rauc_build_dir_host}" \
         "${BUILD_BUNDLE_SH}" "${BOARD_ID}" "${rootfs_tree}" \
         || die "Stage-4 RAUC bundle build failed for board '${board}'"
-      log_success "signed bundle: ${bundle_artifact} ($(du -h "${bundle_artifact}" | cut -f1)), sha256 in ${bundle_artifact}.sha256"
+      bundle_done_log "${bundle_artifact}"
     else
       log_warn "[8/9] INSTALL_BOOT_BSP=0 — config+package parity build; Stage-4 x86 disk assembly (flashable .raw) deferred to the full device build"
     fi
@@ -123,15 +142,21 @@ stage_assemble() {
     die "[8/9] unsupported bootloader_adapter '${RAUC_BOOTLOADER_ADAPTER:-unset}' for board '${board}' — no Stage-4 disk-assembly path is wired (expected 'custom' for RK3588 or 'efi'/'grub' for x86); refusing to emit a partial image"
   fi
 
-  [[ -z "${boot_payload_dir:-}" ]] || rm -rf "${boot_payload_dir}"
-
   if [[ -n "${raw_artifact}" && "${CERALIVE_BUILD_PURPOSE:-full}" != rootfs-measurement ]]; then
     log_info "[8/9] sealing local flash image → ${raw_artifact}.xz"
     "${SEAL_RAW_CANDIDATE_SH}" \
       --raw "${raw_artifact}" \
       --candidate-dir "${out_dir}" \
       --raw-sha256 "${raw_artifact}.sha256" \
-      || die "local raw compression failed for board '${board}'"
+      || {
+        [[ -z "${boot_payload_dir}" ]] || rm -rf "${boot_payload_dir}"
+        die "local raw compression failed for board '${board}'"
+      }
     log_success "compressed flash image: ${raw_artifact}.xz ($(du -h "${raw_artifact}.xz" | cut -f1)), sha256 in ${raw_artifact}.xz.sha256"
   fi
+  if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" ]] && ! stage_image_sbom "${boot_payload_dir}"; then
+    [[ -z "${boot_payload_dir}" ]] || rm -rf "${boot_payload_dir}"
+    die "cannot emit image SBOM"
+  fi
+  [[ -z "${boot_payload_dir}" ]] || rm -rf "${boot_payload_dir}"
 }

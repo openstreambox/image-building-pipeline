@@ -33,6 +33,20 @@ automatic XBOOTLDR mount. `install-boot.sh rootfs` writes an explicit writable
 `nodev,nosuid,noexec` limit the shared FAT surface. Linux mounts it only after U-Boot
 has already loaded the selected slot's kernel.
 
+The bootable RK3588 platform layer installs `dosfstools` from the family boot
+package list. It comes from the Debian archive, so the layer's package-lock
+capture verifies it against the Debian index like any other archive package;
+only the staged BSP debs are left to the fetch stage's receipts. The build
+checks the installed version against the tested 4.2 series. The fstab entry
+uses pass 0 and pulls in an ordered, optional checker
+with `x-systemd.wants=`. It runs `fsck.fat -n` before `boot.mount` and logs
+the report to the journal. If the only issue is the Linux dirty byte in the
+FAT16 or FAT32 primary boot sector, the helper clears that byte on the unmounted device.
+A stale or unknown FSINFO free-cluster count is informational. Other findings,
+including lost clusters, leave the volume untouched by the checker and record
+a warning in the journal and in `/run/ceralive/boot-fat-fault`. The existing
+writable mount and update path proceed independently of the check result.
+
 ## State file format (`boot_state.txt`)
 
 Newline `KEY=VALUE`, importable by U-Boot `env import -t` **and** trivially parsed by
@@ -72,6 +86,10 @@ device, so `ceralive-boot-state` writes it defensively:
 
 1. U-Boot runs `boot.scr` (compiled from `boot.scr.cmd`).
 2. It imports `cera_board.env` (console, fdtfile) and `boot_state.txt`.
+   On `board_id=rock-5b-plus` a freshly flashed card's selector then switches the M.2
+   B-key slot's 3.3 V off until Linux restores it, so the slot's modem powers up with
+   RESET# released. The copy shipped for the field sync leaves this out
+   ([internal modem guide](../../../docs/rock5bplus-internal-modem.md)).
 3. It rejects unreadable, unknown, duplicate, non-numeric, or out-of-budget state;
    only an accessible missing file receives factory-safe `A B` / `3,3` defaults.
 4. It picks the first slot in `BOOT_ORDER` with `*_LEFT > 0` (the primary),
@@ -151,7 +169,8 @@ the known-good path and the board boots `root=PARTLABEL=` directly.
 
 `boot.scr` lives on p1 and is written at disk assembly; a bundle contains only a rootfs
 image. So the build also ships the compiled script inside the rootfs
-(`install-boot.sh boot-payload <dir>` → `/usr/lib/ceralive/boot/boot.scr` + `.sha256`,
+(`install-boot.sh boot-payload <dir>` → `/usr/lib/ceralive/boot/boot.scr` + `.sha256` +
+`.keep`; this is the field selector, without the `flashed-images-only` regions,
 injected into every slot image and the bundle by `lib/disk/slot-image.sh`). After a
 health-confirmed boot, `ceralive-boot-script-sync.service` replaces `/boot/boot.scr` when
 its body (everything after the 64-byte uImage header, which carries a build time) differs

@@ -49,11 +49,12 @@ FIRSTBOOT="${RUNTIME}/ceralive-ssh-firstboot.service"
 CIUART="${RUNTIME}/ceralive-ci-uart-bootstrap.service"
 MACHINEID="${RUNTIME}/machine-id/ceralive-machine-id.service"
 JOURNAL_FLUSH_DROPIN="${RUNTIME}/journald/10-ceralive-journal-flush.conf"
+JOURNAL_THP="${RUNTIME}/journald/ceralive-journal-thp.service"
 DPKG_RECOVER="${RUNTIME}/ceralive-dpkg-recover.service"
 
 fail() { printf 'systemd-ordering-cycle regression: %s\n' "$1" >&2; exit 1; }
 
-for f in "${FIRSTBOOT}" "${CIUART}" "${MACHINEID}" "${JOURNAL_FLUSH_DROPIN}" "${DPKG_RECOVER}" "${POSTINST_ENTRY}"; do
+for f in "${FIRSTBOOT}" "${CIUART}" "${MACHINEID}" "${JOURNAL_FLUSH_DROPIN}" "${JOURNAL_THP}" "${DPKG_RECOVER}" "${POSTINST_ENTRY}"; do
   [[ -f "${f}" ]] || fail "missing source file: ${f}"
 done
 [[ -d "${POSTINST_D}" ]] || fail "missing module dir: ${POSTINST_D}"
@@ -135,6 +136,18 @@ grep -Eq '^After=.*\bceralive-machine-id\.service\b' "${JOURNAL_FLUSH_DROPIN}" \
   || fail "systemd-journal-flush.service can race the machine-id-triggered journald restart"
 grep -Eq '^RequiresMountsFor=.*\B/var/log/journal\b' "${JOURNAL_FLUSH_DROPIN}" \
   || fail "systemd-journal-flush.service does not explicitly retain the persistent /var/log mount guard"
+
+# The flush is the first time journald maps /var/log/journal. THP must already be
+# madvise then, or the persistent journal is cached in huge folios for its whole
+# life. The unit runs before sysinit.target, so it must not take default deps.
+grep -Eq '^Wants=.*\bceralive-journal-thp\.service\b' "${JOURNAL_FLUSH_DROPIN}" \
+  || fail "systemd-journal-flush.service no longer pulls in ceralive-journal-thp.service"
+grep -Eq '^After=.*\bceralive-journal-thp\.service\b' "${JOURNAL_FLUSH_DROPIN}" \
+  || fail "systemd-journal-flush.service can map the journal before THP is madvise"
+grep -Eq '^DefaultDependencies=no$' "${JOURNAL_THP}" \
+  || fail "ceralive-journal-thp.service is ordered before sysinit.target but takes default dependencies (cycle)"
+grep -Eq '^Before=.*\bsystemd-journal-flush\.service\b' "${JOURNAL_THP}" \
+  || fail "ceralive-journal-thp.service is not ordered before the journal flush"
 
 grep -Fxq 'After=local-fs.target' "${DPKG_RECOVER}" || fail 'dpkg recovery must follow local filesystems'
 grep -Fxq 'Before=ceralive.service ceralive-healthcheck.service' "${DPKG_RECOVER}" || fail 'dpkg recovery must precede app and health confirmation'
@@ -308,6 +321,30 @@ EOF
 printf '#!/bin/sh\nexit 0\n' >"${S}/usr/local/sbin/ceralive-set-hostname"
 chmod 0755 "${S}/usr/local/sbin/ceralive-set-hostname"
 printf '%s\n' "${hostname_unit}" >"${ETC}/ceralive-hostname.service"
+# Include the real seed and Avahi dependency in the boot transaction.
+awk '
+  /cat >\/etc\/systemd\/system\/ceralive-hostname-seed\.service <<'\''EOF'\''/ { f=1; next }
+  f && /^EOF$/ { exit }
+  f { print }
+' <<<"${POSTINST_SRC}" >"${ETC}/ceralive-hostname-seed.service"
+[[ -s "${ETC}/ceralive-hostname-seed.service" ]] || fail "could not extract hostname seed unit"
+printf '[Service]\nExecStart=/bin/true\n' >"${ETC}/avahi-daemon.service"
+mkdir -p "${ETC}/avahi-daemon.service.d"
+awk '
+  /cat >\/etc\/systemd\/system\/avahi-daemon\.service\.d\/05-hostname-seed\.conf <<'\''EOF'\''/ { f=1; next }
+  f && /^EOF$/ { exit }
+  f { print }
+' <<<"${POSTINST_SRC}" >"${ETC}/avahi-daemon.service.d/05-hostname-seed.conf"
+grep -Fxq 'Wants=ceralive-hostname-seed.service' "${ETC}/avahi-daemon.service.d/05-hostname-seed.conf" \
+  || fail "Avahi does not pull in the hostname seed"
+mkdir -p "${ETC}/NetworkManager.service.d"
+awk '
+  /cat >\/etc\/systemd\/system\/NetworkManager\.service\.d\/05-hostname-seed\.conf <<'\''EOF'\''/ { f=1; next }
+  f && /^EOF$/ { exit }
+  f { print }
+' <<<"${POSTINST_SRC}" >"${ETC}/NetworkManager.service.d/05-hostname-seed.conf"
+grep -Fxq 'Wants=ceralive-hostname-seed.service' "${ETC}/NetworkManager.service.d/05-hostname-seed.conf" \
+  || fail "NetworkManager does not pull in the hostname seed"
 
 # The persistent machine-id unit is the newest member of the local-fs phase, and
 # it is the one whose ordering is load-bearing rather than incidental: it must
@@ -322,6 +359,7 @@ cp "${RUNTIME}/ceralive-healthcheck.service" "${ETC}/ceralive-healthcheck.servic
 install -D -m 0755 "${RUNTIME}/ceralive-healthcheck.sh" "${S}/usr/local/bin/ceralive-healthcheck.sh"
 mkdir -p "${ETC}/systemd-journal-flush.service.d"
 cp "${JOURNAL_FLUSH_DROPIN}" "${ETC}/systemd-journal-flush.service.d/10-ceralive-persistence.conf"
+cp "${JOURNAL_THP}" "${ETC}/ceralive-journal-thp.service"
 
 systemctl --root "${S}" enable \
   ssh.socket ceralive-ssh-firstboot.service ceralive-ci-uart-bootstrap.service \
@@ -422,6 +460,12 @@ probe_orders_after ceralive-machine-id.service var-log.mount \
   || fail "ceralive-machine-id.service is NOT ordered after var-log.mount — a journald restart would reopen the journal on the rootfs slot"
 probe_orders_after ceralive-hostname.service ceralive-machine-id.service \
   || fail "ceralive-hostname.service is NOT ordered after ceralive-machine-id.service — it would read whatever id PID 1 invented"
+probe_orders_after ceralive-hostname-seed.service ceralive-machine-id.service \
+  || fail "hostname seed would read machine-id before reconciliation"
+probe_orders_after avahi-daemon.service ceralive-hostname-seed.service \
+  || fail "Avahi could publish the factory hostname before the seed"
+probe_orders_after NetworkManager.service ceralive-hostname-seed.service \
+  || fail "NetworkManager could start DHCP before the hostname seed"
 probe_orders_after systemd-journal-flush.service ceralive-machine-id.service \
   || fail "systemd-journal-flush.service is NOT ordered after ceralive-machine-id.service — journalctl --flush can race its journald restart"
 probe_orders_after systemd-journal-flush.service var-log.mount \
@@ -435,6 +479,29 @@ probe_orders_after ceralive.service ceralive-dpkg-recover.service \
 probe_orders_after ceralive-healthcheck.service ceralive-dpkg-recover.service \
   || fail 'healthcheck can start before dpkg recovery'
 echo 'systemd-ordering-cycle: Part E dpkg recovery ordering OK (filesystem, recovery, app, confirmation)'
+
+# --- Part E2: the SSH guard runs before the backend that sets the password -------
+# The guard expires the default user's password once per card; the backend then
+# sets the password it shows. The other order would leave the shown password
+# expired. Images ship sshd off, and then the guard's Before=ssh.socket reaches
+# nothing the backend waits for, so the probe runs with SSH out of the boot
+# transaction: only the guard's own Before=ceralive.service can order the two.
+ssh_wants=("${ETC}/sockets.target.wants/ssh.socket" "${ETC}/multi-user.target.wants/ssh.service")
+mkdir -p "${TMP}/ssh-wants"
+for link in "${ssh_wants[@]}"; do
+  [[ -L "${link}" ]] && mv "${link}" "${TMP}/ssh-wants/$(basename "$(dirname "${link}")").$(basename "${link}")"
+done
+probe_orders_after ceralive.service ceralive-ssh-firstboot.service \
+  || fail 'with sshd off, ceralive.service can start before the SSH guard has expired the default password'
+# The backend now waits for the guard, and a oneshot has no start timeout by
+# default: without one a hung guard would keep the backend from ever starting.
+grep -Eq '^TimeoutStartSec=[1-9][0-9]*(s|sec|min)?$' "${FIRSTBOOT}" \
+  || fail 'ceralive-ssh-firstboot.service has no start timeout, so a hung guard would hold ceralive.service back for good'
+for link in "${ssh_wants[@]}"; do
+  kept="${TMP}/ssh-wants/$(basename "$(dirname "${link}")").$(basename "${link}")"
+  [[ -L "${kept}" ]] && mv "${kept}" "${link}"
+done
+echo 'systemd-ordering-cycle: Part E2 SSH guard ordering OK (guard, then the backend that sets the password)'
 
 # --- Part F: ROCK growth -> mount -> growfs -> readiness -> consumers ----
 for edge in \
@@ -457,6 +524,18 @@ for consumer in ceralive ceralive-healthcheck rauc rauc-hawkbit-updater; do
   probe_orders_after "${consumer}.service" ceralive-data-ready.service \
     || fail "${consumer} can precede data readiness"
 done
+# Dedicated attention VT must not race either independent login service.
+cat >"${S}/usr/lib/systemd/system/getty@.service" <<'UNIT'
+[Service]
+ExecStart=/bin/true
+UNIT
+for login in getty@tty1.service getty@tty2.service; do
+  probe_orders_after ceralive-attention.service "$login" || fail "attention can precede $login"
+done
+for reserved in getty@tty8.service autovt@tty8.service; do
+  [[ $(readlink "${ETC}/$reserved") == /dev/null ]] || fail "$reserved is not reserved for attention"
+done
+(( $(count_cycles multi-user.target) == 0 )) || fail 'attention/getty ordering introduces a cycle'
 # SSH must retain data-mount/identity ordering but not wait for app/update
 # readiness. Rescue must remain acyclic and independent of readiness too.
 for ssh in ssh.service ssh.socket; do
@@ -571,6 +650,82 @@ fi
 rm "${ETC}/ssh.service.d/zz-bad-requirement.conf"
 check_rescue_dependencies || fail 'restored dependency graph failed'
 echo 'systemd-ordering-cycle: Part F ROCK growth, growfs, readiness, consumers and SSH/rescue ordering OK'
+
+# --- Part G: shutdown order CeraUI -> NetworkManager -> ModemManager ------------
+# Stop order is the reverse of start order. Neither package orders NetworkManager
+# against ModemManager, so ModemManager stopped at the start of a power-off while
+# NetworkManager and CeraUI still used it. The image's drop-in orders
+# NetworkManager after ModemManager. The stand-ins below carry the packaged
+# ordering of the units involved (NetworkManager 1.52, ModemManager 1.24, CeraUI's
+# ceralive.service, modem-stack's FCC reconciler); the write drain and the netns
+# retirement are the image's real units. The drop-in is rendered by the real
+# installer.
+for dep in polkit.service dbus.service; do
+  [[ -f "${S}/usr/lib/systemd/system/${dep}" ]] \
+    || printf '[Unit]\nDescription=%s stand-in\n[Service]\nExecStart=/bin/true\n' "${dep}" \
+      >"${S}/usr/lib/systemd/system/${dep}"
+done
+cat >"${ETC}/NetworkManager.service" <<'EOF'
+[Unit]
+Description=NetworkManager stand-in (packaged ordering)
+Wants=network.target
+After=network-pre.target dbus.service
+Before=network.target
+[Service]
+ExecStart=/bin/true
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"${ETC}/ModemManager.service" <<'EOF'
+[Unit]
+Description=ModemManager stand-in (packaged ordering)
+After=polkit.service
+Requires=polkit.service
+[Service]
+ExecStart=/bin/true
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"${ETC}/ceralive-fcc-reconcile.service" <<'EOF'
+[Unit]
+Description=FCC reconciler stand-in (packaged ordering)
+Before=ModemManager.service
+After=ceralive-migrate-data.service
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p "${ETC}/ceralive.service.d"
+printf '[Unit]\nAfter=network.target\n' >"${ETC}/ceralive.service.d/00-packaged-order.conf"
+cp "${RUNTIME}/power/ceralive-write-drain.service" "${ETC}/ceralive-write-drain.service"
+cp "${RUNTIME}/ceralive-dongle-netns-retire.service" "${ETC}/ceralive-dongle-netns-retire.service"
+CERALIVE_RUNTIME_SRC="${RUNTIME}" CERALIVE_NM_DROPIN_DIR="${ETC}/NetworkManager.service.d" \
+  bash -c "source '${POSTINST_ENTRY}'; setup_nm_modem_ordering" >/dev/null \
+  || fail 'setup_nm_modem_ordering did not install the NetworkManager drop-in'
+systemctl --root "${S}" enable ModemManager.service ceralive-fcc-reconcile.service \
+  ceralive-write-drain.service ceralive-dongle-netns-retire.service >/dev/null 2>&1 || true
+
+(( $(count_cycles) == 0 )) || fail 'ordering NetworkManager after ModemManager introduces a cycle'
+probe_orders_after NetworkManager.service ModemManager.service \
+  || fail 'NetworkManager.service is NOT ordered after ModemManager.service (ModemManager stops first at power-off)'
+probe_orders_after ceralive.service ModemManager.service \
+  || fail 'ceralive.service is NOT ordered after ModemManager.service (CeraUI loses ModemManager while it stops)'
+probe_orders_after ceralive-write-drain.service NetworkManager.service \
+  || fail 'the write drain is NOT ordered after NetworkManager.service (a streamed RAUC write can lose the network)'
+probe_orders_after ceralive-write-drain.service ModemManager.service \
+  || fail 'the write drain is NOT ordered after ModemManager.service'
+probe_orders_after ModemManager.service polkit.service \
+  || fail 'ModemManager.service is NOT ordered after polkit.service'
+probe_orders_after ModemManager.service ceralive-fcc-reconcile.service \
+  || fail 'ModemManager.service is NOT ordered after the FCC reconciler'
+# Non-vacuity: without the drop-in nothing else orders the two.
+mv "${ETC}/NetworkManager.service.d/20-ceralive-after-modemmanager.conf" "${TMP}/nm-mm-dropin"
+probe_orders_after NetworkManager.service ModemManager.service \
+  && fail 'NetworkManager is ordered after ModemManager even without the drop-in (probe is vacuous)'
+mv "${TMP}/nm-mm-dropin" "${ETC}/NetworkManager.service.d/20-ceralive-after-modemmanager.conf"
+echo 'systemd-ordering-cycle: Part G shutdown order OK (CeraUI and the drain, then NetworkManager, then ModemManager, then polkit)'
 
 echo "systemd-ordering-cycle regression: PASS"
 

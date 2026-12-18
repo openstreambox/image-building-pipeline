@@ -372,6 +372,420 @@ the physical-device reconnect path is not qualified. The CeraUI PR pinning this
 sender in its own CI is separate. No image was built or flashed, and APT serving,
 installation and hardware were not checked for this combined pin change.
 
+## Modem lending service: moblink-lend (2026-12-17)
+
+On arm64 the image now carries `moblink-lend` `1.1.0+git202612170157.c5e6aec2`. It lends
+chosen modems as extra connections to a Moblink stream that runs on another device.
+CeraUI writes its settings and shows its state. amd64 does not get the package.
+
+It is off by default. The unit is enabled by the package, but it has
+`ConditionPathExists=/data/moblink-lend/settings` and the image does not bring that file.
+Without it only the path unit waits for the marker of the device's stream, and while that
+marker exists a small shell loop looks once a second whether it is the device's own stream
+or only traffic passed on for others. Only the own stream pauses lending.
+
+- **Source:** [openstreambox/moblink-rust-relay#11](https://github.com/openstreambox/moblink-rust-relay/pull/11)
+  at `c5e6aec2912cfce5d0a25e83334b8df95b4db313`. The binary is built with
+  `cargo build --locked --release --target aarch64-unknown-linux-musl --bin moblink-lend`,
+  stripped, and packed by `packaging/lend/build-deb.sh`, which takes the version and all
+  timestamps from the commit.
+- **Same rules as the reviewed rebuilds below, without a stock package behind it:** it is
+  listed in `manifests/debian-rebuild-debs.txt`, never fetched, and supplied with
+  `--first-party-local-debs`. The fetcher accepts only the listed version and bytes and
+  fails if the deb is missing on arm64. It locks with origin `first-party-local-override`,
+  and the app layer installs and pins it as a runtime package (`RUNTIME_APP_PKGS`).
+- **Contents:** one static binary, `moblink-lend.service`, the path and service unit that
+  pause lending while the device sends its own stream, a sysusers entry for the service's
+  own user, the license and an example settings file. It depends only on `systemd` and
+  `passwd`. The maintainer scripts call `systemctl` only on a running system.
+- **Tested:** this package on a ROCK 5B+ running an earlier image: installed, lending a 5G
+  modem to a test stream, paused and resumed by the marker, and purged. An earlier build of
+  the same service lent the modem to two streams at once. No image was built with it yet.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `moblink-lend_1.1.0+git202612170157.c5e6aec2_arm64.deb` | `448f39393c90a9e8ae2bfe3866fae52169492fa6ae811f78248c80d0c91cb6bc` |
+
+## Reviewed Debian rebuilds: NetworkManager and wpa_supplicant +ceralive.1 (2026-12-14)
+
+On arm64 the image now carries `network-manager` and `libnm0` `1.52.1-1+ceralive.1`
+and `wpasupplicant` `2:2.10-24+deb13u2+ceralive.1` in place of trixie's `1.52.1-1` and
+`2:2.10-24`. They let NetworkManager's `Reapply` change the BSSID of an active Wi-Fi
+station and move it to that BSS without dropping the connection. CeraUI's Wi-Fi roaming
+`steer` level is the only caller, and it is off by default. These packages have no flag
+of their own. Stock `Reapply` behaves as before for every caller that does not change
+`bssid`. amd64 keeps Debian's packages.
+
+The wpa rebuild sits on trixie-security's `2:2.10-24+deb13u2` (DSA-6715-1, 2026-12-12),
+which the image's Debian snapshot does not have yet. So the image also gets the fixes of
+both security updates. From `deb13u2`: in AP mode, DPP GAS requests are discarded when
+there is no global DPP context (CVE-2026-149800), and two corrections to the EAP-FAST PAC
+file path check (Debian bug 1157058). From `deb13u1`: `wpa_config_write` no longer follows
+symlinks (TEMP-1148985 in the Debian security tracker), and the PMKSA cache lookup checks
+the network and AKM (CVE-2026-78807).
+
+- **Source:** openstreambox/modem-stack `osb/roaming-r0`: NetworkManager at
+  `74e07fa8652a1d629502a58098a501163739995c` and wpa at
+  `9c64e82991bbba248143f9d40db9a9d40f2935f5`, on top of `osb/release/v1.4.0-osb1`.
+  It rebuilds Debian's own sources (pinned in `packaging/upstream-pins.yaml`: trixie's
+  NetworkManager `1.52.1-1` and trixie-security's wpa `2:2.10-24+deb13u2`)
+  with four NetworkManager patches (`0001` to `0004`) and the wpa series `0020` to `0028`
+  after Debian's patches. Built for arm64 with the modem-stack `build-stack.sh` path
+  against the Debian snapshot this image uses, `20261201T023649Z`. Two wpa builds from
+  that commit gave byte-identical debs.
+- **Not Debian packages and not first-party apps:** they are listed in
+  `manifests/debian-rebuild-debs.txt` (package, version, architecture, sha256), not in
+  `FIRST_PARTY_APT_PKGS`, and are never fetched. A build supplies them with
+  `--first-party-local-debs`. The fetcher accepts them only at the listed version and
+  bytes and fails if one is missing for the target architecture. They lock with origin
+  `first-party-local-override`, and the app layer installs and pins them as runtime
+  packages (`RUNTIME_APP_PKGS`), the same way it installs `libmm-glib0`.
+- **Against stock** (wpa against `2:2.10-24+deb13u2`): the same file lists, conffiles
+  with the same content, the same maintainer scripts and the same Depends, Breaks,
+  Replaces and Provides, apart from the version. The upgrade from stock is a plain `dpkg -i`, with no
+  `--allow-downgrades`.
+- **Tests at that source:** the modem-stack package contract upgrades stock to these
+  debs and passes on arm64. Its daemon smoke cannot start NetworkManager under
+  qemu-user (a netlink platform assertion), so the daemons were checked on hardware.
+  On an arm64 board these debs installed over stock by way of the previous wpa rebuild
+  (`2:2.10-24+deb13u1+ceralive.1`, the same patch series). Conffiles stayed unchanged and
+  `dpkg -V` was clean. The hotspot served a client, a Wi-Fi uplink on a second adapter
+  worked, and the board restored to stock exactly.
+- **BSSID moves on hardware:** 49 moves through `Reapply` between channel 1 and channel 11,
+  with ARP probes every 100 ms. With this rebuild 24 of 26 kept the connection, with the
+  previous one 22 of 23, so this sample shows no difference between the two. In a series
+  that alternated them, the median gap was 1.8 s and 2.3 s. The three lost moves all
+  went to the same access point adapter, where authentication or association timed out.
+- **Ordering:** `1.52.1-1` < `1.52.1-1+ceralive.1` < `1.52.1-2` and
+  `2:2.10-24+deb13u2` < `2:2.10-24+deb13u2+ceralive.1` < `2:2.10-24+deb13u3`, so a
+  later Debian upload outranks this rebuild. In the default image the app layer's
+  priority 1001 pin on the installed version still holds these exact bytes. A build with
+  `CERALIVE_IMAGE_APT_SOURCE=1` replaces that pin with the single image apt source
+  (`mkosi/runtime/image-apt-source.sh`), so there a newer version that source serves
+  installs like any other update, and other sources stay refused.
+  A Debian stable or security upload for either source means a rebuild on that
+  upload and a bump here.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `network-manager_1.52.1-1+ceralive.1_arm64.deb` | `422fea1d679e98b70e7d43e1f5c5d993fc8789934bfefdab3d7324c860f84844` |
+| `libnm0_1.52.1-1+ceralive.1_arm64.deb` | `49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce` |
+| `wpasupplicant_2.10-24+deb13u2+ceralive.1_arm64.deb` | `16011666873f1212579c155314e7310ff92fd49cfedae6949ffed908c1deb9dc` |
+
+## Downstream srtla sender rebuild +osb2 (2026-11-30)
+
+On arm64 the image now selects `srtla` `4.2.0+osb2`: the `+osb1` sender below
+plus two more fork changes.
+
+- [openstreambox/srtla-send-rs#18](https://github.com/openstreambox/srtla-send-rs/pull/18)
+  installs the SIGHUP, SIGTERM and SIGINT handlers in `main`, before the sender
+  publishes its stats file or opens the control socket or the SRT listener.
+  Every earlier sender published those first and caught signals only after uplink
+  setup, so a stop or a reload in that window killed it by signal and left a stale
+  stats file. A SIGTERM or SIGINT during uplink setup now cancels the setup.
+  Stated limit: a hostname lookup already running on the blocking pool, or the
+  synchronous read of the IP list, can still hold a startup SIGTERM until it
+  returns (up to the resolver timeout). The exit is then clean but late.
+- [openstreambox/srtla-send-rs#19](https://github.com/openstreambox/srtla-send-rs/pull/19)
+  moves the receiver hostname lookups that a reload needs for new sockets off the
+  packet loop. Before, a reload that added or re-created a link resolved the
+  hostname inside the event loop, once per new socket, so every link already
+  sending stopped until the resolver answered (about 10 s per socket with a
+  silent resolver at glibc defaults). The lookups now run on a separate thread
+  and the reload applies when they answer. Everything else keeps the old order:
+  a SIGHUP that arrives during the lookups is read after that reload, and
+  re-homing waits for it. A reload with no new socket, or to an IP literal,
+  applies at once. A link added while DNS is down still fails as before; the rest
+  of the bond keeps streaming.
+
+- **Source:** openstreambox/srtla-send-rs `osb/release/v4.2.0-osb2` at
+  `2cf38b809570f676c5423066e8a0e4d634edda8b`: `osb/release/v4.2.0-osb1`
+  (`0ae0dceb`), then srtla-send-rs#18 (head `85f687df`) and srtla-send-rs#19
+  (head `b8b5ae44`, stacked on the first) as a fast-forward, and one commit that sets the crate version to
+  `4.2.0+osb2`. The dependency closure is 4.2.0's.
+- **Tests at that commit:** `cargo fmt --check` clean;
+  `cargo test --workspace --features test-internals` 795 pass and 2 fail, the
+  2 being `device_binding::a_failed_flush_*`, which fail the same way on the
+  base on that host; the release version and deb ordering contract scripts pass.
+- **Build:** the `+osb1` recipe below with only the source pin, release tag name
+  (`v4.2.0+osb2`) and output file name changed. In the same session a control
+  rebuild of v4.2.0 matched the release deb exactly, and a second build of
+  `+osb2` matched the first.
+- **Against 4.2.0's deb:** paths, modes, ownership and timestamps are
+  identical. `DEBIAN/control` differs in `Version` and `Installed-Size` (5000 to
+  5168), and `/usr/bin/srtla_send` differs. Under user-mode emulation with the
+  build's arm64 libc, `srtla_send -v` prints `4.2.0+osb2 [srtla_send]` and
+  `--capabilities-json` equals `+osb1`'s apart from `version`.
+- **CeraUI contract:** command line, capability document, stats file, control
+  socket and the reload interface (`SIGHUP` with the ips file and bind map) are
+  unchanged. Only the timing changes: signals are caught earlier, and a reload
+  that needs a lookup applies when the lookup answers instead of blocking the loop.
+  Not yet run on hardware with this package; the image's own acceptance run
+  covers it.
+- **Ordering:** `4.2.0+osb1 < 4.2.0+osb2 < 4.2.1`; the pin-currency check
+  compares it with the `4.2.0` release it was rebuilt from.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `srtla_4.2.0+osb2_arm64.deb` | `f46924cd6bb0ef72ea6037200f5646951844ace95d064d986772079167062ee2` |
+
+Executable `usr/bin/srtla_send`:
+`ec6d699ed8ebabe0b91b9e0b73eca52d5413fc76677b387b34be92fc66529bed`.
+
+## Downstream srtla sender rebuild +osb1 (2026-11-25)
+
+Until the `+osb2` receipt above, arm64 selected `srtla` `4.2.0+osb1`: CeraLive's v4.2.0 sender plus
+two fork changes,
+[openstreambox/srtla-send-rs#12](https://github.com/openstreambox/srtla-send-rs/pull/12)
+(register a replacement uplink socket as soon as a reload opens it) and
+[openstreambox/srtla-send-rs#15](https://github.com/openstreambox/srtla-send-rs/pull/15)
+(fresh-link probation). A link that registers while another link is delivering
+carries only paced duplicate copies until its own SRTLA ACK proves the path, and
+a link that registers but never delivers backs off its retries. Without it, a
+newly added modem that registers but drops media takes original packets from the
+first moment, and the receiver late-drops them. It needs nothing from the
+receiver; the bench below used a stock BELABOX `srtla_rec` and a variant with
+early per-link ACKs. amd64 keeps the released build.
+
+- **Source:** openstreambox/srtla-send-rs `osb/release/v4.2.0-osb1` at
+  `0ae0dcebbb019192370104383af6de388320a866`: tag v4.2.0 (`1b5febb7`), one
+  docs-only commit from CeraLive's main, #12 (`ddfbe963`), #15 (`9ea1ee54`), and
+  one commit that sets the crate version to `4.2.0+osb1` in `Cargo.toml` and
+  `Cargo.lock`. The dependency closure is 4.2.0's.
+- **Build:** the toolchain, Debian packages, crates, environment and
+  `SOURCE_DATE_EPOCH` values that rebuild CeraLive's `srtla_4.2.0_arm64.deb`
+  byte for byte. The build lock changes the source pin, the release tag name the
+  packaging script checks (`v4.2.0+osb1`) and the output file name, and the
+  build tool takes that file name. In the same build session, a control rebuild
+  of v4.2.0 matched the release deb exactly and a second build of `+osb1`
+  matched the first. The package is produced by the source's own
+  `ci/build-deb.sh`.
+- **Against 4.2.0's deb:** paths, modes, ownership and timestamps are
+  identical (sizes and archive header checksums follow the content). `DEBIAN/control` differs in `Version` and `Installed-Size` (5000 to
+  5064), and `/usr/bin/srtla_send` differs. `srtla_send -v` prints
+  `4.2.0+osb1 [srtla_send]`.
+- **CeraUI contract:** the command line, the capability document, the stats
+  file, the control socket and receiver address handling are unchanged. The
+  reload interface (`SIGHUP` with the ips file and bind map) is unchanged; the
+  handling behind it changed in #12. On a ROCK 5B+ with CeraUI 2026.11.5
+  (`1dbec5e62`, the train build that this line's development builds take through
+  the local override; the manifest's released pin is 2026.11.2),
+  CeraUI's capability probe accepted the sender and spawned it with
+  `--conn-timeout-ms 15000 --stats-file … --control-socket … --bind-map …`, its
+  per-link telemetry read the stats file, and it reloaded the sender as a second
+  uplink came and went, with the same sender process throughout a 20-minute stream.
+- **Ordering:** `4.2.0 < 4.2.0+osb1 < 4.2.1` in `ci/pin_versions.py` and
+  `dpkg --compare-versions`, so CeraLive's next release reads `STALE`. The
+  pin-currency check compares a `X.Y.Z+osbN` pin with the `versions.yaml`
+  release it was rebuilt from (`4.2.0`).
+- **Not on apt.ceralive.tv.** Supply this deb with `--first-party-local-debs`
+  under the same rules as the ModemManager rebuild below. Production mode and
+  GitHub Actions refuse local overrides, so this pin works in development-mode
+  builds only. A fetch never asks apt or curl for a `+osbN` pin: without the
+  local file it stops before any download, so a signed index carrying the same
+  version under other bytes can't stand in for the reviewed deb. The installed
+  version is pinned in the image like every local override.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `srtla_4.2.0+osb1_arm64.deb` | `fc09abd4103c3e52f33dd9da6428ef6d9910b6fea95b07bb0fd12f0a62b995d7` |
+
+Executable `usr/bin/srtla_send`:
+`6d76ad554c5ceccdb9c26359d24ab267c848becd2b87d794f7baada5ba268574`.
+
+**Bench (the installed package on a ROCK 5B+, 9 V, two sockets on one Ethernet
+cable, a stock BELABOX `srtla_rec` and a copy with early per-link ACKs on the
+receiving host).** Join time is from the receiver's REG3 to the first original
+DATA on the new socket.
+
+| Input | Stock receiver | Early-ACK receiver |
+|---|---:|---:|
+| 6 Mbit/s replay, LAN (5 runs) | 318–335 ms | 33–54 ms |
+| same, +50 ms RTT on the new socket (2 runs) | 405–406 ms | 101–118 ms |
+| same, +100 ms RTT (2 runs) | 477 ms | 205–206 ms |
+| 0.3 Mbit/s replay | 765 ms | 105 ms |
+| CeraUI test pattern, hardware encoder (3 joins) | 370 ms | not run |
+
+Probe copies left at a median spacing of 30 ms, not the 20 ms pacing floor,
+because a 30 fps source delivers packets in per-frame bursts. A ten-sequence ACK
+batch therefore costs about 0.27 s plus the path's round trip.
+With all SRTLA ACKs on the new socket withheld for 4 s, it carried no original
+before the ACKs returned, with either receiver. Streaming through CeraUI with
+the hardware encoder, the new socket's media was dropped at the receiving host
+for 60 s after each of five joins (control and keepalives passed). It carried no
+originals in any of them; all of its 1,157 to 1,686 copies per cycle matched
+sequences already sent on the delivering socket, and its first ACK came 290 to
+317 ms after the drop ended. A 20-minute stream with joins and leaves kept one
+sender process and ended with 38,622 packets received, 10 losses (all
+retransmitted in time) and no late drops at the receiver.
+
+## Downstream ModemManager rebuild +osb3 — 2026-12-01
+
+On arm64 the image now selects `modemmanager` and `libmm-glib0`
+`1.24.2-2~ceralive.3+osb3`: the `+osb2` rebuild below plus one quilt patch from
+[openstreambox/modem-stack#13](https://github.com/openstreambox/modem-stack/pull/13).
+When an FM350-GL refuses activation of its attach context with
+`+CME ERROR: 5847`, the connection attempt still fails, and the fm350gl plugin
+then attempts a radio cycle (`+CFUN=4`, `+CFUN=1`, checked with `+CFUN?`) under
+the modem's operation lock, so a later dial can meet a fresh attach. It does so
+only on an eligible modem: enabled, registered, no bearer connected; at most
+twice, at least 600 s apart, between successful activations. Without it, such a
+modem can stay registered without data for minutes or until it restarts. amd64 keeps the released build.
+
+- **Source:** openstreambox/modem-stack `osb/release/v1.4.0-osb1` at
+  `c6d6a5af2b42a6db9a5c315c021a8259926d6813`, the merge of #13 onto `+osb2`'s
+  `e12cc071`. In `packaging/ModemManager/debian` it adds only
+  `patches/0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch`
+  and its `patches/series` line. Built the same way as `+osb2`: the same 20
+  carried arm64 debs, ModemManager rebuilt with
+  `BUILD_SOURCES=modemmanager EXACT_SUFFIX='~ceralive.3+osb3' build-stack.sh arm64` in
+  `debian:trixie@sha256:3cda3ca4…dafba2`; package-set equality and the merged
+  runtime closure pass.
+- **Content against `+osb2`:** same file lists in both packages. In loaded
+  sections only `libmm-plugin-fm350gl.so` differs. `ModemManager`, `mmcli`, every other plugin and
+  shared object differ only in `.gnu_debuglink`/`.gnu_debugaltlink`, and
+  `libmm-glib.so.0.11.0` is byte-identical. Besides that, only the changelogs differ.
+- **Tests at that source:** `meson test` 31/31, `test-plugin-fm350gl` 26/26
+  (8 new), the FM350 patch contract passes and fails on `+osb2`'s source.
+- **Hardware:** a test build of an earlier head of #13 ran on an FM350-GL
+  (`81600.0000.00.29.22.19`) on a network that attaches on IMS after a module
+  start. 3 of 3 module restarts hit 5847 and recovered with no host action,
+  and the next dial connected at its first attempt. The radio-on step changed
+  after that run, to a raw `+CFUN=1` checked with `+CFUN?`; it is re-checked
+  with this build before merge.
+- **Ordering:** `~ceralive.3+osb2` < `~ceralive.3+osb3` < `~ceralive.3+osb10`
+  < `~ceralive.4`. Bench-only test builds named `~ceralive.3+osbtestN` sort above
+  `+osb3` and never belong on an image or a box.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb2`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `modemmanager_1.24.2-2~ceralive.3+osb3_arm64.deb` | `791f1566824b2cd337f92358af525120f5a47fb29adeaa8078334c7a4eaa5d2d` |
+| `libmm-glib0_1.24.2-2~ceralive.3+osb3_arm64.deb` | `ff79128ed04a0e17355ace132cae074be838fbba2b8690fe3d32ef5faa9a82c0` |
+
+## Downstream ModemManager rebuild +osb2 — 2026-11-25
+
+Until the `+osb3` receipt above, arm64 selected `modemmanager` and `libmm-glib0`
+`1.24.2-2~ceralive.3+osb2`. That is the `+osb1` rebuild below plus one quilt
+patch from
+[openstreambox/modem-stack#12](https://github.com/openstreambox/modem-stack/pull/12):
+the generic `+CREG`/`+CGREG`/`+CEREG` parsers in `mm-modem-helpers.c` accept a
+two-digit AcT (10 to 13), and on NR the `<lac>` field of `+CREG`/`+CGREG` is
+read as a TAC. Without it, an FM350-GL that registers on 5G SA after
+ModemManager's first registration check (for example after a replug) reports
+an AcT of 11 that the one-digit patterns don't match, so the modem stays at
+`searching` and doesn't connect until someone runs
+`mmcli -m <n> --3gpp-register-home`. amd64 keeps the released build.
+
+- **Source:** openstreambox/modem-stack `osb/release/v1.4.0-osb1` at
+  `e12cc0712ad1411daa7988602b194c8a76c235e0`, the merge of #12 onto `+osb1`'s
+  `c9aa6778`. In `packaging/ModemManager/debian` it adds only
+  `patches/0004-modem-helpers-accept-two-digit-act-in-creg.patch` and its
+  `patches/series` line. Built the same way as `+osb1`: `libqrtr-glib`,
+  `libmbim` and `libqmi` carried from the v1.4.0 release assets (the same 20
+  arm64 debs, byte for byte), ModemManager rebuilt with
+  `BUILD_SOURCES=modemmanager EXACT_SUFFIX='~ceralive.3+osb2' build-stack.sh arm64` in
+  `debian:trixie@sha256:3cda3ca4…dafba2`. The `.buildinfo` build dependencies
+  equal `+osb1`'s.
+- **Ordering:** `~ceralive.3+osb1` < `~ceralive.3+osb2` < `~ceralive.3+osb10`
+  < `~ceralive.4` in `ci/pin_versions.py` and `dpkg --compare-versions`, so an
+  installed `+osb1` upgrades to `+osb2` and a newer upstream counter still reads
+  `STALE`.
+- **Not on apt.ceralive.tv.** Supply exactly these two debs with
+  `--first-party-local-debs`. That flag works in development builds only;
+  production mode and GitHub Actions refuse it. Their sha256 values are in
+  `manifests/first-party-local-sha256.txt`. For a package pinned to a `+osbN`
+  version, the fetch accepts only an override with that version and the one
+  sha256 listed for it. A missing manifest, a missing or duplicate row, or a
+  malformed digest refuses it. A different version (for example the released
+  `ceralive.3` or the earlier `+osb1`) or different bytes is refused. Without
+  the override the fetch fails before any download: a `+osbN` pin is never
+  requested from apt or curl.
+  The build's `first-party-local-override.json` and lock record the sha256:
+
+| Package (arm64) | sha256 |
+|---|---|
+| `modemmanager_1.24.2-2~ceralive.3+osb2_arm64.deb` | `a464c1b34464160447b19a49fe83c05d4510f3616b139406e35e1a05239148d3` |
+| `libmm-glib0_1.24.2-2~ceralive.3+osb2_arm64.deb` | `452984c27e35ced36034e00eabc9af543b47eb158a7ea05845b1c22cf232086c` |
+
+- **Content check against `+osb1`** (per-file sha256, `.gnu_debugaltlink` and
+  `.gnu_debuglink` masked as before):
+  - File lists, maintainer scripts, conffiles, triggers, shlibs and symbols are
+    identical. Control (version, libmm-glib0's `Recommends`), md5sums and the
+    changelog differ.
+  - `libmm-glib.so.0.11.0` is identical.
+  - `/usr/sbin/ModemManager` carries the patch: a new `mm_3gpp_creg_lac_is_tac`,
+    and `registration_state_changed` and `registration_status_check_ready`
+    grow. `.rodata` grows by the six rewritten `creg_regex[]` patterns. `.text`
+    is smaller only because one fewer Cortex-A53 erratum-843419 stub page is
+    needed.
+  - 18 plugin and shared `.so` files differ only in `.note.gnu.build-id`, since
+    the patched header shifts DWARF line numbers. Apart from that build-ID note,
+    which sits in a loadable segment, every loaded section is byte-identical.
+- **Tests:** the ModemManager meson suite with the patch passes (30/30, helper
+  tests 214/214).
+- **Hardware:** not yet proven on an FM350-GL on 5G SA.
+
+## Downstream ModemManager rebuild — 2026-11-24
+
+Superseded by `+osb2` above. Until then, on arm64 the image selected
+`modemmanager` and `libmm-glib0` `1.24.2-2~ceralive.3+osb1`. That is
+modem-stack v1.4.0's ModemManager source (released as `1.24.2-2~ceralive.3`)
+with one change: the fm350gl `+CGCONTRDP` parser fix, proposed upstream as
+[CERALIVE/modem-stack#36](https://github.com/CERALIVE/modem-stack/pull/36).
+Without it, an FM350-GL on a network that leaves the bearer id empty in that
+answer (seen on T-Mobile US) never connects: the first attempt fails to parse,
+and every retry gets `+CME ERROR: 5847`. amd64 keeps the released build.
+
+- **Source:** openstreambox/modem-stack `osb/release/v1.4.0-osb1` at
+  `c9aa6778fe95d9ff0e2f18e4934162edb4d4adf5`. This is tag `v1.4.0`, then a
+  cherry-pick of the fix (`3e932ea6`), then one build-tooling commit that lets
+  `inject-deb-version.sh` take an exact `~ceralive.N+osbM` suffix. Only
+  `libqrtr-glib`, `libmbim` and `libqmi` were carried from the v1.4.0 release
+  assets, sha256-checked against its release manifest. ModemManager was rebuilt
+  with `build-stack.sh arm64` in `debian:trixie@sha256:3cda3ca4…dafba2`.
+- **Ordering:** `~ceralive.3+osb1` sorts above `~ceralive.3` and below the
+  next upstream counter `~ceralive.4`, and upstream never uses `+`, so it can't
+  collide with a published version. `ci/pin_versions.py` accepts the `+osbN`
+  form and orders it. A newer upstream release still reads `STALE`, which is
+  the point to drop the rebuild or carry it forward.
+- **Not on apt.ceralive.tv.** These two debs were supplied with
+  `--first-party-local-debs` under the rules in the `+osb2` receipt above, and
+  their sha256 rows were in `manifests/first-party-local-sha256.txt` until
+  `+osb2` replaced them. This change also made the fetch accept a `+osbN` pin
+  only with its one listed sha256; other overrides kept their existing
+  behaviour. The `+osb1` hashes were:
+
+| Package (arm64) | sha256 |
+|---|---|
+| `modemmanager_1.24.2-2~ceralive.3+osb1_arm64.deb` | `bdb31a65decfe1e36dcc4a09890757c83705ba2be5862732c3c284ca525b92e4` |
+| `libmm-glib0_1.24.2-2~ceralive.3+osb1_arm64.deb` | `dbcb28fdd1a6332b64c829c01a0c708e4e2e70c0bc46180568c4e6fddc2060b8` |
+
+- **Production builds:** an arm64 build in production mode can't select a
+  `+osbN` pin, because the override is refused there and the signed index
+  doesn't carry it. That needs the pair in a signed first-party index. This
+  line builds development-mode release candidates, like its other local
+  packages.
+- **Content check:** a control rebuild of plain v1.4.0 in the same container,
+  under the development version string, matched the published `ceralive.3`
+  packages file for file, leaving aside version metadata, the changelog and the
+  masked debug-link bytes below. The rebuild compared with `ceralive.3`:
+  - Installed paths, modes, ownership and maintainer scripts are identical.
+  - The changelog entry and version metadata differ, including libmm-glib0's
+    `Recommends` version.
+  - 56 of the 57 ELF files are byte-identical once only `.gnu_debugaltlink` and
+    `.gnu_debuglink` are masked. Those hold the dwz multifile build-id and the
+    debug CRC, and change because the shared dwz file includes the plugin's
+    debug info. Every debug CRC and dwz reference resolves within its own build.
+  - The only changed runtime binary is
+    `usr/lib/aarch64-linux-gnu/ModemManager/libmm-plugin-fm350gl.so`.
+  - The debug packages differ in DWARF, as expected.
+- **Hardware:** the same plugin code connected an FM350-GL on T-Mobile US on
+  4 of 4 activations (boot, after a USB re-enumeration, and two
+  disconnect/reconnect cycles), with no 5847.
 ## CeraUI pin receipt (2026-11-22)
 
 **Superseded.** See the [November 28 receipt](#ceraui-and-cerastream-pin-receipt-2026-11-28)

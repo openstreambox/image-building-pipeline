@@ -238,6 +238,7 @@ MKOSI_INSTALL_CALLS="${RUN_DIR}/mkosi-install.calls" \
 	DTB_PACKAGES='linux-dtb-demo' \
 	UBOOT_PACKAGES='linux-u-boot-demo' \
 	FIRMWARE_PACKAGES='firmware-demo' \
+	BOOT_TOOLS_PACKAGES='dosfstools' \
 	bash "${PLATFORM_POSTINST}" >"${RUN_DIR}/platform-postinst.log" 2>&1 || {
 		cat "${RUN_DIR}/platform-postinst.log" >&2
 		printf 'FAIL platform BSP installer did not use the mkosi wrapper\n' >&2
@@ -248,6 +249,12 @@ MKOSI_INSTALL_CALLS="${RUN_DIR}/mkosi-install.calls" \
 	printf 'FAIL platform package-lock capture was not called after installing the BSP\n' >&2
 	exit 1
 }
+# dosfstools comes from the Debian archive, not the fetch stage: the capture must
+# verify it against the index, so it is installed but never named as excluded.
+if grep -q 'packages-lock-capture.sh platform .*dosfstools' "${RUN_DIR}/mkosi-chroot.calls"; then
+	printf 'FAIL platform package-lock capture excludes the Debian boot tool dosfstools\n' >&2
+	exit 1
+fi
 
 # The ORDER is the assertion, not just the membership: zstd must be a configured
 # package before the kernel .deb's postinst generates the initramfs, or
@@ -258,7 +265,7 @@ mapfile -t install_calls <"${RUN_DIR}/mkosi-install.calls"
 [[ "${#install_calls[@]}" -eq 3 ]]
 [[ "${install_calls[0]}" == '-y --no-install-recommends gstreamer-bsp gstreamer-runtime' ]]
 [[ "${install_calls[1]}" == '-y --no-install-recommends zstd' ]]
-[[ "${install_calls[2]}" == '-y --no-install-recommends linux-image-demo linux-dtb-demo linux-u-boot-demo firmware-demo' ]]
+[[ "${install_calls[2]}" == '-y --no-install-recommends linux-image-demo linux-dtb-demo linux-u-boot-demo firmware-demo dosfstools' ]]
 
 # The prune now issues ONE removal per family it has proved has no consumer, in
 # candidate order, and must issue none at all for a preserved family. Asserting

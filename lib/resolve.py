@@ -698,6 +698,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
             registry, f"{args.family} + {args.board}",
         ))
 
+    # Always clear inherited environment grants for profiles with no declaration.
+    merged.setdefault("capabilities", [])
+    merged["update_board"] = Path(args.board).stem if "os-updates" in merged["capabilities"] else ""
     flat = flatten(merged)
     for key in sorted(flat):
         # Tab-delimited, RAW value. resolve.sh resolves versions.yaml defer

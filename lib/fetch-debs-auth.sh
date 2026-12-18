@@ -92,39 +92,60 @@ auth_lookup_package() {
   printf '%s\n' "${rows}"
 }
 
-# One legacy row per dpkg-query TSV line, in input order. A blank denotes a
-# missing or ambiguous match so the caller can fail at the original position.
-auth_lookup_package_status() {
+# auth_lookup_packages [--all] <index> <wanted.tsv> — auth_lookup_package for
+# many packages in ONE pass over the index. <wanted.tsv> holds one
+# "package<TAB>version<TAB>arch" line per lookup. For every line whose lookup
+# auth_lookup_package would answer, this prints
+# "package<TAB>version<TAB>arch<TAB>filename<TAB>sha256<TAB>version", in the
+# order of <wanted.tsv>. The stanza parser and the matching rule are the shared
+# ones (auth_scan_package_index), and EXACTLY ONE stanza must match. No match or
+# more than one prints nothing for that line, so a caller fails closed on a
+# missing row. One difference: an empty version never matches here
+# (auth_lookup_package would accept any version).
+#
+# --all prints EVERY matching stanza instead (several rows for one wanted line
+# when the index disagrees with itself), so a caller can also check a package
+# it does not look up, such as one an earlier layer already recorded.
+#
+# Why: a per-package scan re-reads the whole Debian index for every installed
+# package, which under qemu-user costs about 9 s per package.
+auth_lookup_packages() {
+  local all=0
+  if [[ "${1:-}" == --all ]]; then all=1; shift; fi
   local index="$1"
-  local -x AUTH_PACKAGE_STATUS="$2"
+  local -x AUTH_PACKAGES_WANTED="$2"
   auth_scan_package_index "${index}" '
     BEGIN {
-      status=ENVIRON["AUTH_PACKAGE_STATUS"]
+      wanted=ENVIRON["AUTH_PACKAGES_WANTED"]
       RS="\n"
-      while ((rc=(getline line < status)) > 0) {
+      while ((rc=(getline line < wanted)) > 0) {
         split(line, request, "\t")
         id=++requests
+        name[id]=request[1]
         version[id]=request[2]
         arch[id]=request[3]
+        if (request[2]=="") continue
         following[id]=head[request[1]]
         head[request[1]]=id
       }
-      if (rc < 0) exit 1
-      close(status)
+      if (rc < 0) { print "cannot read " wanted > "/dev/stderr"; failed=1; exit 2 }
+      close(wanted)
       RS=""
     }
     function match_stanza(   id) {
       if (!(pkg in head)) return
-      for (id=head[pkg]; id; id=following[id]) {
-        if (matches(pkg, version[id], arch[id]) && ++count[id]==1)
-          row[id]=legacy_row()
-      }
+      for (id=head[pkg]; id; id=following[id])
+        if (matches(pkg, version[id], arch[id])) row[id, ++count[id]]=legacy_row()
     }
     END {
-      for (id=1; id<=requests; id++)
-        print (count[id]==1 ? row[id] : "")
+      if (failed) exit 2
+      for (id=1; id<=requests; id++) {
+        if (!count[id] || (!all && count[id]!=1)) continue
+        for (j=1; j<=count[id]; j++)
+          printf "%s\t%s\t%s\t%s\n", name[id], version[id], arch[id], row[id, j]
+      }
     }
-  '
+  ' -v all="${all}"
 }
 
 auth_release_has_identity() {

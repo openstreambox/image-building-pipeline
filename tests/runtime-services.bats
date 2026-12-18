@@ -418,7 +418,8 @@ SH
   grep -Fq 'Requires=ceralive-migrate-data.service' "$POSTINST_LIB"
   grep -Fq 'RequiresMountsFor=/data' "$POSTINST_LIB"
   [[ "$hostname_unit" == *'ExecStartPost=/usr/bin/systemctl --no-block start ceralive.service'* ]]
-  [[ "$hostname_unit" == *'ExecStartPost=/usr/bin/systemctl --no-block restart ceralive-tls-firstboot.service nginx.service ceralive-hawkbit-provision.service ceralive-healthcheck.service'* ]]
+  [[ "$hostname_unit" == *'ExecStartPost=/usr/bin/systemctl --no-block start ceralive-mark-good.service'* ]]
+  [[ "$hostname_unit" == *'ExecStartPost=/usr/bin/systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service'* ]]
   [[ "$hostname_unit" == *'RemainAfterExit=yes'* ]]
   [[ "$hostname_unit" != *'OnSuccess='* ]]
   grep -Fq 'ceralive-hostname-reconcile.service' "$POSTINST_LIB"
@@ -464,6 +465,22 @@ SH
     "$PIPELINE_DIR/mkosi/runtime/hawkbit-updater/rauc-hawkbit-updater.service"
 }
 
+@test "hostname: NetworkManager pulls in the seed and starts after it" {
+  local seed_unit nm_dropin
+  seed_unit="$(awk '
+    /cat >\/etc\/systemd\/system\/ceralive-hostname-seed\.service <<.EOF./ { found=1; next }
+    found && /^EOF$/ { exit }
+    found { print }
+  ' "$POSTINST_LIB")"
+  nm_dropin="$(awk '
+    /cat >\/etc\/systemd\/system\/NetworkManager\.service\.d\/05-hostname-seed\.conf <<.EOF./ { found=1; next }
+    found && /^EOF$/ { exit }
+    found { print }
+  ' "$POSTINST_LIB")"
+  grep -Fxq 'Before=NetworkManager.service' <<<"$seed_unit"
+  grep -Fxq 'Wants=ceralive-hostname-seed.service' <<<"$nm_dropin"
+}
+
 @test "hostname: aligned reconciliation is a no-op" {
   local root="$BATS_TEST_TMPDIR/reconcile-aligned"
   make_hostname_fixture "$root"
@@ -481,7 +498,77 @@ SH
   printf '%s\n' "$output"
 }
 
-@test "hostname: late Avahi rename advances identity and restarts every consumer" {
+@test "hostname: publication-only drift reclaims the same identity without consumer jobs" {
+  local root="$BATS_TEST_TMPDIR/reconcile-publication-only"
+  make_hostname_fixture "$root"
+  run run_hostname_script "$root"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"systemctl --no-block restart"* ]]
+
+  printf 'ceralive-2\n' >"$root/avahi/published"
+  : >"$root/calls"
+  run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"publication diverged"* ]]
+  [[ "$output" == *"reconciled and established ceralive.local"* ]]
+  [[ "$output" == *"index=1"* ]]
+  [[ "$output" == *"published=ceralive"* ]]
+  ! grep -Fq systemctl "$root/calls"
+  ! grep -Fq hostname_consumers_pending "$root/calls"
+  [ ! -e "$root/state/hostname_consumers_pending" ]
+}
+
+@test "hostname: each divergent local identity source requires one consumer restart" {
+  local root source
+  for source in system-hostname hostname hosts; do
+    root="$BATS_TEST_TMPDIR/reconcile-local-$source"
+    make_hostname_fixture "$root"
+    run run_hostname_script "$root"
+    [ "$status" -eq 0 ]
+    if [[ "$source" = hosts ]]; then
+      printf '127.0.0.1 localhost\n127.0.1.1 factory-seed\n' >"$root/hosts"
+    else
+      printf 'factory-seed\n' >"$root/$source"
+    fi
+    : >"$root/calls"
+    run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+    [ "$status" -eq 0 ]
+    [ "$(grep -Fc 'systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service' "$root/calls")" -eq 1 ]
+    [[ "$output" == *"system-hostname=ceralive"* ]]
+    [[ "$output" == *"hostname-file=ceralive"* ]]
+    [[ "$output" == *"hosts=ceralive"* ]]
+    [ ! -e "$root/state/hostname_consumers_pending" ]
+    : >"$root/calls"
+    run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"systemctl --no-block restart"* ]]
+  done
+}
+
+@test "hostname: publication-only reclaim retries an earlier failed consumer restart" {
+  local root="$BATS_TEST_TMPDIR/reconcile-publication-pending"
+  make_hostname_fixture "$root"
+  run run_hostname_script "$root"
+  [ "$status" -eq 0 ]
+  printf 'ceralive\n' >"$root/state/hostname_consumers_pending"
+  printf 'ceralive-2\n' >"$root/avahi/published"
+  : >"$root/calls"
+  HOSTNAME_SYSTEMCTL_SCENARIO=fail run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+  [ "$status" -ne 0 ]
+  [ -e "$root/state/hostname_consumers_pending" ]
+  printf 'ceralive-2\n' >"$root/avahi/published"
+  : >"$root/calls"
+  run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+  [ "$status" -eq 0 ]
+  [ "$(grep -Fc 'systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service' "$root/calls")" -eq 1 ]
+  [ ! -e "$root/state/hostname_consumers_pending" ]
+  : >"$root/calls"
+  run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"systemctl --no-block restart"* ]]
+}
+
+@test "hostname: late Avahi rename advances identity without restarting CeraUI" {
   local root="$BATS_TEST_TMPDIR/reconcile-conflict"
   make_hostname_fixture "$root"
   run run_hostname_script "$root"
@@ -498,8 +585,15 @@ SH
   [[ "$output" == *"hostname-file=ceralive2"* ]]
   [[ "$output" == *"hosts=ceralive2"* ]]
   [[ "$output" == *"published=ceralive2"* ]]
-  [[ "$output" == *"systemctl --no-block restart ceralive-tls-firstboot.service nginx.service ceralive.service ceralive-hawkbit-provision.service ceralive-healthcheck.service"* ]]
+  [[ "$output" == *"systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service"* ]]
+  [[ "$output" != *"ceralive.service"* ]]
   [[ "$output" != *"system-hostname=ceralive-2"* ]]
+  [ "$(grep -Fc 'systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service' "$root/calls")" -eq 1 ]
+  [ ! -e "$root/state/hostname_consumers_pending" ]
+  : >"$root/calls"
+  run run_hostname_script "$root" "" normal device "$root/shared" normal reconcile
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"systemctl --no-block restart"* ]]
   printf '%s\n' "$output"
 }
 
@@ -569,7 +663,8 @@ SH
   [[ "$output" == *"completed pending consumer restart for ceralive2.local"* ]]
   [[ "$output" == *"identity already aligned at ceralive2.local"* ]]
   [[ "$output" != *"avahi-set-host-name"* ]]
-  [[ "$output" == *"systemctl --no-block restart ceralive-tls-firstboot.service nginx.service ceralive.service ceralive-hawkbit-provision.service ceralive-healthcheck.service"* ]]
+  [[ "$output" == *"systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service"* ]]
+  [[ "$output" != *"ceralive.service"* ]]
   printf '%s\n' "$output"
 }
 
@@ -697,6 +792,56 @@ SH
   printf '%s\n' "$output"
 }
 
+@test "hostname: two fresh offline devices seed distinct names before Avahi starts" {
+  local root_a="$BATS_TEST_TMPDIR/fresh-a" root_b="$BATS_TEST_TMPDIR/fresh-b"
+  local name_a name_b
+  make_hostname_fixture "$root_a"
+  make_hostname_fixture "$root_b"
+  printf 'fedcba9876543210fedcba9876543210\n' >"$root_b/machine-id"
+  mkdir -p "$root_a/data"
+  ln -s "$root_a/data/hostname_base" "$root_a/state/hostname_base"
+
+  HOSTNAME_BASE_OVERRIDE='' run run_hostname_script "$root_a" "" normal device "$root_a/shared" normal seed
+  [ "$status" -eq 0 ]
+  name_a="$(cat "$root_a/data/hostname_base")"
+  [[ "$name_a" =~ ^ceralive-[0-9a-f]{12}$ ]]
+  [[ "$output" == *"hostname-file=$name_a"* ]]
+  [[ "$output" == *"published=<missing>"* ]]
+  [[ "$output" != *"avahi-set-host-name"* ]]
+  [ -L "$root_a/state/hostname_base" ]
+
+  HOSTNAME_BASE_OVERRIDE='' run run_hostname_script "$root_b" "" normal device "$root_b/shared" normal seed
+  [ "$status" -eq 0 ]
+  name_b="$(cat "$root_b/state/hostname_base")"
+  [[ "$name_b" =~ ^ceralive-[0-9a-f]{12}$ ]]
+  [ "$name_a" != "$name_b" ]
+
+  # A different slot has a factory hostname but the same shared state.
+  printf 'ceralive\n' >"$root_a/hostname"
+  printf 'ceralive\n' >"$root_a/system-hostname"
+  : >"$root_a/calls"
+  HOSTNAME_BASE_OVERRIDE='' run run_hostname_script "$root_a" "" normal device "$root_a/shared" normal seed
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"hostname-file=$name_a"* ]]
+  HOSTNAME_BASE_OVERRIDE='' run run_hostname_script "$root_a"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"published=$name_a"* ]]
+  [[ "$output" != *"systemctl"* ]]
+}
+
+@test "hostname: upgrade preserves an existing numeric hostname without a base file" {
+  local root="$BATS_TEST_TMPDIR/legacy-upgrade"
+  make_hostname_fixture "$root"
+  printf '2\n' >"$root/state/host_index"
+  HOSTNAME_BASE_OVERRIDE='' run run_hostname_script "$root" "" normal device "$root/shared" normal seed
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"hostname-file=ceralive2"* ]]
+  HOSTNAME_BASE_OVERRIDE='' run run_hostname_script "$root"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"published=ceralive2"* ]]
+  [ ! -e "$root/state/hostname_base" ]
+}
+
 @test "hostname: same-subnet non-AP LAN address remains publishable" {
   local root="$BATS_TEST_TMPDIR/same-subnet-lan"
   make_hostname_fixture "$root"
@@ -729,6 +874,13 @@ SH
   [[ "$output" == *"hostname-file=<missing>"* ]]
   [[ "$output" == *"published=<missing>"* ]]
   printf '%s\n' "$output"
+}
+
+@test "hawkbit retry drops routine journal records and keeps untagged stderr" {
+  local retry_unit
+  retry_unit="$(sed -n "/<<'HBRETRYSVC'/,/^HBRETRYSVC$/p" "$PIPELINE_DIR/mkosi/mkosi.images/runtime/mkosi.postinst.chroot")"
+  grep -Fxq 'LogLevelMax=notice' <<<"$retry_unit"
+  grep -Fxq 'SyslogLevel=notice' <<<"$retry_unit"
 }
 
 @test "hawkbit enrollment: an offline token endpoint exits successfully and leaves a retry pending" {
@@ -789,11 +941,25 @@ EOF
       CERALIVE_RAUC_SYSTEM_CONF="$root/system.conf" \
       bash "$script"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"retry pending"* ]]
+    [[ "$output" == *"<6>ceralive-hawkbit-provision: fetching"* ]]
+    [[ "$output" == *"<5>ceralive-hawkbit-provision: provisioning endpoint unavailable; retry pending"* ]]
     [ -f "$root/data/provision.pending" ]
     [ "$(stat -c '%a' "$root/data/provision.pending")" = 600 ]
     [ ! -e "$root/data/token" ]
     [ ! -e "$root/data/effective.conf" ]
+
+    run env PATH="$root/bin:$PATH" HAWKBIT_CURL_MODE=offline HAWKBIT_CURL_ARGS_LOG="$cert_args" \
+      CERALIVE_APT_CREDENTIALS_DIR="$root/apt-credentials" CERALIVE_APT_LEGACY_CERTS_DIR="$root/legacy-certs" \
+      CERALIVE_HAWKBIT_ENROLL_CONF="$root/enroll.conf" \
+      CERALIVE_HAWKBIT_TOKEN_FILE="$root/data/token" \
+      CERALIVE_HAWKBIT_TEMPLATE="$root/template.conf" \
+      CERALIVE_HAWKBIT_EFFECTIVE="$root/data/effective.conf" \
+      CERALIVE_HAWKBIT_PENDING="$root/data/provision.pending" \
+      CERALIVE_RAUC_SYSTEM_CONF="$root/system.conf" \
+      bash "$script"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"<6>ceralive-hawkbit-provision: provisioning endpoint unavailable; retry pending"* ]]
+    [[ "$output" != *"<5>"* ]]
 
     run env PATH="$root/bin:$PATH" HAWKBIT_CURL_MODE=online HAWKBIT_CURL_ARGS_LOG="$cert_args" \
       CERALIVE_APT_CREDENTIALS_DIR="$root/apt-credentials" CERALIVE_APT_LEGACY_CERTS_DIR="$root/legacy-certs" \
@@ -806,6 +972,7 @@ EOF
       bash "$script"
     [ "$status" -eq 0 ]
     [ ! -e "$root/data/provision.pending" ]
+    [[ "$output" == *"<5>ceralive-hawkbit-provision: rendered effective config"* ]]
     [ "$(cat "$root/data/token")" = device-token ]
     grep -Fq 'auth_token                = device-token' "$root/data/effective.conf"
     grep -Fq 'compatible=ceralive-test' "$root/data/effective.conf"
@@ -843,6 +1010,7 @@ EOF
     [ "$status" -eq 0 ]
     [ -f "$root/data/provision.pending" ]
     [ ! -s "$cert_args" ]
+    [[ "$output" == *"<4>ceralive-hawkbit-provision: WARN: provisioning client certificate or key is missing or empty"* ]]
     [ ! -e "$root/data/token" ]
     rm -f "$root/apt-credentials/client.crt" "$root/data/provision.pending"
 
@@ -989,9 +1157,9 @@ EOF
   rock_tick 100 1
   mv "$root/typec/port0-partner" "$root/old"
   mkdir "$root/typec/port0-partner"
-  : >"$root/iio/writes"
+  : >"$root/iio/cycle-writes"
   rock_tick 111 2
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec policy: Rock source settlement needs neither DR_SWAP nor a failed marker" {
@@ -1006,6 +1174,8 @@ EOF
   [ "$(cat "$root/typec/port0/data_role")" = 'host [device]' ]
   [ ! -e "$root/run/failed" ]
   [[ "$output" != *DR_SWAP* ]]
+  # A settled cycle is still the last reset for later spacing and rebinds.
+  [[ "$(cat "$root/run/last-reset")" =~ ^[0-9]+$ ]]
 }
 
 @test "typec policy: Rock absent or unknown back power performs zero connector writes" {
@@ -1137,11 +1307,11 @@ EOF
       rock_tick 100 1 "$mode"
       printf '%s\n' "$output"
       printf 'WRITE_ATTEMPTS:\n'
-      cat "$root/iio/writes"
+      cat "$root/iio/cycle-writes"
       printf 'LAST_ACCEPTED_PORT_TYPE=%s POLICY_EXIT=%s\n' \
         "$(cat "$root/iio/accepted-port-type")" "$status"
       [ "$status" -eq 0 ]
-      [ "$(cat "$root/iio/writes")" = "$(printf 'source\ndual\ndual\n%s' "$original")" ]
+      [ "$(cat "$root/iio/cycle-writes")" = "$(printf 'source\ndual\ndual\n%s' "$original")" ]
       [ "$(cat "$root/iio/accepted-port-type")" = "$original" ]
       [ "$(cat "$root/run/failed")" = 0x12345678 ]
       [ "$(printf '%s\n' "$output" | grep -c 'ERROR:.*port_type=dual')" -eq 2 ]
@@ -1166,11 +1336,11 @@ EOF
   run run_typec_rock
   printf '%s\n' "$output"
   printf 'WRITE_ATTEMPTS:\n'
-  cat "$root/iio/writes"
+  cat "$root/iio/cycle-writes"
   printf 'LAST_ACCEPTED_PORT_TYPE=%s POLICY_EXIT=%s\n' \
     "$(cat "$root/iio/accepted-port-type")" "$status"
   [ "$status" -eq 0 ]
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\ndual\nsink' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\ndual\nsink' ]
   [ "$(cat "$root/iio/accepted-port-type")" = source ]
   [ "$(cat "$root/run/failed")" = unknown ]
   [ "$(printf '%s\n' "$output" | grep -c 'ERROR:.*port_type=')" -eq 3 ]
@@ -1182,11 +1352,11 @@ EOF
   rock_tick 110 1
   rock_tick 120 2
   rock_tick 130 3
-  [ "$(cat "$root/iio/writes")" = $'dual\ndual\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'dual\ndual\ndual' ]
   [ "$(cat "$root/iio/accepted-port-type")" = source ]
   rm "$root/iio/reject-restore"
   rock_tick 140 4
-  [ "$(cat "$root/iio/writes")" = $'dual\ndual\ndual\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'dual\ndual\ndual\ndual' ]
   [ "$(cat "$root/iio/accepted-port-type")" = dual ]
 }
 
@@ -1254,8 +1424,10 @@ EOF
       [ ! -e "$root/run/failed" ]
       [ ! -e "$root/iio/writes" ]
     else
-      # A timed-out empty probe has no attachment to suppress.
-      [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+      # The recheck now probes once for a camera stuck in SNK_DEBOUNCED; no
+      # partner returns after the cycle, so the port is reset once more with
+      # sink preferred, and the empty try spends only its nopartner count.
+      [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
       [ ! -e "$root/run/failed" ]
     fi
   done
@@ -1269,13 +1441,292 @@ EOF
 
   run run_typec_rock
   [ "$status" -eq 0 ]
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
   [[ "$output" == *"no partner seen"* ]]
   [ "$(cut -d' ' -f1 "$root/run/nopartner")" = 1 ]
 
   run run_typec_rock
   [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+}
+
+@test "typec policy: a no-partner cycle that finds nothing resets J11 once more sink-first, then restores the source preference" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  # A one-second settle wait with polls, so the cycle's own reset resolves first.
+  export CERALIVE_TYPEC_MODE=recheck CERALIVE_TYPEC_WAIT=1 CERALIVE_TYPEC_POLL=0.2
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: Rock port0 has no partner after the cycle: cycling port_type=source then dual with sink preferred, so a later plug is seen"* ]]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  # The source-preferred cycle rests in SRC_UNATTACHED, where a later plug is
+  # never seen; the sink-first reset leaves the port in SNK_UNATTACHED, and the
+  # source preference written after it does not reset the port again.
+  [ "$(cat "$root/iio/rest-states")" = $'SRC_UNATTACHED\nSNK_UNATTACHED' ]
+  [ "$(typec_fake_rest_state "$root")" = SNK_UNATTACHED ]
+  [ "$(cat "$root/typec/port0/preferred_role")" = source ]
+  [ ! -e "$root/run/failed" ]
+  [[ "$output" != *"ERROR"* ]]
+}
+
+@test "typec policy: a camera that attaches on the no-partner cycle gets no sink-first reset" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/attach-on-cycle"
+  export CERALIVE_TYPEC_MODE=recheck CERALIVE_TYPEC_WAIT=1 CERALIVE_TYPEC_POLL=0.2
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
   [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [[ "$output" != *"sink preferred"* ]]
+  [ "$(cat "$root/typec/port0/preferred_role")" = source ]
+  [ ! -e "$root/run/failed" ]
+}
+
+@test "typec policy: a rejected sink preference skips the sink-first reset and says so" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/reject-preferred-sink"
+  export CERALIVE_TYPEC_MODE=recheck
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: cannot set Rock sink preference — port0 may miss a later plug until it is rebound"* ]]
+  # No second cycle: with the sink preference refused it would rest in
+  # SRC_UNATTACHED again. (A rejected write still truncates the fake file.)
+  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+}
+
+@test "typec policy: an ignored sink preference skips the sink-first reset and says so" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  printf 'sink [source]\n' >"$root/typec/port0/preferred_role"
+  : >"$root/iio/ignore-preferred"
+  export CERALIVE_TYPEC_MODE=recheck
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: cannot set Rock sink preference — port0 may miss a later plug until it is rebound"* ]]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+}
+
+@test "typec policy: a sink-first reset whose dual write is rejected twice restores port_type and still returns 0" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/reject-sink-reset-dual"
+  export CERALIVE_TYPEC_MODE=recheck
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: Rock port_type=dual after the sink-first reset was rejected twice — restoring recorded port_type=dual"* ]]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: Rock port_type=dual restoration was rejected"* ]]
+  # The main cycle, then source, two rejected duals and the rejected restoration.
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual\ndual\ndual' ]
+  [ "$(cat "$root/typec/port0/preferred_role")" = source ]
+  [ ! -e "$root/run/failed" ]
+}
+
+@test "typec policy: a modem that attaches on the sink-first reset is a settled source attach, not a failure" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  printf '[source] sink\n' >"$root/iio/attach-on-sink-reset"
+  # This boot's early rebind already ran and found nothing.
+  mkdir -p "$root/run"
+  printf 'no-partner 1\n' >"$root/run/reprobe"
+  : >"$root/run/reprobe-early"
+  export CERALIVE_TYPEC_MODE=recheck
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ -e "$root/typec/port0-partner" ]
+  [ ! -e "$root/run/failed" ]
+  [ "$(cat "$root/typec/port0/preferred_role")" = source ]
+  # The partner rules out the late rebind for the rest of the boot.
+  [ -e "$root/run/partner-since-early" ]
+
+  # Same after a partner-keyed correction whose partner left: no receipt and
+  # no DR_SWAP on the settled source attach.
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  : >"$root/iio/detach"
+  printf '[source] sink\n' >"$root/iio/attach-on-sink-reset"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ ! -e "$root/run/failed" ]
+  # Settled here: the role-attribute wait and DR_SWAP never run.
+  [[ "$output" != *"settled as power_role"* && "$output" != *"DR_SWAP"* ]]
+}
+
+@test "typec policy: a sink partner on the sink-first reset is left to its own run after a blind cycle, but stays failed after a correction" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  # Blind no-partner cycle: no failure receipt, so the partner's own run can correct it.
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  printf 'source [sink]\n' >"$root/iio/attach-on-sink-reset"
+  export CERALIVE_TYPEC_MODE=recheck
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ -e "$root/typec/port0-partner" ]
+  [ ! -e "$root/run/failed" ]
+
+  # Partner-keyed correction whose partner leaves and returns as sink (a
+  # flapping charger): the receipt stays, so it cannot loop.
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  : >"$root/iio/detach"
+  printf 'source [sink]\n' >"$root/iio/attach-on-sink-reset"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/run/failed")" = 0x5ec0ffee ]
+}
+
+@test "typec policy: a sink partner that registers right after an empty blind try still gets its correction" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  export CERALIVE_TYPEC_MODE=recheck
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/run/failed" ]
+
+  # tcpm publishes a sink partner (a camera) before the next tick; its own
+  # partner-add run corrects it once the 10 s correction spacing has passed.
+  mkdir -p "$root/typec/port0-partner"
+  printf 'source [sink]\n' >"$root/typec/port0/power_role"
+  touch -d '-11 seconds' "$root/run/corrected"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual\nsource\ndual' ]
+  [[ "$output" == *"INFO: Rock back power present: cycling port_type=source then dual"* ]]
+}
+
+@test "typec policy: a blind try writes no receipt, whatever registers on it" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  # The partner registers on the cycle, but the settle wait never reads its
+  # role (it registered after the wait's last look): a new attach, no receipt.
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/attach-on-cycle"
+  export CERALIVE_TYPEC_MODE=recheck CERALIVE_TYPEC_SETTLED_POWER_ROLE="$root/not-yet"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ ! -e "$root/run/failed" ]
+
+  # A partner the settle wait saw stay sink until the deadline is no failure of
+  # its own either: the cycle started without it, so its own correction decides.
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/attach-on-cycle"
+  printf 'source [sink]\n' >"$root/settled"
+  export CERALIVE_TYPEC_SETTLED_POWER_ROLE="$root/settled"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ ! -e "$root/run/failed" ]
+
+  # The failing partner leaves right after the wait reads its role: the port is
+  # empty again, so it gets the sink-first reset and no stale receipt.
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/attach-on-cycle"
+  : >"$root/iio/detach-after-role-read"
+  printf 'source [sink]\n' >"$root/settled"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(typec_fake_rest_state "$root")" = SNK_UNATTACHED ]
+  [ ! -e "$root/run/failed" ]
+}
+
+@test "typec policy: a partner registered as the sink preference is written gets no sink-first reset" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  : >"$root/iio/attach-on-sink-pref"
+  export CERALIVE_TYPEC_MODE=recheck
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [[ "$output" != *"sink preferred"* ]]
+  [ "$(cat "$root/typec/port0/preferred_role")" = source ]
+  [ ! -e "$root/run/failed" ]
+}
+
+@test "typec policy: the late rebind settle and the cycle spacing count from whichever reset came last" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  export CERALIVE_TYPEC_MODE=recheck
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$(cat "$root/run/last-reset")" =~ ^[0-9]+$ ]]
+
+  # All cycles used 30 s ago, but the sink-first reset ran 1 s ago: the late
+  # rebind waits out its settle time from the reset.
+  typec_rock_reprobe_fixture "$root"
+  printf '%s\n' "$(( $(typec_now) - 1 ))" >"$root/run/last-reset"
+  CERALIVE_TYPEC_REPROBE_SETTLE=20 run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  printf '%s\n' "$(( $(typec_now) - 25 ))" >"$root/run/last-reset"
+  CERALIVE_TYPEC_REPROBE_SETTLE=20 run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+
+  # Cycle spacing: a reset 5 s ago holds the next cycle, whichever file dates it.
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  mkdir -p "$root/run"
+  printf '1 %s\n' "$(( $(typec_now) - 100 ))" >"$root/run/nopartner"
+  printf '%s\n' "$(( $(typec_now) - 5 ))" >"$root/run/last-reset"
+  export CERALIVE_TYPEC_MODE=recheck CERALIVE_TYPEC_NOPARTNER_SPACING=30
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/writes" ]
+  # An older last-reset (a cycle whose partner returned) does not shorten it.
+  printf '1 %s\n' "$(( $(typec_now) - 5 ))" >"$root/run/nopartner"
+  printf '%s\n' "$(( $(typec_now) - 100 ))" >"$root/run/last-reset"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/writes" ]
+  printf '1 %s\n' "$(( $(typec_now) - 40 ))" >"$root/run/nopartner"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+
+  # A stamp from the future (the clock stepped back) holds nothing off.
+  rm -rf "$root"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  mkdir -p "$root/run"
+  printf '1 %s\n' "$(( $(typec_now) - 40 ))" >"$root/run/nopartner"
+  printf '%s\n' "$(( $(typec_now) + 600 ))" >"$root/run/last-reset"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+}
+
+@test "typec policy: the sink-first reset waits 2 s by default before the source preference returns" {
+  grep -Fxq 'SINK_RESET_SETTLE="${CERALIVE_TYPEC_SINK_RESET_SETTLE:-2}"' "$PIPELINE_DIR/mkosi/runtime/ceralive-typec-policy.sh"
 }
 
 @test "typec policy: Rock no-partner cycles stop at the per-boot limit" {
@@ -1288,7 +1739,8 @@ EOF
     run run_typec_rock
     [ "$status" -eq 0 ]
   done
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 2 ]
+  # Two cycles, each followed by its sink-first reset.
+  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
   [ "$(cut -d' ' -f1 "$root/run/nopartner")" = 2 ]
 }
 
@@ -1331,7 +1783,7 @@ EOF
     run run_typec_rock
     [ "$status" -eq 0 ]
   done
-  [ "$(grep -c '^source$' "$root/iio/writes")" -le 9 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -le 9 ]
   [ "$(cut -d' ' -f1 "$root/run/nopartner")" = 3 ]
 }
 
@@ -1355,7 +1807,7 @@ rock_tick() {
   [ -f "$root/iio/added" ]
   rock_tick 19 4 normal
   rock_tick 31 5
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual' ]
   [ "$(cat "$root/iio/swaps")" = host ]
 }
 
@@ -1372,7 +1824,7 @@ rock_tick() {
   [ -f "$root/iio/added" ]
   [ ! -e "$root/iio/swaps" ]
   rock_tick 111 3 normal
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual' ]
   [ "$(cat "$root/iio/swaps")" = host ]
 }
 
@@ -1392,7 +1844,7 @@ rock_tick() {
     [ -f "$root/iio/added" ]
     [ "$(cat "$root/iio/swaps")" = host ]
     if [[ $value == 910 ]]; then
-      [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+      [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
     else
       [ ! -e "$root/iio/writes" ]
     fi
@@ -1415,10 +1867,10 @@ rock_tick() {
   typec_rock_fixture "$root"
   rmdir "$root/typec/port0-partner"
   rock_tick 8 0
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   mkdir "$root/typec/port0-partner"
   rock_tick 18 4
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual' ]
 }
 
 @test "typec lifecycle: only the failed charger is suppressed across a fast camera swap" {
@@ -1426,11 +1878,11 @@ rock_tick() {
   typec_rock_fixture "$root"
   rock_tick 100 1
   rock_tick 120 9
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   mv "$root/typec/port0-partner" "$root/charger"
   mkdir "$root/typec/port0-partner"
   rock_tick 121 12 normal
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual' ]
 }
 
 @test "typec lifecycle: quiet ticks finish a deferred normal swap once, never through active USB" {
@@ -1453,7 +1905,7 @@ rock_tick() {
     rock_tick 130 4
     rock_tick 140 4
     [ "$(cat "$root/iio/swaps")" = $'host\nhost' ]
-    [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+    [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   done
 }
 
@@ -1467,9 +1919,9 @@ rock_tick() {
   rock_tick 111 2 normal
   rock_tick 122 3
   rock_tick 133 4
-  run grep -c '^source$' "$root/iio/writes"
+  run grep -c '^source$' "$root/iio/cycle-writes"
   [ "$output" = 1 ]
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec lifecycle: cycle re-registration preserves a host request until the switch returns" {
@@ -1481,7 +1933,7 @@ rock_tick() {
   echo device >"$root/usb_role/fc000000.usb-role-switch/role"
   rock_tick 111 2
   [ "$(cat "$root/iio/swaps")" = host ]
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec lifecycle: timer carries a deferred host request through a delayed headerless rebind" {
@@ -1495,7 +1947,7 @@ rock_tick() {
   rock_tick 111 2
   rock_tick 122 3
   [ "$(cat "$root/iio/swaps")" = host ]
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec lifecycle: deferred host request expires or ends on unrelated replacement" {
@@ -1514,7 +1966,7 @@ rock_tick() {
       rock_tick 161 2
     fi
     [ ! -e "$root/iio/swaps" ]
-    [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+    [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   done
 }
 
@@ -1526,7 +1978,7 @@ rock_tick() {
   rock_tick 111 4
   rock_tick 180 5
   rock_tick 300 10
-  [ "$(cat "$root/iio/writes")" = source ]
+  [ "$(cat "$root/iio/cycle-writes")" = source ]
 }
 
 @test "typec lifecycle: changing IRQs and charger generations cannot refill attached failures" {
@@ -1540,13 +1992,13 @@ rock_tick() {
     rock_tick "$((n+10))" "$((n+1))" normal
     mkdir "$root/typec/port0-partner"
   done
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual\nsource\ndual' ]
   mkdir "$root/typec/port0-partner/identity"
   echo 0x11111111 >"$root/typec/port0-partner/identity/id_header"
   rock_tick 439 201
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   rock_tick 440 202
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec lifecycle: three charger failures do not put the next camera on cooldown" {
@@ -1562,7 +2014,7 @@ rock_tick() {
   mkdir "$root/typec/port0-partner/identity"
   echo 0x22222222 >"$root/typec/port0-partner/identity/id_header"
   rock_tick 145 150 normal
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
   [ "$(cat "$root/iio/swaps")" = host ]
 }
 
@@ -1572,11 +2024,11 @@ rock_tick() {
   export TYPEC_DURING=veto
   rock_tick 128 10
   [ ! -f "$root/usb_role/fc000000.usb-role-switch/role" ]
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   unset TYPEC_DURING
   echo device >"$root/usb_role/fc000000.usb-role-switch/role"
   rock_tick 138 10
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec lifecycle: timed-out normal lock hands off without writing through contention" {
@@ -1605,7 +2057,7 @@ rock_tick() {
   rmdir "$root/typec/port0-partner"
   rock_tick 150 11
   rock_tick 180 14
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec lifecycle: rear power lost during guard prevents the cycle" {
@@ -1649,11 +2101,11 @@ rock_tick() {
   mkdir -p "$root/platform/fc000000.usb/xhci-hcd.10.auto/usb9/9-1"
   echo 3 >"$root/iio/iio:device7/in_voltage6_raw"
   rock_tick 110 2
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   [ ! -e "$root/run/failed" ]
   echo 910 >"$root/iio/iio:device7/in_voltage6_raw"
   rock_tick 120 2
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   [ "$(cat "$root/typec/port0/port_type")" = dual ]
 }
 
@@ -1662,12 +2114,12 @@ rock_tick() {
   typec_rock_fixture "$root"
   export TYPEC_TEST_SOURCE=power-loss
   rock_tick 100 2
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   rock_tick 110 3
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   echo 910 >"$root/iio/iio:device7/in_voltage6_raw"
   rock_tick 120 3
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec lifecycle: recurring charger refusal warnings are limited without hiding success" {
@@ -1696,19 +2148,22 @@ rock_tick() {
   [ -z "$output" ]
   echo device >"$role"
   rock_tick 120 4
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
-@test "typec lifecycle: persistent missing port errors are rate limited" {
+@test "typec lifecycle: a missing port is reported once until it returns" {
   local root="$BATS_TEST_TMPDIR/rock"
   typec_rock_fixture "$root"
   mv "$root/typec/port0" "$root/offline"
   rock_tick 100 4
-  [[ $output == *ERROR* ]]
+  [[ $output == *"port0 is absent"* && $output != *ERROR* ]]
   rock_tick 110 4
   [ -z "$output" ]
   rock_tick 410 4
-  [[ $output == *ERROR* ]]
+  [ -z "$output" ]
+  mv "$root/offline" "$root/typec/port0"
+  rock_tick 420 4
+  [[ $output == *"port0 is present again"* ]]
 }
 
 @test "typec lifecycle: Orange sink and front-powered Rock request host only" {
@@ -1749,7 +2204,7 @@ rock_exhaust_boot() {
   rock_tick 138 10
   [ "$(cat "$root/run/nopartner")" = "3 138" ]
   rock_tick 238 11
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock retains a late retry while the switch is unavailable" {
@@ -1762,7 +2217,7 @@ rock_exhaust_boot() {
   echo device >"$role"
   rock_tick 138 10
   [ "$(cat "$root/run/nopartner")" = "3 138" ]
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock rebaselines a lower counter and accepts the next edge" {
@@ -1771,10 +2226,10 @@ rock_exhaust_boot() {
   echo 4294967295 >"$root/run/irq"
   rock_tick 128 10
   rock_tick 138 10
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   rock_tick 148 11
   [ "$(cat "$root/run/nopartner")" = "3 148" ]
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock accepts the first new edge after a wrap during settlement" {
@@ -1786,7 +2241,7 @@ rock_exhaust_boot() {
   [ "$(cat "$root/run/nopartner")" = "3 68" ]
   rock_tick 138 1
   [ "$(cat "$root/run/nopartner")" = "3 138" ]
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock defers a missing initial IRQ after boot without refilling on time" {
@@ -1798,9 +2253,9 @@ rock_exhaust_boot() {
   [ "$status" -eq 0 ]
   [ "$(cat "$root/run/irq")" = 4 ]
   rock_tick 138 3
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   rock_tick 148 4
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock protects a departing USB child even without IRQ readings" {
@@ -1833,7 +2288,7 @@ rock_exhaust_boot() {
   echo device >"$role"
   echo '[host] device' >"$root/typec/port0/data_role"
   rock_tick 68 2
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec policy: Rock defers a late retry if attach starts during settlement" {
@@ -1848,12 +2303,12 @@ rock_exhaust_boot() {
     export TYPEC_TEST_ATTACH="$event"
     rock_tick 128 10
     unset TYPEC_TEST_ATTACH
-    [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+    [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
     [ "$(cat "$root/run/nopartner")" = "3 68" ]
     if [[ "$event" == irq ]]; then
       rock_tick 138 11
       [ "$(cat "$root/run/nopartner")" = "3 138" ]
-      [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+      [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
     fi
   done
 }
@@ -1865,21 +2320,21 @@ rock_exhaust_boot() {
   rmdir "$root/typec/port0-partner"
   mkdir -p "$bus/9-0:1.0" "$root/platform/fcd00000.usb/xhci-hcd.7.auto/usb8/8-1"
   rock_tick 8 0
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 
   mkdir "$bus/9-1"
   rock_tick 38 0
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   rock_tick 78 10
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   [ "$(cat "$root/run/nopartner")" = "1 8" ]
 
   rmdir "$bus/9-1"
   rock_tick 88 11
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual' ]
   mkdir -p "$root/platform/fc000000.usb/xhci-hcd.17.auto/usb12/12-1"
   rock_tick 128 20
-  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual\nsource\ndual' ]
   [ "$(cat "$root/run/nopartner")" = "2 88" ]
 }
 
@@ -1895,7 +2350,7 @@ rock_exhaust_boot() {
   rock_tick 98 5
   rock_tick 128 5
   rock_tick 188 6
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   [ "$(cat "$root/run/nopartner")" = "3 68" ]
 
   mkdir "$root/typec/port0-partner"
@@ -1903,10 +2358,10 @@ rock_exhaust_boot() {
   [ "$(cat "$root/run/nopartner")" = "3 68" ]
   rmdir "$device" "$root/typec/port0-partner"
   rock_tick 200 7
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   rock_tick 210 8
   [ "$(cat "$root/run/nopartner")" = "3 210" ]
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock skips sink correction only while the controller has a USB device" {
@@ -1920,7 +2375,7 @@ rock_exhaust_boot() {
   [ ! -e "$root/iio/writes" ]
   rmdir "$device"
   rock_tick 120 9
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
 }
 
 @test "typec policy: Rock never treats an attached correction or rejected restore IRQ as a new plug" {
@@ -1939,9 +2394,9 @@ rock_exhaust_boot() {
     [ ! -e "$root/run/failed" ]
     rock_tick 110 8
     rock_tick 200 8
-    [ "$(cat "$root/iio/writes")" = "$expected" ]
+    [ "$(cat "$root/iio/cycle-writes")" = "$expected" ]
     rock_tick 210 9
-    [ "$(cat "$root/iio/writes")" = "$expected"$'\nsource\ndual' ]
+    [ "$(cat "$root/iio/cycle-writes")" = "$expected"$'\nsource\ndual' ]
   done
 }
 
@@ -1964,14 +2419,14 @@ rock_exhaust_boot() {
     if (( n == 10 )); then
       rock_tick 128 "$((irq + 3))"
       expected+=$'\nsource\ndual'
-      [ "$(cat "$root/iio/writes")" = "$expected" ]
+      [ "$(cat "$root/iio/cycle-writes")" = "$expected" ]
       t=128
     fi
     mkdir -p "$root/typec/port0-partner"
     rock_tick "$((t + 3))" "$((irq + 5))" normal
     [[ "$output" != *"cycling port_type"* ]]
   done
-  [ "$(cat "$root/iio/writes")" = "$expected" ]
+  [ "$(cat "$root/iio/cycle-writes")" = "$expected" ]
 }
 
 @test "typec policy: Rock stops at three empty boot cycles but handles fresh activity hours later" {
@@ -1979,19 +2434,19 @@ rock_exhaust_boot() {
   typec_rock_fixture "$root"
   rm -r "$root/typec/port0-partner"
   rock_tick 8 0
-  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/cycle-writes")" = $'source\ndual' ]
   rock_tick 37 1
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 1 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 1 ]
   rock_tick 38 1
   rock_tick 68 2
   rock_tick 72000 3
   rock_tick 72001 4 normal
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   rock_tick 72010 4
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
   rock_tick 72100 5
   rock_tick 72200 5
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock coalesces interrupt flaps but retains the last pending event" {
@@ -2001,11 +2456,11 @@ rock_exhaust_boot() {
   for n in {100..210..10}; do
     rock_tick "$n" "$n"
   done
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 3 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 3 ]
   rock_tick 220 210
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
   rock_tick 400 211
-  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 4 ]
+  [ "$(grep -c '^source$' "$root/iio/cycle-writes")" -eq 4 ]
 }
 
 @test "typec policy: Rock no-partner recheck without back power performs zero connector writes" {
@@ -2025,13 +2480,17 @@ rock_exhaust_boot() {
   local root="$BATS_TEST_TMPDIR/rock" mode
   for mode in normal recheck; do
     typec_rock_fixture "$root"
-    rm -rf "$root/run"
+    rm -rf "$root/run" "$root/iio/writes" "$root/iio/rest-states" "$root/iio/reset-pending"
     touch "$root/iio/detach"
     export CERALIVE_TYPEC_MODE="$mode"
 
     run run_typec_rock
     [ "$status" -eq 0 ]
+    # The partner left during the cycle: no attachment to blame, and the
+    # sink-first reset follows.
     [ ! -e "$root/run/failed" ]
+    [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+    [ "$(typec_fake_rest_state "$root")" = SNK_UNATTACHED ]
     [ ! -e "$root/typec/port0-partner" ]
     [ "$(cat "$root/typec/port0/data_role")" = 'host [device]' ]
   done
@@ -2056,6 +2515,1293 @@ rock_exhaust_boot() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"back power=absent"* ]]
   [ "$(cat "$root/run/state")" = absent ]
+  [ ! -e "$root/iio/writes" ]
+}
+
+@test "typec policy: fusb302 rebind recovers a source port with no partner through the typec_fusb302 driver" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  # Paths come from the device's driver link, i.e. the kernel's typec_fusb302.
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+  [ -L "$root/i2c/devices/4-0022/driver" ]
+  [ -d "$root/typec/port0" ]
+  [ ! -e "$root/iio/writes" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: fusb302-reprobe: port0 is source with no partner 3"?"s after the last cycle: rebinding 4-0022 from typec_fusb302"* ]]
+  [[ "$output" == *"INFO: fusb302-reprobe: partner found after rebinding 4-0022: power_role=source data_role=host"* ]]
+}
+
+@test "typec policy: fusb302 rebind also accepts the module name as the driver directory" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  mkdir -p "$root/i2c/drivers/fusb302"
+  ln -sfn "$root/i2c/drivers/fusb302" "$root/i2c/devices/4-0022/driver"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(head -1 "$root/iio/i2c-writes")" = 'unbind 4-0022' ]
+}
+
+@test "typec policy: fusb302 rebind with nothing on J11 ends in one info line and runs once per boot" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_reprobe_fixture "$root"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: fusb302-reprobe: no partner 0s after rebinding 4-0022: J11 is empty or the chip is still stuck — only a partner that appears again re-arms another rebind"* ]]
+  [[ "$output" != *"WARNING"* && "$output" != *"<4>"* && "$output" != *"<3>"* ]]
+  # Without a partner ever appearing, nothing re-arms: no further rebind, no log.
+  export CERALIVE_TYPEC_REARM_SETTLE=0
+  for n in 1 2 3 4 5; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"fusb302-reprobe"* ]]
+  done
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+  [ ! -e "$root/iio/writes" ]
+  [ ! -e "$root/run/detached" ]
+}
+
+@test "typec policy: a partner that leaves after the rebind re-arms one more rebind (hot replug)" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+  run run_typec_rock
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  run run_typec_rock                      # partner present: armed
+  [ -e "$root/run/partner-seen" ]
+
+  rm -rf "$root/typec/port0-partner"      # unplugged; the replug sticks
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: port0 lost its partner after this boot's rebind: one more rebind if none returns within 30s"* ]]
+  [ -e "$root/run/detached" ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+
+  export CERALIVE_TYPEC_REARM_SETTLE=0
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: fusb302-reprobe: re-arm 1/3: port0 lost its partner and has had none for 0s or more: rebinding 4-0022 from typec_fusb302"* ]]
+  [[ "$output" == *"INFO: fusb302-reprobe: re-arm 1/3: partner found after rebinding 4-0022"* ]]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 2 ]
+  [ "$(cat "$root/run/rearm")" = 1 ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  [ ! -e "$root/run/detached" ]
+  [ ! -e "$root/iio/writes" ]
+}
+
+@test "typec policy: an empty J11 after an unplug costs exactly one re-arm rebind" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+  run run_typec_rock
+  run run_typec_rock
+  rm -f "$root/iio/reprobe-attaches"
+  rm -rf "$root/typec/port0-partner"
+  export CERALIVE_TYPEC_REARM_SETTLE=0
+  for n in 1 2 3 4 5 6; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+  done
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 2 ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+  [ "$(cat "$root/run/rearm")" = 1 ]
+  [ ! -e "$root/run/detached" ]
+  [ ! -e "$root/run/partner-seen" ]
+}
+
+@test "typec policy: a partner that returns within the re-arm settle time cancels the rebind" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+  run run_typec_rock
+  run run_typec_rock
+  rm -rf "$root/typec/port0-partner"
+  run run_typec_rock
+  [ -e "$root/run/detached" ]
+  mkdir -p "$root/typec/port0-partner"
+  run run_typec_rock
+  [ ! -e "$root/run/detached" ]
+  [ -e "$root/run/partner-seen" ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+}
+
+@test "typec policy: re-arm rebinds stop at three per boot" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+  export CERALIVE_TYPEC_REARM_SETTLE=0
+  run run_typec_rock
+  for n in 1 2 3 4; do
+    run run_typec_rock                    # partner present: armed
+    rm -rf "$root/typec/port0-partner"
+    run run_typec_rock                    # detach + due in the same tick
+    [ "$status" -eq 0 ]
+  done
+  [[ "$output" == *"INFO: fusb302-reprobe: re-arm limit of 3 per boot reached — no further rebind this boot"* ]]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 4 ]
+  [ "$(cat "$root/run/rearm")" = 3 ]
+  [ ! -e "$root/run/detached" ]
+}
+
+@test "typec policy: a re-arm keeps every rebind guard and waits out a recent cycle" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+  run run_typec_rock
+  run run_typec_rock
+  rm -rf "$root/typec/port0-partner"
+  export CERALIVE_TYPEC_REARM_SETTLE=0
+
+  # A cycle 5 s ago: the rebind waits; the cycle path itself stays untouched.
+  printf '3 %s\n' "$(( $(typec_now) - 5 ))" >"$root/run/nopartner"
+  run run_typec_rock
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+  [ -e "$root/run/detached" ]
+
+  # Port not source: deferred, and the re-arm is not spent.
+  printf '3 %s\n' "$(( $(typec_now) - 30 ))" >"$root/run/nopartner"
+  printf 'source [sink]\n' >"$root/typec/port0/power_role"
+  run run_typec_rock
+  [[ "$output" == *"deferred: port0 power_role=sink, not source"* ]]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+  [ -e "$root/run/detached" ]
+  [ ! -e "$root/run/rearm" ]
+
+  # Back power gone: nothing at all.
+  printf '[source] sink\n' >"$root/typec/port0/power_role"
+  printf '3\n' >"$root/iio/iio:device7/in_voltage6_raw"
+  run run_typec_rock
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+
+  printf '910\n' >"$root/iio/iio:device7/in_voltage6_raw"
+  run run_typec_rock
+  [[ "$output" == *"re-arm 1/3: partner found"* ]]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 2 ]
+}
+
+# rearm_due_state <root> — a recovered rebind, the partner gone for 40 s, and
+# the no-partner cycles available again (the partner had stayed up > 60 s).
+rearm_due_state() {
+  typec_rock_reprobe_fixture "$1"
+  rm -f "$1/run/nopartner"
+  printf 'recovered 1\n' >"$1/run/reprobe"
+  printf '%s\n' "$(( $(typec_now) - 40 ))" >"$1/run/detached"
+}
+
+@test "typec policy: a deferred re-arm lets the stock no-partner cycles run" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  rearm_due_state "$root"
+  printf 'source [sink]\n' >"$root/typec/port0/power_role"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"deferred: port0 power_role=sink, not source"* ]]
+  # The cycle that can make the port source again still runs (tries < 3).
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cut -d' ' -f1 "$root/run/nopartner")" = 1 ]
+  [ -e "$root/run/detached" ]
+  [ ! -e "$root/run/rearm" ]
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: a partner racing the re-arm neither spends it nor ends the chain" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  rearm_due_state "$root"
+  printf '3 %s\n' "$(( $(typec_now) - 30 ))" >"$root/run/nopartner"
+  touch "$root/iio/partner-on-attempt"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skipped: a partner appeared on port0"* ]]
+  [ ! -e "$root/run/rearm" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  [ ! -e "$root/iio/i2c-writes" ]
+
+  rm -f "$root/iio/partner-on-attempt"
+  run run_typec_rock                      # partner present: re-armed for the next detach
+  [ -e "$root/run/partner-seen" ]
+  [ ! -e "$root/run/detached" ]
+}
+
+@test "typec policy: a re-arm that finds the wrong driver skips once and stops" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  rearm_due_state "$root"
+  printf '3 %s\n' "$(( $(typec_now) - 30 ))" >"$root/run/nopartner"
+  mkdir -p "$root/i2c/drivers/tcpci"
+  ln -sfn "$root/i2c/drivers/tcpci" "$root/i2c/devices/4-0022/driver"
+
+  run run_typec_rock
+  [[ "$output" == *"skipped: 4-0022 is bound to 'tcpci', not typec_fusb302"* ]]
+  [ ! -e "$root/run/detached" ]
+  for n in 1 2; do
+    run run_typec_rock
+    [[ "$output" != *"fusb302-reprobe"* ]]
+  done
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: the boot-time and udev runs never re-arm" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  rearm_due_state "$root"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ -e "$root/run/detached" ]
+  [ ! -e "$root/run/rearm" ]
+}
+
+@test "typec policy: skipped or failed rebinds never re-arm" {
+  local root="$BATS_TEST_TMPDIR/rock" state
+  for state in skipped failed-unbind failed-bind; do
+    typec_rock_reprobe_fixture "$root"
+    printf '%s 1\n' "$state" >"$root/run/reprobe"
+    mkdir -p "$root/typec/port0-partner"
+    run run_typec_rock
+    [ ! -e "$root/run/partner-seen" ]
+    rm -rf "$root/typec/port0-partner"
+    export CERALIVE_TYPEC_REARM_SETTLE=0
+    run run_typec_rock
+    [ ! -e "$root/iio/i2c-writes" ]
+    [ ! -e "$root/run/detached" ]
+    unset CERALIVE_TYPEC_REARM_SETTLE
+  done
+}
+
+# typec_rock_early_fixture <root> — a cold boot's first recheck: the rebind
+# fixture with no no-partner cycle run yet.
+typec_rock_early_fixture() {
+  typec_rock_reprobe_fixture "$1"
+  rm -f "$1/run/nopartner"
+}
+
+@test "typec policy: the first no-partner recheck rebinds fusb302 before any port_type cycle" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_early_fixture "$root"
+  touch "$root/iio/reprobe-attaches"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+  [ ! -e "$root/iio/writes" ]
+  [ ! -e "$root/run/nopartner" ]
+  [ -e "$root/run/reprobe-early" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  # Info here, notice once the recheck journal is capped at notice: either.
+  [[ "$output" == *"<"[56]">ceralive-typec-policy: INFO: fusb302-reprobe: early: port0 is source with no partner before any cycle: rebinding 4-0022 from typec_fusb302"* ]]
+  [[ "$output" == *"INFO: fusb302-reprobe: early: partner found after rebinding 4-0022: power_role=source data_role=host"* ]]
+
+  # A recovered partner arms the re-arm exactly as after a late rebind.
+  run run_typec_rock
+  [ -e "$root/run/partner-seen" ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+}
+
+@test "typec policy: an early rebind deferred on a sink port lets cycle 1 run, then waits out the cycle" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_early_fixture "$root"
+  printf 'source [sink]\n' >"$root/typec/port0/power_role"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: deferred: port0 power_role=sink, not source"* ]]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ "$(cut -d' ' -f1 "$root/run/nopartner")" = 1 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  # The cycle made the port source. Settle times far from the real elapsed
+  # time keep the decision independent of how fast this runs: a cycle 100 s
+  # ago is too soon for a 1000 s settle (and no cycle is due), and due for 50 s.
+  printf '[source] sink\n' >"$root/typec/port0/power_role"
+  printf '1 %s\n' "$(( $(typec_now) - 100 ))" >"$root/run/nopartner"
+  printf '%s\n' "$(( $(typec_now) - 100 ))" >"$root/run/last-reset"
+  CERALIVE_TYPEC_EARLY_SETTLE=1000 CERALIVE_TYPEC_NOPARTNER_SPACING=1000 run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 2 ]
+
+  CERALIVE_TYPEC_EARLY_SETTLE=50 run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: early: port0 is source with no partner "*"s after a cycle: rebinding 4-0022 from typec_fusb302"* ]]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 2 ]
+}
+
+@test "typec policy: an empty J11 costs one early and one late rebind, with the cycles in between" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_early_fixture "$root"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=0 CERALIVE_TYPEC_REPROBE_SETTLE=0 CERALIVE_TYPEC_REARM_SETTLE=0
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+  [[ "$output" == *"<"[56]">ceralive-typec-policy: INFO: fusb302-reprobe: early: no partner 0s after rebinding 4-0022: J11 is empty or the chip is still stuck — the no-partner cycles follow, then one late rebind"* ]]
+  [ ! -e "$root/iio/writes" ]
+
+  for n in 1 2 3 4 5 6 7 8; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"WARNING"* && "$output" != *"<4>"* && "$output" != *"<3>"* ]]
+  done
+  # Three cycles, each followed by its sink-first reset.
+  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 6 ]
+  # The port never stays in SRC_UNATTACHED: a sink-first reset ends each cycle.
+  [ "$(typec_fake_rest_state "$root")" = SNK_UNATTACHED ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022\nunbind 4-0022\nbind 4-0022' ]
+  [ -e "$root/run/reprobe-late" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+  [ ! -e "$root/run/detached" ]
+  [ ! -e "$root/run/rearm" ]
+}
+
+@test "typec policy: a controller that stays busy cannot hold the late rebind off for good" {
+  local root="$BATS_TEST_TMPDIR/rock" now
+  typec_rock_early_fixture "$root"
+  # The front switch stays at host with nothing enumerated and no partner, so
+  # every cycle is deferred without spending a try.
+  printf 'host\n' >"$root/usb_role/fc000000.usb-role-switch/role"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=30 CERALIVE_TYPEC_REPROBE_SETTLE=20
+  run run_typec_rock
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+  run run_typec_rock
+  [ ! -e "$root/iio/writes" ]
+  [ ! -e "$root/run/nopartner" ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+
+  now="$(typec_now)"
+  printf '%s\n' "$((now - 105))" >"$root/run/cycles-deferred"
+  run run_typec_rock
+  [ ! -e "$root/run/reprobe-late" ]
+  printf '%s\n' "$((now - 120))" >"$root/run/cycles-deferred"
+  run run_typec_rock
+  [ -e "$root/run/reprobe-late" ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 2 ]
+  [ ! -e "$root/iio/writes" ]
+}
+
+@test "typec policy: a modem plugged in after an empty early rebind gets the late rebind" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_early_fixture "$root"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=0 CERALIVE_TYPEC_REPROBE_SETTLE=0
+  run run_typec_rock
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+
+  touch "$root/iio/reprobe-attaches"      # plugged in; the chip does not see it
+  for n in 1 2 3 4; do                    # cycles 1-3, then the late rebind
+    run run_typec_rock
+  done
+  [[ "$output" == *"INFO: fusb302-reprobe: port0 is source with no partner "*"s after the last cycle: rebinding 4-0022 from typec_fusb302"* ]]
+  [[ "$output" == *"INFO: fusb302-reprobe: partner found after rebinding 4-0022"* ]]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 2 ]
+}
+
+@test "typec policy: a partner seen after an empty early rebind hands over to the re-arm, never the late rebind" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_early_fixture "$root"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=0 CERALIVE_TYPEC_REPROBE_SETTLE=0 CERALIVE_TYPEC_REARM_SETTLE=0
+  run run_typec_rock
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+
+  mkdir -p "$root/typec/port0-partner"    # plugged in and attached on its own
+  run run_typec_rock
+  [ -e "$root/run/partner-seen" ]
+  rm -rf "$root/typec/port0-partner"      # unplugged again; J11 stays empty
+  for n in 1 2 3 4 5 6 7 8; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+  done
+  # The early rebind plus one re-arm; the late rebind never runs.
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 2 ]
+  [ "$(cat "$root/run/rearm")" = 1 ]
+  [ ! -e "$root/run/reprobe-late" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+}
+
+@test "typec policy: a partner seen after an empty early rebind rules out the late rebind even with re-arm disabled" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_early_fixture "$root"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=0 CERALIVE_TYPEC_REPROBE_SETTLE=0 CERALIVE_TYPEC_REARM_SETTLE=0
+  export CERALIVE_TYPEC_REARM_MAX=0
+  run run_typec_rock
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+
+  mkdir -p "$root/typec/port0-partner"    # attached on its own
+  run run_typec_rock
+  rm -rf "$root/typec/port0-partner"      # and gone again
+  for n in 1 2 3 4 5 6 7 8; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+  done
+  # The re-arm cap clears its own state; the sighting still stands for the boot.
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+  [ ! -e "$root/run/reprobe-late" ]
+  [ -e "$root/run/partner-since-early" ]
+}
+
+@test "typec policy: a short-lived partner seen only by a cycle's settle wait still rules out the late rebind" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_early_fixture "$root"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=0 CERALIVE_TYPEC_REPROBE_SETTLE=0 CERALIVE_TYPEC_REARM_SETTLE=0
+  run run_typec_rock
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+
+  # Cycle 1: the partner shows up during its settle wait and settles as source.
+  touch "$root/iio/clock-step-after-cycle"
+  CERALIVE_TYPEC_WAIT=5 run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 1 ]
+  [ ! -e "$root/run/failed" ]
+  # ... and is gone before any other run sees it.
+  rm -rf "$root/typec/port0-partner" "$root/iio/clock-step-after-cycle" "$root/iio/clock-armed"
+  for n in 1 2 3 4 5 6; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+  done
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+  [ ! -e "$root/run/reprobe-late" ]
+  [ -e "$root/run/partner-since-early" ]
+}
+
+@test "typec policy: an early rebind that only finds the wrong driver cycles in the same tick and never rebinds" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_early_fixture "$root"
+  mkdir -p "$root/i2c/drivers/tcpci"
+  ln -sfn "$root/i2c/drivers/tcpci" "$root/i2c/devices/4-0022/driver"
+  export CERALIVE_TYPEC_NOPARTNER_SPACING=0 CERALIVE_TYPEC_REPROBE_SETTLE=0
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: skipped: 4-0022 is bound to 'tcpci', not typec_fusb302"* ]]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  for n in 1 2 3 4 5; do
+    run run_typec_rock
+    [[ "$output" != *"fusb302-reprobe"* ]]
+  done
+  [ "$(grep -c '^source$' "$root/iio/writes")" -eq 6 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: a partner appearing as the early rebind starts stops it and cycles nothing" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_early_fixture "$root"
+  touch "$root/iio/partner-on-attempt"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: skipped: a partner appeared on port0"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/iio/writes" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = skipped ]
+}
+
+@test "typec policy: the early rebind keeps every guard: partner, back power, recheck mode, Rock board" {
+  local root="$BATS_TEST_TMPDIR/rock" raw
+  typec_rock_early_fixture "$root"
+  mkdir -p "$root/typec/port0-partner"
+  run run_typec_rock
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  for raw in 3 300 invalid; do
+    typec_rock_early_fixture "$root"
+    printf '%s\n' "$raw" >"$root/iio/iio:device7/in_voltage6_raw"
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ ! -e "$root/iio/i2c-writes" ]
+    [ ! -e "$root/iio/writes" ]
+    [ ! -e "$root/run/reprobe" ]
+  done
+
+  typec_rock_early_fixture "$root"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  export CERALIVE_TYPEC_MODE=recheck
+  printf 'raspberrypi,5-model-b\0' >"$root/dt/compatible"
+  run run_typec_rock
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  typec_rock_early_fixture "$root"
+  mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-1"
+  run run_typec_rock
+  [[ "$output" == *"deferred: a USB device is enumerated under fc000000.usb"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: a wall-clock step during the rebind's partner wait does not cut it short" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_early_fixture "$root"
+  touch "$root/iio/clock-step-after-bind"
+  export CERALIVE_TYPEC_WAIT=5
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/sleeps")" -ge 3 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: early: partner found after rebinding 4-0022"* ]]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+}
+
+@test "typec policy: a wall-clock step during the post-cycle settle wait does not cut it short" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  printf '[source] sink\n' >"$root/typec/port0/power_role"
+  touch "$root/iio/clock-step-after-cycle"
+  export CERALIVE_TYPEC_MODE=recheck CERALIVE_TYPEC_WAIT=5 CERALIVE_TYPEC_POLL=0
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual' ]
+  [ "$(cat "$root/iio/sleeps")" -ge 3 ]
+  [ -d "$root/typec/port0-partner" ]
+  [ ! -e "$root/run/failed" ]
+}
+
+@test "typec policy: an unrecordable late marker after an early rebind fails closed" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_reprobe_fixture "$root"
+  printf 'no-partner 1\n' >"$root/run/reprobe"
+  : >"$root/run/reprobe-early"
+  # A dangling link: the marker reads as absent, but writing it fails.
+  ln -s "$root/missing/reprobe-late" "$root/run/reprobe-late"
+  export CERALIVE_TYPEC_REPROBE_SETTLE=0
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: fusb302-reprobe: cannot record the late rebind — no rebind"* ]]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = attempted ]
+  for n in 1 2; do
+    run run_typec_rock
+    [[ "$output" != *"rebinding"* ]]
+  done
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: fusb302 rebind waits for the settle time after the last cycle" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  printf '3 %s\n' "$(( $(typec_now) - 5 ))" >"$root/run/nopartner"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"fusb302-reprobe"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  export CERALIVE_TYPEC_REPROBE_SETTLE=5
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
+}
+
+@test "typec policy: after an early rebind, the late rebind waits until the no-partner cycles are used up" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  printf '2 %s\n' "$(( $(typec_now) - 30 ))" >"$root/run/nopartner"
+  printf 'no-partner 1\n' >"$root/run/reprobe"
+  : >"$root/run/reprobe-early"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/writes")" = $'source\ndual\nsource\ndual' ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = no-partner ]
+  [ ! -e "$root/run/reprobe-late" ]
+}
+
+@test "typec policy: fusb302 rebind never runs while a partner is present" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  mkdir -p "$root/typec/port0-partner"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+  [[ "$output" != *"fusb302-reprobe"* ]]
+}
+
+@test "typec policy: a partner that appears after the attempt is recorded stops the rebind" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/partner-on-attempt"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: skipped: a partner appeared on port0"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = skipped ]
+}
+
+@test "typec policy: fusb302 rebind needs confirmed back power" {
+  local root="$BATS_TEST_TMPDIR/rock" raw
+  for raw in 3 300 invalid; do
+    typec_rock_reprobe_fixture "$root"
+    printf '%s\n' "$raw" >"$root/iio/iio:device7/in_voltage6_raw"
+
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ ! -e "$root/iio/i2c-writes" ]
+    [ ! -e "$root/run/reprobe" ]
+    [ "$(cat "$root/typec/port0/preferred_role")" = 'sink [source]' ]
+  done
+}
+
+@test "typec policy: fusb302 rebind is recheck-only and Rock-only" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  export CERALIVE_TYPEC_MODE=recheck
+  printf 'raspberrypi,5-model-b\0' >"$root/dt/compatible"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+}
+
+@test "typec policy: fusb302 rebind defers while the port is not source, journaling each reason once" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  printf 'source [sink]\n' >"$root/typec/port0/power_role"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: deferred: port0 power_role=sink, not source"* ]]
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+
+  printf '[source] sink\n' >"$root/typec/port0/power_role"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+}
+
+@test "typec policy: fusb302 rebind defers when the kernel keeps reporting a sink preference" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  printf '[sink] source\n' >"$root/typec/port0/preferred_role"
+  touch "$root/iio/ignore-preferred"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"cannot set Rock source preference"* ]]
+  [[ "$output" == *"INFO: fusb302-reprobe: deferred: port0 source preference not active"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ ! -e "$root/run/reprobe" ]
+}
+
+@test "typec policy: fusb302 rebind leaves a working data path without a partner object alone" {
+  local root="$BATS_TEST_TMPDIR/rock" dev
+  for dev in usb3/3-1 usb4/4-1 usb3/3-1/3-1.2; do
+    typec_rock_reprobe_fixture "$root"
+    mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/$dev"
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"deferred: a USB device is enumerated under fc000000.usb"* ]]
+    [ ! -e "$root/iio/i2c-writes" ]
+    [ ! -e "$root/run/reprobe" ]
+  done
+}
+
+@test "typec policy: host mode with only root hubs (N-0:1.0) is not a working data path" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb10/10-0:1.0"
+  [ -d "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-0:1.0" ]
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"enumerated"* ]]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+}
+
+@test "typec policy: fusb302 rebind only touches an I2C device bound to typec_fusb302" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  mkdir -p "$root/i2c/drivers/tcpci"
+  ln -sfn "$root/i2c/drivers/tcpci" "$root/i2c/devices/4-0022/driver"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: fusb302-reprobe: skipped: 4-0022 is bound to 'tcpci', not typec_fusb302"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = skipped ]
+  run run_typec_rock
+  [[ "$output" != *"fusb302-reprobe"* ]]
+
+  typec_rock_reprobe_fixture "$root"
+  mkdir -p "$root/platform/fc000000.usb"
+  ln -sfn "$root/platform/fc000000.usb" "$root/typec/port0/device"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skipped: port0 is not backed by an I2C device"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+
+  typec_rock_reprobe_fixture "$root"
+  rm "$root/typec/port0/device"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skipped: port0 is not backed by an I2C device"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: a rejected fusb302 unbind never binds and is not retried" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reject-unbind"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: fusb302-reprobe: unbind of 4-0022 did not take"* ]]
+  [ "$(cat "$root/iio/i2c-writes")" = 'unbind 4-0022' ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = failed-unbind ]
+  [ -L "$root/i2c/devices/4-0022/driver" ]
+  run run_typec_rock
+  [ "$(cat "$root/iio/i2c-writes")" = 'unbind 4-0022' ]
+}
+
+@test "typec policy: a bind write that errors but binds is judged by the driver link" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/bind-errors-but-binds" "$root/iio/reprobe-attaches"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022' ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+}
+
+@test "typec policy: an unbound fusb302 gets a bus probe, then one more bind" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  printf '1\n' >"$root/iio/fail-probes"
+  touch "$root/iio/reprobe-attaches"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022\ndrivers_probe 4-0022' ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  [[ "$output" == *"<4>ceralive-typec-policy: WARNING: fusb302-reprobe: 4-0022 not bound after bind — asking the bus to probe it"* ]]
+
+  typec_rock_reprobe_fixture "$root"
+  printf '2\n' >"$root/iio/fail-probes"
+  touch "$root/iio/reprobe-attaches"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022\ndrivers_probe 4-0022\nbind 4-0022' ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+}
+
+@test "typec policy: a failed fusb302 bind is recorded once and later ticks stay quiet without port0" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reject-bind"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/i2c-writes")" = $'unbind 4-0022\nbind 4-0022\ndrivers_probe 4-0022\nbind 4-0022' ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = failed-bind ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: fusb302-reprobe: 4-0022 is still unbound after bind, bus probe and a second bind"* ]]
+  [ ! -e "$root/typec/port0" ]
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$output" = "<5>ceralive-typec-policy: INFO: port0 is absent — no connector writes until it returns" ]
+  for n in 1 2 3; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+  [ "$(grep -c . "$root/iio/i2c-writes")" -eq 4 ]
+
+  mv "$root/iio/port0.unbound" "$root/typec/port0"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: port0 is present again"* ]]
+  [ ! -e "$root/run/port-absent" ]
+}
+
+@test "typec policy: a boot run before the port is registered notes it without later present-again noise" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  mv "$root/typec/port0" "$root/port0.later"
+  export CERALIVE_TYPEC_MODE=normal
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: port0 not registered yet — no connector writes"* ]]
+  [[ "$output" != *"ERROR"* ]]
+  [ ! -e "$root/run/port-absent" ]
+
+  mv "$root/port0.later" "$root/typec/port0"
+  export CERALIVE_TYPEC_MODE=recheck
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"present again"* ]]
+}
+
+@test "typec policy: an unrecordable absent port logs an error with its priority" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_fixture "$root"
+  rm -rf "$root/typec/port0"
+  mkdir -p "$root/run"
+  ln -sfn "$root/missing/dir/port-absent" "$root/run/port-absent"
+  export CERALIVE_TYPEC_MODE=recheck
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: cannot record the absent port0"* ]]
+}
+
+@test "typec policy: a rebound fusb302 whose port0 does not come back is reported" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/port-not-back"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = port-missing ]
+  [[ "$output" == *"<4>ceralive-typec-policy: WARNING: fusb302-reprobe: 4-0022 is bound again but port0 did not come back"* ]]
+}
+
+@test "typec policy: fusb302 rebind never acts without a writable once-per-boot marker" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  ln -sfn "$root/missing/dir/reprobe" "$root/run/reprobe"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: fusb302-reprobe: cannot record the attempt — no rebind"* ]]
+  [ ! -e "$root/iio/i2c-writes" ]
+}
+
+@test "typec policy: a host J11 partner with nothing enumerated gets one role wake, device then host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/wake-enumerates"
+
+  # First look only notes when the partner was seen without a USB device.
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ ! -e "$root/iio/role-writes" ]
+  [ -e "$root/run/wake-since" ]
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ "$(cat "$role")" = host ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: usb-role-wake: port0 is source/host with a partner and no USB device "*"s since the recheck first saw it: role wake 1 (3 fast, 10 per boot), fc000000.usb-role-switch device then host"* ]]
+  [[ "$output" != *"<4>"* && "$output" != *"<3>"* ]]
+  # The Type-C side is never touched.
+  [ ! -e "$root/iio/writes" ]
+  [ ! -e "$root/iio/i2c-writes" ]
+  [ "$(cat "$root/typec/port0/data_role")" = '[host] device' ]
+
+  # The device that enumerates is reported once; later ticks stay quiet.
+  run run_typec_rock
+  [[ "$output" == *"INFO: usb-role-wake: a USB device enumerated on port0 after role wake 1"* ]]
+  run run_typec_rock
+  [[ "$output" != *"usb-role-wake"* ]]
+  [ "$(wc -l <"$root/iio/role-writes")" -eq 2 ]
+}
+
+@test "typec policy: after three fast wakes an attach gets slow ones, up to the per-boot cap" {
+  local root="$BATS_TEST_TMPDIR/rock" n slow=0 limit=0
+  typec_rock_wake_fixture "$root"
+  for n in 1 2 3 4 5 6 7; do
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"one every 300s from now, up to 10 per boot"* ]] || slow=$((slow + 1))
+  done
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 3 ]
+  [ "$(grep -c '^host$' "$root/iio/role-writes")" -eq 3 ]
+  [ "$slow" -eq 1 ]
+
+  # Once the slow spacing has passed (zero here), wakes go on to the boot cap.
+  export CERALIVE_TYPEC_WAKE_SLOW_SPACING=0
+  for n in 1 2 3 4 5 6 7 8 9; do
+    run run_typec_rock
+    [[ "$output" != *"role wake limit of 10 per boot reached — none more this boot"* ]] || limit=$((limit + 1))
+  done
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 10 ]
+  [ "$limit" -eq 1 ]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+}
+
+@test "typec policy: a replug re-arms the role wakes up to the per-boot cap" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_MAX=2 CERALIVE_TYPEC_WAKE_BOOT_MAX=3
+  for n in 1 2 3 4; do run run_typec_rock; done
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 2 ]
+
+  rm -rf "$root/typec/port0-partner"      # unplugged: the next attach is new
+  run run_typec_rock
+  [ ! -e "$root/run/wake-count" ]
+  [ "$(cat "$root/run/wake-boot")" = 2 ]
+  mkdir -p "$root/typec/port0-partner"
+  run run_typec_rock                      # noted
+  run run_typec_rock                      # wake 3 of the boot
+  [[ "$output" == *"role wake 1 (2 fast, 3 per boot), fc000000.usb-role-switch device then host"* ]]
+  run run_typec_rock
+  [[ "$output" == *"INFO: usb-role-wake: role wake limit of 3 per boot reached — none more this boot"* ]]
+  run run_typec_rock
+  [[ "$output" != *"usb-role-wake"* ]]
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 3 ]
+}
+
+@test "typec policy: role wakes wait out the settle time and their spacing" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_SETTLE=300
+  for n in 1 2 3; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ ! -e "$root/iio/role-writes" ]
+
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_SPACING=300
+  for n in 1 2 3 4; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+}
+
+@test "typec policy: a USB device that leaves J11 gets the longer settle before any role wake" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_LOST_SETTLE=300
+  mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-1"
+  run run_typec_rock
+  [ -e "$root/run/wake-seen" ]
+  rm -rf "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb3/3-1"   # the modem restarts
+  for n in 1 2 3; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ ! -e "$root/iio/role-writes" ]
+
+  # With the longer settle spent, the wake says why it ran.
+  export CERALIVE_TYPEC_WAKE_LOST_SETTLE=0
+  run run_typec_rock
+  [[ "$output" == *"no USB device "*"s since its USB device left: role wake 1 (3 fast, 10 per boot)"* ]]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+}
+
+@test "typec policy: role wakes need a partner at source/host, the role switch at host and nothing enumerated" {
+  local root="$BATS_TEST_TMPDIR/rock" n case
+  for case in enumerated sink-power device-data role-device role-none no-partner; do
+    typec_rock_wake_fixture "$root"
+    local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+    case "$case" in
+      enumerated) mkdir -p "$root/otg/fc000000.usb/xhci-hcd.3.auto/usb4/4-1" ;;
+      sink-power) printf 'source [sink]\n' >"$root/typec/port0/power_role"; touch "$root/run/corrected" "$root/run/failed" ;;
+      device-data) printf 'host [device]\n' >"$root/typec/port0/data_role" ;;
+      role-device) printf 'device\n' >"$role" ;;
+      role-none) printf 'none\n' >"$role" ;;
+      no-partner) rm -rf "$root/typec/port0-partner" ;;
+    esac
+    for n in 1 2 3; do
+      run run_typec_rock
+      [ "$status" -eq 0 ]
+      [[ "$output" != *"usb-role-wake"* ]]
+    done
+    [ ! -e "$root/iio/role-writes" ] || { echo "case $case wrote the role" >&2; false; }
+  done
+}
+
+@test "typec policy: role wakes are recheck-only, Rock-only and need confirmed back power" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_MODE=normal
+  for n in 1 2 3; do run run_typec_rock; [ "$status" -eq 0 ]; done
+  [ ! -e "$root/iio/role-writes" ]
+  export CERALIVE_TYPEC_MODE=recheck
+  typec_rock_wake_fixture "$root"
+  printf '3\n' >"$root/iio/iio:device7/in_voltage6_raw"
+  for n in 1 2 3; do run run_typec_rock; done
+  [ ! -e "$root/iio/role-writes" ]
+  typec_rock_wake_fixture "$root"
+  printf 'radxa,rock-5b\0rockchip,rk3588\0' >"$root/dt/compatible"
+  for n in 1 2 3; do run run_typec_rock; done
+  [ ! -e "$root/iio/role-writes" ]
+}
+
+@test "typec policy: a refused host write is retried once, logged at error and restored on a later tick" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/reject-role-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost\nhost' ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch refused host twice — J11 may stay in device role until a later tick restores it"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  # Still refused: the next tick tries host again, quietly, and never device.
+  run run_typec_rock
+  [[ "$output" != *"usb-role-wake"* ]]
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 1 ]
+
+  rm -f "$root/iio/reject-role-host"
+  run run_typec_rock
+  [[ "$output" == *"INFO: usb-role-wake: fc000000.usb-role-switch is host again"* ]]
+  [ "$(cat "$role")" = host ]
+  [ ! -e "$root/run/wake-restore" ]
+  [ "$(grep -c '^device$' "$root/iio/role-writes")" -eq 1 ]
+}
+
+@test "typec policy: a role read-back that lags the host write is waited for, not reported" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_READBACK=5
+  printf '3\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ "$(cat "$root/iio/role-lag")" = 0 ]
+  [[ "$output" != *"<3>"* && "$output" != *"<4>"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+
+  # Without the wait the same lag would read as a failed host write.
+  typec_rock_wake_fixture "$root"
+  printf '3\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 0s after the host write"* ]]
+}
+
+@test "typec policy: a wake killed while the role is device is put back to host on the next tick" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/kill-in-gap"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 143 ]
+  [ "$(cat "$role")" = device ]
+  [ -e "$root/run/wake-restore" ]
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"INFO: usb-role-wake: fc000000.usb-role-switch is host again"* ]]
+  [ "$(cat "$role")" = host ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a missing role switch is reported once and never written" {
+  local root="$BATS_TEST_TMPDIR/rock" n
+  typec_rock_wake_fixture "$root"
+  rm -rf "$root/otg/fc000000.usb/usb_role"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<5>ceralive-typec-policy: INFO: usb-role-wake: port0 is source/host with no USB device, but fc000000.usb has no readable role switch — no role wake"* ]]
+  for n in 1 2 3; do
+    run run_typec_rock
+    [[ "$output" != *"usb-role-wake"* ]]
+  done
+  [ ! -e "$root/iio/role-writes" ]
+}
+
+@test "typec policy: role wake timings reject octal-looking values and a gap that outlasts the unit" {
+  local root="$BATS_TEST_TMPDIR/rock" bad
+  for bad in CERALIVE_TYPEC_WAKE_SETTLE=08 CERALIVE_TYPEC_WAKE_SPACING=-1 CERALIVE_TYPEC_WAKE_MAX=x \
+      CERALIVE_TYPEC_WAKE_SLOW_SPACING=09 CERALIVE_TYPEC_WAKE_GAP=60 CERALIVE_TYPEC_WAKE_GAP=01 \
+      CERALIVE_TYPEC_WAKE_READBACK=11 CERALIVE_TYPEC_WAKE_READBACK=00 \
+      CERALIVE_TYPEC_WAKE_SETTLE=1000000 CERALIVE_TYPEC_WAKE_BOOT_MAX=18446744073709551617; do
+    typec_rock_wake_fixture "$root"
+    export "${bad?}"
+    run run_typec_rock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"CERALIVE_TYPEC_WAKE_"* ]]
+    [ ! -e "$root/iio/role-writes" ]
+    unset "${bad%%=*}"
+  done
+}
+
+@test "typec policy: a Type-C role change or a new attach during the gap is never overwritten with host" {
+  local root="$BATS_TEST_TMPDIR/rock" flag
+  for flag in data-device-on-device reattach-on-device; do
+    typec_rock_wake_fixture "$root"
+    touch "$root/iio/$flag"
+    run run_typec_rock
+    run run_typec_rock
+    [ "$status" -eq 0 ]
+    [ "$(cat "$root/iio/role-writes")" = device ]
+    [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step"*"left to the Type-C driver"* ]]
+    [ ! -e "$root/run/wake-restore" ]
+  done
+}
+
+@test "typec policy: a Type-C change before the host retry stops the retry" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/reject-role-host" "$root/iio/data-device-on-host-reject"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed before the host retry — left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a kill after a queued device request still ends at host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  local role="$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role"
+  touch "$root/iio/role-queued" "$root/iio/kill-after-device-queued"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 143 ]
+  [ "$(cat "$role")" = host ]                       # the device request is still queued
+  [ "$(cat "$root/iio/role-pending")" = device ]
+  [ -e "$root/run/wake-restore" ]
+
+  # Next tick: host still reads back (stale), yet the wake writes host, which
+  # replaces the queued device request (dwc3 applies the last one).
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ ! -e "$root/run/wake-restore" ]
+  [ "$(cat "$root/iio/role-pending")" = host ]
+  cp "$root/iio/role-pending" "$role"               # the worker runs
+  [ "$(cat "$role")" = host ]
+}
+
+@test "typec policy: a long settle poll never stretches the host read-back" {
+  local root="$BATS_TEST_TMPDIR/rock" start
+  typec_rock_wake_fixture "$root"
+  export CERALIVE_TYPEC_WAKE_READBACK=1 CERALIVE_TYPEC_POLL=60
+  printf '100\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  start=$SECONDS
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  (( SECONDS - start < 10 ))
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 1s after the host write"* ]]
+}
+
+@test "typec policy: a data-role swap published right after the host write gets the role back" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/data-device-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost\ndevice' ]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = device ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed right after the host write — role set to device, left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: no partner right after the host write writes nothing, so a replug in progress keeps host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/detach-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed right after the host write — nothing written, left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a marker left by a timed-out read-back hands the role back once Type-C swapped" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  printf '100\n' >"$root/iio/role-lag-on-host"
+  run run_typec_rock
+  run run_typec_rock
+  [[ "$output" == *"ERROR: usb-role-wake: fc000000.usb-role-switch reads 'device' 0s after the host write"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  # tcpm publishes a data-role swap; the queued host must not stay.
+  printf 'host [device]\n' >"$root/typec/port0/data_role"
+  rm -f "$root/iio/role-lag"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost\ndevice' ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed since the unfinished role wake — role set to device, left to the Type-C driver"* ]]
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: two refused host writes keep the restore marker even when host still reads back" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/role-queued" "$root/iio/reject-role-host"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-pending")" = device ]          # still queued
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: usb-role-wake: fc000000.usb-role-switch refused host twice"* ]]
+  [ -e "$root/run/wake-restore" ]
+
+  rm -f "$root/iio/reject-role-host"
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-pending")" = host ]            # replaces the queued device
+  [ ! -e "$root/run/wake-restore" ]
+}
+
+@test "typec policy: a refused device write leaves the role at host" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/reject-role-device"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = device ]
+  [[ "$output" == *"<4>ceralive-typec-policy: WARNING: usb-role-wake: fc000000.usb-role-switch device write was rejected — role left at host"* ]]
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = host ]
+}
+
+@test "typec policy: a partner leaving during the device step leaves the role to Type-C" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  touch "$root/iio/detach-on-device"
+  run run_typec_rock
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$root/iio/role-writes")" = device ]
+  [[ "$output" == *"WARNING: usb-role-wake: port0 changed during the device step (partner new or gone, power_role=source, data_role=host, fc000000.usb-role-switch=device) — left to the Type-C driver"* ]]
+  # dwc3 reads none back as device; the wake must not write host over it.
+  [ "$(cat "$root/otg/fc000000.usb/usb_role/fc000000.usb-role-switch/role")" = device ]
+  # The detach starts a new attach on the next tick.
+  run run_typec_rock
+  [ ! -e "$root/run/wake-count" ]
+  [ "$(cat "$root/run/wake-boot")" = 1 ]
+}
+
+@test "typec policy: a cold boot's early rebind that finds the partner is followed by a role wake" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_wake_fixture "$root"
+  rm -rf "$root/typec/port0-partner"
+  touch "$root/iio/reprobe-attaches" "$root/iio/wake-enumerates"
+
+  run run_typec_rock                      # early rebind: partner found
+  [[ "$output" == *"early: partner found after rebinding 4-0022: power_role=source data_role=host"* ]]
+  [ ! -e "$root/iio/role-writes" ]
+  run run_typec_rock                      # host, nothing on the bus: noted
+  [ ! -e "$root/iio/role-writes" ]
+  run run_typec_rock                      # still nothing: one wake
+  [ "$(cat "$root/iio/role-writes")" = $'device\nhost' ]
+  run run_typec_rock
+  [[ "$output" == *"a USB device enumerated on port0 after role wake 1"* ]]
+  [ "$(grep -c '^unbind' "$root/iio/i2c-writes")" -eq 1 ]
   [ ! -e "$root/iio/writes" ]
 }
 
@@ -2110,6 +3856,20 @@ SH
   grep -Fxq 'AccuracySec=1s' "$timer"
   grep -Fxq 'Unit=ceralive-typec-recheck.service' "$timer"
   grep -Fxq 'WantedBy=timers.target' "$timer"
+}
+
+@test "typec policy: the first recheck tick waits for a pending boot run instead of racing it for the lock" {
+  local service="$PIPELINE_DIR/mkosi/runtime/ceralive-typec-recheck.service"
+  local policy="$PIPELINE_DIR/mkosi/runtime/ceralive-typec-policy.service"
+  # Ordering only, in the [Unit] section: the recheck never pulls the boot run in.
+  [ "$(sed -n '/^\[Unit\]/,/^\[/p' "$service" | grep -Exc '^After=ceralive-typec-policy\.service$')" -eq 1 ]
+  run grep -Eq '^(Requires|Requisite|BindsTo|Wants|PartOf)=.*ceralive-typec-policy' "$service"
+  [ "$status" -ne 0 ]
+  # The reverse edge would be a cycle, and the boot run must not wait for a tick.
+  run grep -Eq '^(After|Wants|Requires)=.*ceralive-typec-recheck' "$policy"
+  [ "$status" -ne 0 ]
+  run grep -Eq '^Before=.*ceralive-typec-recheck' "$service"
+  [ "$status" -ne 0 ]
 }
 
 @test "typec policy: udev add events hand off to one systemd service without RUN or change recursion" {
@@ -2179,7 +3939,7 @@ SH
   local outside="$BATS_TEST_TMPDIR/outside-rock"
   grep -Fq 'rock_back_power_correction() {' "$script"
   awk '
-    /^rock_back_power_correction\(\) \{/ { inside=1 }
+    /^(rock_back_power_correction|rock_sink_first_reset|rock_usb_role_wake|wake_hand_back)\(\) \{/ { inside=1 }
     !inside { print }
     inside && /^}/ { inside=0 }
   ' "$script" >"$outside"
@@ -2189,6 +3949,45 @@ SH
   [ "$status" -ne 0 ]
   run grep -E '>.*(port_type|preferred_role)' "$outside"
   [ "$status" -ne 0 ]
+  # The sink-first reset ends a cycle's settle wait and runs nowhere else.
+  [ "$(grep -c 'rock_sink_first_reset "' "$script")" -eq 1 ]
+  [ "$(grep -c 'rock_settle "' "$script")" -eq 1 ]
+  # Driver rebinds live only in the reprobe, which only the Rock function calls.
+  awk '
+    /^rock_fusb302_reprobe\(\) \{/ { inside=1 }
+    !inside { print }
+    inside && /^}/ { inside=0 }
+  ' "$script" >"$outside"
+  run grep -E '>.*(unbind|bind)\}?"' "$outside"
+  [ "$status" -ne 0 ]
+  # The rebind has exactly three callers: the Rock correction (early and late
+  # rebind) and the re-arm, which only the Rock correction calls.
+  [ "$(grep -c 'rock_fusb302_reprobe "' "$script")" -eq 3 ]
+  [ "$(grep -c 'rock_reprobe_rearm "' "$script")" -eq 1 ]
+  # Role-switch writes live only in the role wake and its hand-back, which only
+  # the wake and its yield call; the Rock correction calls the wake, only from
+  # the recheck.
+  awk '
+    /^(rock_usb_role_wake|wake_hand_back)\(\) \{/ { inside=1 }
+    !inside { print }
+    inside && /^}/ { inside=0 }
+  ' "$script" >"$outside"
+  run grep -E '>"\$\{USB_ROLE_FILE\}"' "$outside"
+  [ "$status" -ne 0 ]
+  [ "$(grep -c 'rock_usb_role_wake$' "$script")" -eq 1 ]
+  [ "$(grep -c 'wake_yield "' "$script")" -eq 2 ]
+  [ "$(grep -c 'wake_hand_back "' "$script")" -eq 2 ]
+  body() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" { inside=1 } inside { print } inside && /^}/ { inside=0 }' "$script"; }
+  body rock_back_power_correction | grep -Fxq '      rock_fusb302_reprobe "${last}" "${now}"'
+  body rock_settle | grep -Fq 'rock_sink_first_reset "$3"'
+  body rock_back_power_correction | grep -Fq 'rock_settle "$header"'
+  body rock_back_power_correction | grep -Fxq '      rock_fusb302_reprobe "${last}" "${now}" early'
+  body rock_back_power_correction | grep -Fq 'rock_reprobe_rearm "${last}" "${now}"'
+  body rock_reprobe_rearm | grep -Fq 'rock_fusb302_reprobe "${last}" "${now}" "$((count + 1))/${REARM_MAX}"'
+  body rock_back_power_correction | grep -Fxq '    [[ "${MODE}" != recheck ]] || rock_usb_role_wake'
+  [ "$(body rock_usb_role_wake | grep -c 'wake_yield "')" -eq 2 ]
+  body wake_yield | grep -Fq 'wake_hand_back "right after the host write"'
+  body rock_usb_role_wake | grep -Fq 'wake_hand_back "since the unfinished role wake"'
 }
 
 @test "typec policy: absent partner and unsettled role attributes are bounded clean no-ops" {
@@ -2210,7 +4009,10 @@ SH
     bash "$PIPELINE_DIR/mkosi/runtime/ceralive-typec-policy.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"nothing to inspect"* ]]
-  grep -Fq 'deadline=$((SECONDS + WAIT_SECONDS))' "$PIPELINE_DIR/mkosi/runtime/ceralive-typec-policy.sh"
+  grep -Fq 'deadline=$((MONO_NOW + WAIT_SECONDS))' "$PIPELINE_DIR/mkosi/runtime/ceralive-typec-policy.sh"
+  # Every wait counts time since boot: no deadline on the wall-clock SECONDS.
+  run grep -E 'deadline.*[^_A-Z]SECONDS|[^_A-Z]SECONDS *(<|>)' "$PIPELINE_DIR/mkosi/runtime/ceralive-typec-policy.sh"
+  [ "$status" -ne 0 ]
 }
 
 @test "typec policy: missing runtime source fails the build before anything is installed" {
@@ -3111,6 +4913,20 @@ SH
 #     no hardware, UNIT scope.
 # ===========================================================================
 
+@test "fan kickstart: journal cap keeps untagged diagnostics and failed sysfs opens" {
+  local err_target="$BATS_TEST_TMPDIR/missing/cur_state"
+  local script
+  script="$(FANKICK_SCRIPT)"
+  grep -Fxq 'LogLevelMax=notice' "${script%.sh}.service"
+  grep -Fxq 'SyslogLevel=notice' "${script%.sh}.service"
+  run env LC_ALL=C bash -c '
+    eval "$(sed -n "/^warn()/p; /^write_attr() {/,/^}/p" "$1")"
+    write_attr "$2" 1
+  ' _ "$script" "$err_target"
+  [ "$status" -ne 0 ]
+  [[ "$output" == '<4>ceralive-fan-kickstart: WARNING:'*"cur_state"*'No such file or directory' ]]
+}
+
 @test "fan kickstart: the monitor script + unit are installed and enabled" {
   local unit_dir="$BATS_TEST_TMPDIR/fk-units"
   local sbin_dir="$BATS_TEST_TMPDIR/fk-sbin"
@@ -3149,12 +4965,12 @@ SH
     FANKICK_GOVERNOR_STATES=1 FANKICK_TIMELINE="$timeline"
   [ "$status" -eq 0 ]
 
-  [[ "$output" == *"nudging to state 6"* ]]
+  [[ "$output" == *"<6>ceralive-fan-kickstart: cooling_device6: governor moved it 0 -> 1"*"nudging to state 6"* ]]
   [[ "$output" == *"max_state"* ]]
   # It kicked: max_state was actually observed on the device mid-run.
   grep -qx '6' "$timeline"
   # It restored: the governor's own commanded state is what is left behind.
-  [[ "$output" == *"state 1 handed back"* ]]
+  [[ "$output" == *"<6>ceralive-fan-kickstart: cooling_device6: nudge over, governor's own state 1 handed back"* ]]
   [ "$(fankick_attr "$sysfs/cooling_device6/cur_state")" = "1" ]
   # The decoy CPUFreq cooling device was never touched.
   [ "$(fankick_attr "$sysfs/cooling_device2/cur_state")" = "0" ]
@@ -3251,7 +5067,7 @@ SH
   [[ "$out" == *"currently state 0"* ]]
   grep -qx '6' "$timeline"
   [[ "$out" == *"nudging to state 6"* ]]
-  [[ "$out" == *"re-asserted state 4"* ]]
+  [[ "$out" == *"<5>ceralive-fan-kickstart: cooling_device6: governor re-asserted state 4"* ]]
   [[ "$out" != *"state 1 handed back"* ]]
   [ "$(fankick_attr "$attr")" = "4" ]
 }
@@ -3535,12 +5351,53 @@ PW_RUNTIME_DIR() { printf '%s' "${PW_RUNTIME_SRC:-$PIPELINE_DIR/mkosi/runtime}/p
   [ "$(stat -c %a "$helper")" = 755 ]
   [ "$(stat -c %u "$helper")" = "$EUID" ]
   cmp "$PIPELINE_DIR/mkosi/runtime/ceralive-audio-reprobe.sh" "$helper"
+  local watcher="$root/usr/libexec/ceralive/ceralive-hdmirx-audio-watch"
+  [ "$(stat -c %a "$watcher")" = 755 ]
+  cmp "$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py" "$watcher"
+  cmp "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.service" \
+    "$root/etc/systemd/system/ceralive-hdmirx-audio-watch.service"
+  cmp "$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf" \
+    "$root/etc/tmpfiles.d/ceralive-hdmirx-audio-watch.conf"
 
   run cat "$root/calls"
   [ "$status" -eq 0 ]
   [[ "$output" == *"enable pipewire.socket"* ]]
   [[ "$output" == *"enable pipewire.service"* ]]
   [[ "$output" == *"enable wireplumber.service"* ]]
+  [[ "$output" == *"enable ceralive-hdmirx-audio-watch.service"* ]]
+}
+
+@test "pipewire: the HDMI-RX audio watcher runs after WirePlumber and the EDID writer, as root, and calls only the card helper" {
+  local unit; unit="$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.service"
+  grep -qx 'After=wireplumber.service ceralive-hdmirx-edid.service' "$unit"
+  grep -qx 'ExecStart=/usr/bin/python3 -I /usr/libexec/ceralive/ceralive-hdmirx-audio-watch' "$unit"
+  grep -qx 'Restart=on-failure' "$unit"
+  grep -qx 'WantedBy=multi-user.target' "$unit"
+  # Root without capabilities, read-only system, writes only the helper's stamp dir.
+  grep -qx 'CapabilityBoundingSet=' "$unit"
+  grep -qx 'ProtectSystem=strict' "$unit"
+  grep -qx 'ReadWritePaths=/run/ceralive' "$unit"
+  # The namespace needs /run/ceralive at start: tmpfiles creates it at boot, and
+  # no ExecStartPre tries (it would run after the failed namespace setup).
+  local tmpf="$(PW_RUNTIME_DIR)/ceralive-hdmirx-audio-watch.tmpfiles.conf"
+  grep -qx 'd /run/ceralive 0755 root root -' "$tmpf"
+  # Boot creates it traversable. Unprivileged readers of the attention status
+  # still never depend on it: tests/attention.test.sh keeps that status outside.
+  run grep -E '^d /run/ceralive 07[0-4][0-4] ' "$tmpf"
+  [ "$status" -ne 0 ]
+  grep -qx 'After=systemd-tmpfiles-setup.service' "$unit"
+  run grep -E '^ExecStartPre=' "$unit"
+  [ "$status" -ne 0 ]
+  grep -qx 'DevicePolicy=closed' "$unit"
+  grep -qx 'DeviceAllow=char-video4linux r' "$unit"
+  grep -qx 'SupplementaryGroups=pipewire' "$unit"
+  run grep -E '^(User|DynamicUser)=' "$unit"
+  [ "$status" -ne 0 ]
+  local watcher="$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py"
+  grep -q '"/usr/libexec/ceralive/ceralive-audio-reprobe"' "$watcher"
+  # It never sends udev events or controls units itself.
+  run grep -nE 'udevadm|systemctl' "$watcher"
+  [ "$status" -ne 0 ]
 }
 
 @test "pipewire: the daemon runs as a DEDICATED non-root system user, created fail-closed" {
@@ -4001,6 +5858,24 @@ CONF
   [ "$status" -ne 0 ]
   [[ "$output" == *"pipewire artifact not found"* ]]
   [ ! -e "$root/etc/systemd/system/pipewire.service" ]
+
+  # Every pipewire artifact present, but either audio runtime script missing:
+  # still refused before the system user or any unit exists.
+  local script full="$BATS_TEST_TMPDIR/pw-noscript-src"
+  for script in ceralive-audio-reprobe.sh ceralive-hdmirx-audio-watch.py; do
+    rm -rf "$full"; mkdir -p "$full"
+    cp -r "$(PW_RUNTIME_DIR)" "$full/pipewire"
+    cp "$PIPELINE_DIR/mkosi/runtime/ceralive-audio-reprobe.sh" \
+      "$PIPELINE_DIR/mkosi/runtime/ceralive-hdmirx-audio-watch.py" "$full/"
+    rm "$full/$script"
+    : >"$root/calls"
+    PW_RUNTIME_SRC="$full" run pw_run "$root"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"audio runtime script not found"*"$script"* ]]
+    [ ! -e "$root/etc/systemd/system/pipewire.service" ]
+    run grep -c '^useradd ' "$root/calls"
+    [ "$output" = 0 ]
+  done
 }
 
 @test "pipewire: the WirePlumber fragment LANDS in the rootfs, at the one path and only once" {
@@ -4346,4 +6221,94 @@ CONF
   [[ "$output" == *"<5>ceralive-set-hostname: the registration deferral ended; no publishable LAN address"* ]]
   [[ "$output" != *"no longer registering"* ]]
   [ ! -e "$root/run/registering-since" ]
+}
+
+@test "hostname: TLS owns nginx refresh without unconditional nginx jobs" {
+  local unit root payload
+  unit="$(extract_hostname_unit)"
+  run ! grep -E '^ExecStartPost=.*nginx\.service' <<<"$unit"
+  grep -Fxq 'Requires=ceralive-tls-firstboot.service' "$PIPELINE_DIR/mkosi/runtime/ceralive-tls-nginx.dropin.conf"
+  grep -Fxq 'After=ceralive-tls-firstboot.service' "$PIPELINE_DIR/mkosi/runtime/ceralive-tls-nginx.dropin.conf"
+  grep -Fq '"${src}/ceralive-tls-nginx.dropin.conf" /etc/systemd/system/nginx.service.d/10-ceralive-tls.conf' "$PIPELINE_DIR/mkosi/customize/postinst.d/tls-ssh.sh"
+  root="$BATS_TEST_TMPDIR/no-direct-nginx"
+  make_hostname_fixture "$root"
+  # Run the actual boot commands. An explicit nginx job is forbidden regardless
+  # of whether nginx is loaded, masked, missing, or deliberately stopped.
+  while IFS= read -r payload; do
+    run bash -c "${payload//\/usr\/bin\/systemctl/$root\/bin\/systemctl}"
+    [ "$status" -eq 0 ]
+  done < <(sed -n 's/^ExecStartPost=//p' <<<"$unit")
+  run ! grep -Fq 'nginx.service' "$root/calls"
+  run ! grep -E '^ExecStartPost=.*restart .*ceralive-(healthcheck|mark-good)\.service' <<<"$unit"
+}
+
+@test "hostname: reconciliation restarts only an activating health assessment" {
+  local state root
+  for state in activating active failed inactive; do
+    root="$BATS_TEST_TMPDIR/health-$state"
+    make_hostname_fixture "$root"
+    run env HOSTNAME_CALLS="$root/calls" HOSTNAME_HEALTH_ACTIVE_STATE="$state" \
+      bash -c 'SYSTEMCTL_BIN="$1"; eval "$3"; eval "$2"; restart_identity_consumers' \
+      bash "$root/bin/systemctl" "$(sed -n '/^restart_identity_consumers() {/,/^}/p' "$root/ceralive-set-hostname")" "$(sed -n '/^CONSUMER_UNITS=(/,/^)/p' "$root/ceralive-set-hostname")"
+    [ "$status" -eq 0 ]
+    [ "$(head -n 1 "$root/calls")" = 'systemctl --no-block restart ceralive-tls-firstboot.service ceralive-hawkbit-provision.service' ]
+    if [[ "$state" = activating ]]; then
+      grep -Fxq 'systemctl --no-block restart ceralive-healthcheck.service' "$root/calls"
+    else
+      grep -Fxq 'systemctl --no-block start ceralive-healthcheck.service' "$root/calls"
+      run ! grep -Fq 'restart ceralive-healthcheck.service' "$root/calls"
+    fi
+    grep -Fxq 'systemctl --no-block start ceralive-mark-good.service' "$root/calls"
+    run ! grep -Fq 'nginx.service' "$root/calls"
+    run ! grep -Fq 'restart ceralive-mark-good.service' "$root/calls"
+  done
+}
+
+@test "hostname: retry budget and boot health dependency isolation" {
+  local unit
+  unit="$(extract_hostname_unit)"
+  [[ "$unit" == *'StartLimitIntervalSec=120'* ]]
+  [[ "$unit" == *'StartLimitBurst=6'* ]]
+  [[ "$unit" == *'RestartSec=10'* ]]
+  grep -Fxq 'Wants=ceralive-mark-good.service' "$PIPELINE_DIR/mkosi/runtime/ceralive-slot-sync.service"
+  grep -Fxq 'After=ceralive-mark-good.service' "$PIPELINE_DIR/mkosi/runtime/ceralive-slot-sync.service"
+  run ! grep -E '^(Requires|Requisite|BindsTo|PartOf)=' "$PIPELINE_DIR/mkosi/runtime/ceralive-slot-sync.service"
+}
+
+@test "slot-sync: admission checks active mark-good without stop coupling" {
+  local root payload state
+  root="$BATS_TEST_TMPDIR/admission"
+  mkdir -p "$root"
+  payload="$(sed -n 's|^ExecCondition=/usr/bin/systemctl ||p' "$PIPELINE_DIR/mkosi/runtime/ceralive-slot-sync.service")"
+  [ "$payload" = 'is-active --quiet ceralive-mark-good.service' ]
+  printf '#!/bin/sh\nexit "$MARK_GOOD_STATUS"\n' >"$root/systemctl"
+  chmod +x "$root/systemctl"
+  for state in 0 3; do
+    run env MARK_GOOD_STATUS="$state" bash -c '"$1" $2' bash "$root/systemctl" "$payload"
+    [ "$status" -eq "$state" ]
+  done
+}
+
+@test "typec policy: a failed fusb302 sysfs write is logged with its error at warning" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/reject-unbind" "$root/iio/write-error-text"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<4>ceralive-typec-policy: WARNING: fusb302-reprobe: unbind write for 4-0022 failed: printf: write error: Permission denied"* ]]
+  # The link-based outcome check still decides what happened.
+  [[ "$output" == *"<3>ceralive-typec-policy: ERROR: fusb302-reprobe: unbind of 4-0022 did not take"* ]]
+  [ ! -e "$root/run/reprobe-write.err" ]
+}
+
+@test "typec policy: a bind write that errors but binds still logs the write failure" {
+  local root="$BATS_TEST_TMPDIR/rock"
+  typec_rock_reprobe_fixture "$root"
+  touch "$root/iio/bind-errors-but-binds" "$root/iio/reprobe-attaches"
+
+  run run_typec_rock
+  [ "$status" -eq 0 ]
+  [ "$(cut -d' ' -f1 "$root/run/reprobe")" = recovered ]
+  [[ "$output" == *"<4>ceralive-typec-policy: WARNING: fusb302-reprobe: bind write for 4-0022 failed (exit status 1, no error text)"* ]]
 }

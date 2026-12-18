@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import email.utils
 import hashlib
 import json
 import pathlib
@@ -10,7 +11,7 @@ class LockError(Exception):
     pass
 
 
-def installed_packages(status: pathlib.Path) -> list[dict[str, str]]:
+def installed_packages(status: pathlib.Path, include_source: bool = False) -> list[dict]:
     packages = []
     for paragraph in status.read_text().split("\n\n"):
         fields = {}
@@ -19,13 +20,18 @@ def installed_packages(status: pathlib.Path) -> list[dict[str, str]]:
                 name, value = line.split(": ", 1)
                 fields[name] = value
         if fields.get("Status", "").endswith(" ok installed"):
-            packages.append(
-                {
-                    "name": fields["Package"],
-                    "version": fields["Version"],
-                    "arch": fields["Architecture"],
-                }
-            )
+            identity = {"name": fields["Package"], "version": fields["Version"],
+                        "arch": fields["Architecture"]}
+            if include_source:
+                # Debian binary control defaults Source to the binary name and
+                # its version unless an explicit source version is present.
+                source = fields.get("Source", identity["name"])
+                match = re.fullmatch(r"([^\s]+)(?: \(([^\s]+)\))?", source)
+                if not match:
+                    raise LockError(f"invalid Source field for {identity['name']}: {source}")
+                identity["debian_source"] = {"name": match[1],
+                                             "version": match[2] or identity["version"]}
+            packages.append(identity)
     if not packages:
         raise LockError(f"no installed packages in {status}")
     return packages
@@ -43,7 +49,7 @@ def merge(
     measurement_candidate: bool = False,
 ) -> None:
     receipts: dict[tuple[str, str, str], dict[str, str]] = {}
-    dates: dict[str, str] = {}
+    layer_dates: dict[str, dict[str, set[str]]] = {}
     receipt_dirs = (root / "usr/lib/ceralive/build-lock", staging / "packages-lock")
     for directory in receipt_dirs:
         if not directory.is_dir():
@@ -67,16 +73,40 @@ def merge(
         for file in sorted(directory.glob("*.dates")):
             for line in file.read_text().splitlines():
                 suite, date = line.split("\t", 1)
-                dates[suite] = date
+                layer_dates.setdefault(file.stem, {}).setdefault(suite, set()).add(date)
 
-    if not dates:
+    # A layer can read several copies of one suite's index (its own apt lists
+    # and mkosi's metadata cache), and layers run minutes apart, so one suite
+    # can carry several Release dates. Keep all of them per layer, and report
+    # the newest per suite as the overall archive state.
+    if not layer_dates:
         raise LockError("no authenticated Debian Release dates were captured")
+    parsed: dict[str, float] = {}
+    for suites in layer_dates.values():
+        for suite_dates in suites.values():
+            for date in suite_dates:
+                try:
+                    parsed[date] = email.utils.parsedate_to_datetime(date).timestamp()
+                except (TypeError, ValueError) as exc:
+                    raise LockError(f"unparseable Release date {date!r}") from exc
+    dates: dict[str, str] = {}
+    by_layer: dict[str, dict[str, list[str]]] = {}
+    for layer, suites in sorted(layer_dates.items()):
+        by_layer[layer] = {}
+        for suite, suite_dates in sorted(suites.items()):
+            ordered = sorted(suite_dates, key=lambda date: (parsed[date], date))
+            by_layer[layer][suite] = ordered
+            if suite not in dates or parsed[ordered[-1]] > parsed[dates[suite]]:
+                dates[suite] = ordered[-1]
     if not epoch.isdecimal():
         raise LockError("invalid SOURCE_DATE_EPOCH")
 
+    marker = root / "usr/lib/ceralive/build-lock/debian-snapshot.json"
+    snapshot = json.loads(marker.read_text()) if marker.is_file() else None
     packages = []
     candidate_count = 0
-    for identity in installed_packages(root / "var/lib/dpkg/status"):
+    for identity in installed_packages(root / "var/lib/dpkg/status", bool(snapshot)):
+        source = identity.pop("debian_source", None)
         key = (identity["name"], identity["version"], identity["arch"])
         receipt = receipts.get(key)
         if identity["name"].startswith("linux-image-") and receipt:
@@ -145,6 +175,10 @@ def merge(
             if receipt is None:
                 raise LockError(f"unaccounted installed package {key}: no apt/fetch/generated SHA-256 receipt")
             packages.append(receipt)
+        if source:
+            packages[-1] = {**packages[-1], "debian_source": source}
+
+    snapshot_metadata = {"debian_snapshot": snapshot} if snapshot else {}
 
     if measurement_candidate and candidate_count != 1:
         raise LockError("measurement requires exactly one installed candidate kernel")
@@ -153,7 +187,9 @@ def merge(
     temp.write_text(
         json.dumps(
             {
+                **snapshot_metadata,
                 "debian_release_dates": dates,
+                "debian_release_dates_by_layer": by_layer,
                 "built_at": built_at,
                 "source_date_epoch": int(epoch),
                 "packages": sorted(packages, key=lambda row: (row["name"], row["arch"])),

@@ -679,18 +679,19 @@ Expected first-boot sequence:
    At the console, `recovery.scr` can explicitly load slot A from p2 or slot B
    from p3 without relying on extlinux path resolution.
 2. Kernel boots from `rootfs_a`. One-shot first-boot services run in order:
-   - `ceralive-hostname.service` — asks Avahi to establish `ceralive.local`, then
-     `ceralive2.local`, `ceralive3.local`, ... under collision. It never accepts
-     Avahi's hyphenated alternative or a random suffix. Runtime hostname,
-     `/etc/hostname`, persistent index, and published name are committed only
-     after exact ownership is stable. Each claim attempt is bounded to 120 s;
-     malformed/unavailable state fails closed and systemd retries after 5 s. A
-     separate 30-second timer repairs explicit publication divergence after
-     isolated networks are joined without rerunning allocation when aligned.
+   - `ceralive-hostname.service` claims the pre-seeded `.local` hostname with
+     Avahi. Fresh devices have their own base name. A collision advances the
+     persisted index after Avahi confirms ownership of the replacement. Each
+     claim is bounded to 120 seconds. A 30-second timer repairs publication
+     divergence during use and keeps CeraUI running.
    - `ceralive-ssh-firstboot.service` — regenerates per-device SSH host keys,
-     writes `PermitRootLogin prohibit-password`, and arms a forced password
-     change for the `ceralive` user (`chage -d 0`). Runs `Before=ssh.service`
-     so sshd never accepts a connection before hardening is in place.
+     writes `PermitRootLogin prohibit-password`, puts the `ceralive` password
+     entry from the backend's settings onto the booted slot (the account stays
+     locked until the backend sets a password when the settings hold none), and
+     marks the password expired once per card (`chage -d 0`; the backend's first
+     password clears the mark).
+     Runs `Before=ssh.service` and before the backend, so sshd never accepts a
+     connection before hardening is in place.
      Source: `mkosi/runtime/ceralive-ssh-firstboot.sh`.
    - `ceralive-tls-firstboot.service` — keeps a per-device self-signed TLS cert
      in `/data/ceralive/tls/` (RSA 2048, 3650 days, CN/SAN =
@@ -725,9 +726,8 @@ ssh ceralive@<selected-hostname>.local \
 ```
 
 The default user is `ceralive` (password-locked; see `docs/FIRST-BOOT.md` §5
-for first-login instructions). If another device already owns `ceralive.local`,
-replace it with the selected fallback hostname shown on the HDMI/serial console,
-for example `ceralive2.local`.
+for first-login instructions). Use the selected hostname shown on the
+HDMI/serial console.
 
 ### First-time credential bootstrap (board-verified)
 

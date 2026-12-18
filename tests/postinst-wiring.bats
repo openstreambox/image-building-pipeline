@@ -271,6 +271,205 @@ os_release_version_writer() {
 }
 
 # ===========================================================================
+# 18c. System locale — Debian's tmpfiles.d/debian.conf links /etc/default/locale
+#      to ../locale.conf on every boot. Image 4 shipped no /etc/locale.conf, so
+#      the link dangled and pam_env warned on every SSH session. The runtime
+#      layer now writes the file itself (LOCALE_CONF points it at a temp path).
+# ===========================================================================
+
+@test "locale: pin_system_locale writes a world-readable C.UTF-8 locale.conf" {
+  local conf="$BATS_TEST_TMPDIR/etc/locale.conf"
+  run env LOCALE_CONF="$conf" bash -c "source '$POSTINST_ENTRY'; pin_system_locale"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$conf")" = "LANG=C.UTF-8" ]
+  [ "$(stat -c %a "$conf")" = "644" ]
+  [ ! -e "$conf.tmp" ]
+}
+
+@test "locale: pin_system_locale replaces a stale locale.conf instead of appending" {
+  local conf="$BATS_TEST_TMPDIR/stale/locale.conf"
+  mkdir -p "${conf%/*}"
+  printf 'LANG=en_US.UTF-8\nLC_ALL=de_DE.UTF-8\n' >"$conf"
+  run env LOCALE_CONF="$conf" bash -c "source '$POSTINST_ENTRY'; pin_system_locale"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$conf")" = "LANG=C.UTF-8" ]
+}
+
+@test "locale: an unwritable target fails the build" {
+  local dir="$BATS_TEST_TMPDIR/ro"
+  mkdir -p "$dir" && chmod 0555 "$dir"
+  [ "$(id -u)" -ne 0 ] || skip "root can write a 0555 directory"
+  run env LOCALE_CONF="$dir/locale.conf" bash -c "source '$POSTINST_ENTRY'; pin_system_locale"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"cannot write $dir/locale.conf"* ]]
+}
+
+@test "locale: image contract wires pin_system_locale into the runtime executor" {
+  grep -Eq '^[[:space:]]+pin_system_locale([[:space:]]|$)' "$REPO_ROOT/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+}
+
+# ===========================================================================
+# 18d. NetworkManager shared-mode helper probes — NM 1.52 runs
+#      `modprobe --use-blacklist` for six NAT helpers on every ipv4.method=shared
+#      activation. The kernel builds none of them, so each hotspot or shared-LAN
+#      start logged six <error> lines. The committed modprobe.d fragment turns
+#      those lookups into no-ops (CERALIVE_MODPROBE_DIR points it at a temp dir).
+# ===========================================================================
+
+NM_SHARE_HELPERS="nf_nat_ftp nf_nat_irc nf_nat_sip nf_nat_tftp nf_nat_pptp nf_nat_h323"
+
+@test "nm share helpers: the fragment no-ops exactly the six helpers NM probes, nothing else" {
+  local conf="$PIPELINE_DIR/mkosi/runtime/ceralive-nm-share-helpers.modprobe.conf" m
+  for m in $NM_SHARE_HELPERS; do
+    grep -Fxq "install $m /bin/true" "$conf"
+  done
+  [ "$(grep -cvE '^(#|$)' "$conf")" -eq 6 ]
+  run grep -Eq '^(blacklist|alias|options|remove|softdep)[[:space:]]' "$conf"
+  [ "$status" -ne 0 ]
+}
+
+@test "nm share helpers: none of the shimmed helpers is built by the kernel fragment" {
+  # A helper that gets built must lose its shim line, or it can never load.
+  local frag="$PIPELINE_DIR/manifests/kernel/rk3588-edge.fragment" sym
+  for sym in FTP IRC SIP TFTP PPTP H323; do
+    run grep -Eq "^CONFIG_NF_(CONNTRACK|NAT)_${sym}=[ym]" "$frag"
+    [ "$status" -ne 0 ]
+  done
+}
+
+@test "nm share helpers: setup installs the fragment world-readable into modprobe.d" {
+  local dir="$BATS_TEST_TMPDIR/modprobe.d"
+  run env CERALIVE_RUNTIME_SRC="$PIPELINE_DIR/mkosi/runtime" CERALIVE_MODPROBE_DIR="$dir" \
+    bash -c "source '$POSTINST_ENTRY'; setup_nm_share_helper_shims"
+  [ "$status" -eq 0 ]
+  cmp "$PIPELINE_DIR/mkosi/runtime/ceralive-nm-share-helpers.modprobe.conf" "$dir/ceralive-nm-share-helpers.conf"
+  [ "$(stat -c %a "$dir/ceralive-nm-share-helpers.conf")" = "644" ]
+}
+
+@test "nm share helpers: missing runtime source fails the build without writing anything" {
+  local dir="$BATS_TEST_TMPDIR/modprobe-fail.d"
+  run env CERALIVE_RUNTIME_SRC="$BATS_TEST_TMPDIR/empty-src" CERALIVE_MODPROBE_DIR="$dir" \
+    bash -c "source '$POSTINST_ENTRY'; setup_nm_share_helper_shims"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"nm share helper shim not found"* ]]
+  [ ! -e "$dir" ]
+}
+
+@test "nm share helpers: kmod resolves every shimmed helper as a successful no-op" {
+  command -v modprobe >/dev/null || skip "kmod not installed"
+  local dir="$BATS_TEST_TMPDIR/kmod-conf" m
+  mkdir -p "$dir"
+  cp "$PIPELINE_DIR/mkosi/runtime/ceralive-nm-share-helpers.modprobe.conf" "$dir/ceralive.conf"
+  for m in $NM_SHARE_HELPERS; do
+    run modprobe --use-blacklist --dry-run --verbose --config "$dir/ceralive.conf" \
+      --dirname "$BATS_TEST_TMPDIR/no-modules" --set-version 0.0.0-none "$m"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"install /bin/true"* ]]
+  done
+}
+
+@test "nm share helpers: image contract wires the setup into the runtime executor" {
+  grep -Eq '^[[:space:]]+setup_nm_share_helper_shims([[:space:]]|$)' "$REPO_ROOT/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+}
+
+# ===========================================================================
+# 18e. NetworkManager after ModemManager — neither package orders one against
+#      the other, so at power-off ModemManager stopped first, about three seconds
+#      before NetworkManager and a second before CeraUI, both of which still talk
+#      to it. Ordering NetworkManager after ModemManager reverses at shutdown:
+#      CeraUI, then NetworkManager, then ModemManager. The dynamic proof (no
+#      cycle, the stop order) is Part G of systemd-ordering-cycle.test.sh.
+# ===========================================================================
+
+NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
+
+@test "nm after mm: the drop-in only orders NetworkManager after ModemManager" {
+  local conf="$PIPELINE_DIR/$NM_MM_DROPIN_SRC"
+  [ -f "$conf" ]
+  [ "$(grep -vE '^(#|$)' "$conf")" = "$(printf '[Unit]\nAfter=ModemManager.service')" ]
+}
+
+@test "nm after mm: setup installs the drop-in world-readable into NetworkManager.service.d" {
+  local dir="$BATS_TEST_TMPDIR/NetworkManager.service.d"
+  run env CERALIVE_RUNTIME_SRC="$PIPELINE_DIR/mkosi/runtime" CERALIVE_NM_DROPIN_DIR="$dir" \
+    bash -c "source '$POSTINST_ENTRY'; setup_nm_modem_ordering"
+  [ "$status" -eq 0 ]
+  cmp "$PIPELINE_DIR/$NM_MM_DROPIN_SRC" "$dir/20-ceralive-after-modemmanager.conf"
+  [ "$(stat -c %a "$dir/20-ceralive-after-modemmanager.conf")" = "644" ]
+}
+
+@test "nm after mm: missing runtime source fails the build without writing anything" {
+  local dir="$BATS_TEST_TMPDIR/nm-fail.d"
+  run env CERALIVE_RUNTIME_SRC="$BATS_TEST_TMPDIR/empty-src" CERALIVE_NM_DROPIN_DIR="$dir" \
+    bash -c "source '$POSTINST_ENTRY'; setup_nm_modem_ordering"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"nm modem ordering drop-in not found"* ]]
+  [ ! -e "$dir" ]
+}
+
+@test "nm after mm: image contract wires the setup into the runtime executor" {
+  grep -Eq '^[[:space:]]+setup_nm_modem_ordering([[:space:]]|$)' "$REPO_ROOT/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+}
+
+# ===========================================================================
+# 18f. chrony command port — chronyd also listens for chronyc on UDP port 323 on
+#      loopback. The image runs Debian's chronyd-restricted.service, which cannot
+#      bind that port and logged two errors per boot; every chronyc caller on the
+#      image (NM's chrony dispatcher scripts, the clock gate) is root and uses the
+#      Unix socket. `cmdport 0` drops the UDP port; the socket stays.
+# ===========================================================================
+
+@test "chrony: the shipped config closes the UDP command port" {
+  grep -Fxq 'cmdport 0' "$PIPELINE_DIR/mkosi/customize/ceralive-ntp.conf"
+  run grep -E '^(bindcmdaddress|cmdallow)' "$PIPELINE_DIR/mkosi/customize/ceralive-ntp.conf"
+  [ "$status" -ne 0 ]
+}
+
+@test "chrony: configure_ntp installs the committed config" {
+  local dir="$BATS_TEST_TMPDIR/chrony-conf.d"
+  run env CERALIVE_CUSTOMIZE_SRC="$PIPELINE_DIR/mkosi/customize" CERALIVE_CHRONY_CONF_DIR="$dir" \
+    bash -c "source '$POSTINST_ENTRY'; configure_ntp"
+  [ "$status" -eq 0 ]
+  cmp "$PIPELINE_DIR/mkosi/customize/ceralive-ntp.conf" "$dir/ceralive-ntp.conf"
+}
+
+@test "chrony: the inline fallback carries the same directives as the committed config" {
+  local dir="$BATS_TEST_TMPDIR/chrony-fallback.d"
+  run env CERALIVE_CUSTOMIZE_SRC="$BATS_TEST_TMPDIR/no-customize" CERALIVE_CHRONY_CONF_DIR="$dir" \
+    bash -c "source '$POSTINST_ENTRY'; configure_ntp"
+  [ "$status" -eq 0 ]
+  diff <(grep -vE '^(#|$)' "$PIPELINE_DIR/mkosi/customize/ceralive-ntp.conf") \
+       <(grep -vE '^(#|$)' "$dir/ceralive-ntp.conf")
+}
+
+@test "chrony: chronyd accepts the shipped config" {
+  local chronyd
+  chronyd="$(command -v chronyd || true)"
+  [ -n "$chronyd" ] || [ ! -x /usr/sbin/chronyd ] || chronyd=/usr/sbin/chronyd
+  [ -n "$chronyd" ] || skip "chronyd not installed"
+  # A copy, because a distribution AppArmor profile attaches to the installed
+  # path and refuses to read a config outside /etc/chrony.
+  cp "$chronyd" "$BATS_TEST_TMPDIR/chronyd"
+  run "$BATS_TEST_TMPDIR/chronyd" -p -f "$PIPELINE_DIR/mkosi/customize/ceralive-ntp.conf"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cmdport 0"* ]]
+}
+
+@test "chrony: the clock gate reaches chronyd over the Unix socket, not UDP" {
+  local unit="$PIPELINE_DIR/mkosi/runtime/clock/ceralive-clock-gate.service"
+  local script="$PIPELINE_DIR/mkosi/runtime/clock/ceralive-clock-gate.sh"
+  # chronyc uses /run/chrony/chronyd.sock when it runs as root and no -h names
+  # a host; only then does it work with cmdport 0.
+  run grep -E '^(User|DynamicUser|PrivateUsers)=' "$unit"
+  [ "$status" -ne 0 ]
+  run grep -E '^RestrictAddressFamilies=' "$unit"
+  [ "$status" -ne 0 ] || [[ "$output" == *AF_UNIX* ]]
+  grep -Eq '"\$CHRONYC" -n waitsync ' "$script"
+  run grep -E '"\$CHRONYC"[^#]*[[:space:]]-h[[:space:]]' "$script"
+  [ "$status" -ne 0 ]
+}
+
+# ===========================================================================
 # 18c. ceralive.service -> cerastream.service boot ordering — ceralive.service's
 #      initPipelines() connects to cerastream's control socket exactly once, so a
 #      cerastream that starts LATE (confirmed live: ~2 min after ceralive.service)
@@ -411,6 +610,103 @@ os_release_version_writer() {
   [ "$(awk -F= '$1=="libqrtr-glib0"{print $2}' "$pins")" = "1.4.0-1~ceralive.3" ]
 }
 
+@test "modem closure: arm64 ModemManager is the downstream +osb3 rebuild, nothing else is overridden" {
+  local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
+  # 1.24.2-2~ceralive.3 plus the fm350gl +CGCONTRDP fix, the two-digit AcT +CREG/+CGREG/+CEREG
+  # parser fix and the fm350gl radio cycle after CME 5847, built from the same source package.
+  # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
+  [ "$(awk -F= '$1=="modemmanager[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb3" ]
+  [ "$(awk -F= '$1=="libmm-glib0[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb3" ]
+  # The third +osb pin is the arm64 srtla sender (its own test below).
+  [ "$(grep -c '+osb' "$pins")" -eq 3 ]
+  # Each downstream pin has exactly one reviewed sha256 row, and the manifest lists nothing else.
+  local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt" row
+  [ "$(awk '$1 !~ /^#/ && NF' "$shas" | wc -l)" -eq 3 ]
+  for row in modemmanager libmm-glib0; do
+    [ "$(awk -v f="${row}_1.24.2-2~ceralive.3+osb3_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+  done
+  local pkg
+  for pkg in $MODEM_CLOSURE_PKGS; do
+    case "$pkg" in modemmanager|libmm-glib0) continue ;; esac
+    ! grep -q "^${pkg}\[" "$pins" || { echo "unexpected arch row for $pkg"; false; }
+  done
+}
+
+@test "srtla: arm64 sender is the downstream +osb2 rebuild, amd64 keeps 4.2.0" {
+  local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
+  # CeraLive's 4.2.0 plus reloaded-uplink registration, fresh-link probation, signal handlers
+  # installed before startup, and reload lookups off the packet loop.
+  # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
+  [ "$(awk -F= '$1=="srtla[arm64]"{print $2}' "$pins")" = "4.2.0+osb2" ]
+  [ "$(awk -F= '$1=="srtla"{print $2}' "$pins")" = "4.2.0" ]
+  ! grep -q '^srtla\[amd64\]' "$pins"
+  local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt"
+  [ "$(awk -v f="srtla_4.2.0+osb2_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+}
+
+@test "reviewed Debian rebuilds: arm64 NetworkManager and wpa_supplicant are pinned, staged and installed by the app layer" {
+  local manifest="$PIPELINE_DIR/manifests/debian-rebuild-debs.txt"
+  local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+  local partition="$PIPELINE_DIR/lib/stages/partition.sh"
+  local runtime_line names pkg
+  # Debian trixie 1.52.1-1 and trixie-security 2:2.10-24+deb13u2 plus the roaming patches, built from the same
+  # source packages. Not on apt.ceralive.tv: a build supplies them through --first-party-local-debs.
+  # Their three rows, plus moblink-lend (its own test below).
+  [ "$(awk '$1 !~ /^#/ && NF' "$manifest" | wc -l)" -eq 4 ]
+  [ "$(awk '$1 !~ /^#/ && NF && !(NF == 4 && $3 == "arm64" && $4 ~ /^[0-9a-f]{64}$/)' "$manifest" | wc -l)" -eq 0 ]
+  [ "$(awk '$1=="network-manager"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
+  [ "$(awk '$1=="libnm0"{print $2}' "$manifest")" = "1.52.1-1+ceralive.1" ]
+  [ "$(awk '$1=="wpasupplicant"{print $2}' "$manifest")" = "2:2.10-24+deb13u2+ceralive.1" ]
+  # The stock packages they replace stay in shared.list; the app layer upgrades them in place.
+  grep -qE '^network-manager( |$)' "$PIPELINE_DIR/manifests/packages/shared.list"
+  grep -qE '^wpasupplicant( |$)' "$PIPELINE_DIR/manifests/packages/shared.list"
+  runtime_line="$(awk '/^RUNTIME_APP_PKGS=/{f=1} f{printf "%s ", $0} f&&!/\\$/{exit}' "$app")"
+  names="$(awk -F'"' '/local firstparty_names=/ { print $2; exit }' "$partition")"
+  for pkg in network-manager libnm0 wpasupplicant; do
+    [[ "$runtime_line" == *" $pkg "* || "$runtime_line" == *" $pkg\""* ]] || { echo "$pkg not in RUNTIME_APP_PKGS"; false; }
+    [[ "$names" == *" $pkg "* ]] || { echo "$pkg not staged by partition.sh"; false; }
+    # Never a first-party name: those are fetched from apt.ceralive.tv and origin-pinned there.
+    ! grep -qx "$pkg" "$PIPELINE_DIR/manifests/first-party-apt-names.txt"
+  done
+  # The fixed pin is the default image's. The receipt names the single image apt source, which
+  # replaces the local override pin (runtime/image-apt-source.sh), as the exception.
+  local section
+  section="$(awk '/^## /{f = /Debian rebuild/} f' "$PIPELINE_DIR/docs/first-party-pin-currency.md")"
+  grep -q 'ceralive-local-override' "$PIPELINE_DIR/mkosi/runtime/image-apt-source.sh"
+  [[ "$section" == *'CERALIVE_IMAGE_APT_SOURCE=1'* && "$section" == *'image-apt-source.sh'* ]] \
+    || { echo "the rebuild receipt does not qualify the fixed pin with the single image apt source"; false; }
+}
+
+@test "moblink-lend: arm64 is pinned to one reviewed deb, staged and installed by the app layer, and nothing switches it on" {
+  local manifest="$PIPELINE_DIR/manifests/debian-rebuild-debs.txt"
+  local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+  local partition="$PIPELINE_DIR/lib/stages/partition.sh"
+  local runtime_line rebuild_line names version sha section
+  [ "$(awk '$1=="moblink-lend"' "$manifest" | wc -l)" -eq 1 ]
+  version="$(awk '$1=="moblink-lend" && $3=="arm64"{print $2}' "$manifest")"
+  sha="$(awk '$1=="moblink-lend" && $3=="arm64"{print $4}' "$manifest")"
+  [ "$version" = "1.1.0+git202612170157.c5e6aec2" ]
+  [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+  # The receipt names the same deb, so a pin bump cannot leave it behind.
+  section="$(awk '/^## /{f = /moblink-lend/} f' "$PIPELINE_DIR/docs/first-party-pin-currency.md")"
+  [[ "$section" == *"moblink-lend_${version}_arm64.deb"* && "$section" == *"$sha"* ]] \
+    || { echo "the moblink-lend receipt does not name the pinned deb"; false; }
+
+  runtime_line="$(awk '/^RUNTIME_APP_PKGS=/{f=1} f{printf "%s ", $0} f&&!/\\$/{exit}' "$app")"
+  [[ "$runtime_line" == *" moblink-lend\""* || "$runtime_line" == *" moblink-lend "* ]] || { echo "not in RUNTIME_APP_PKGS"; false; }
+  rebuild_line="$(grep -E '^DEBIAN_REBUILD_APP_PKGS=' "$app")"
+  [[ "$rebuild_line" == *" moblink-lend\""* || "$rebuild_line" == *" moblink-lend "* ]] || { echo "amd64 would claim a package it does not have"; false; }
+  names="$(awk -F'"' '/local firstparty_names=/ { print $2; exit }' "$partition")"
+  [[ "$names" == *" moblink-lend "* ]] || { echo "not staged by partition.sh"; false; }
+  # Not a first-party apt name and not a Debian one: the only way in is the reviewed deb.
+  ! grep -qx "moblink-lend" "$PIPELINE_DIR/manifests/first-party-apt-names.txt"
+  ! grep -rqE '^moblink-lend( |$)' "$PIPELINE_DIR/manifests/packages"
+  # Off by default: the service starts only once its settings file exists. The image must not
+  # bring that file, nor enable or start the units itself.
+  run grep -rnE 'moblink-lend(/|\.service|-pause|[[:space:]]+(on|setup))' "$PIPELINE_DIR/mkosi" "$PIPELINE_DIR/lib"
+  [ "$status" -eq 1 ] || { echo "the image touches the lending service: $output"; false; }
+}
+
 @test "modem closure: the app postinst classifies all nine as RUNTIME_APP_PKGS (never sysext/appfs)" {
   local app="$PIPELINE_DIR/mkosi/mkosi.images/app/mkosi.postinst.chroot"
   local runtime_line sysext_line appfs_line pkg
@@ -508,13 +804,13 @@ os_release_version_writer() {
   printf '%s\n' "$output"
 }
 
-@test "modem_ports schema: rock-5b-plus ships status: unverified and validates" {
+@test "modem_ports schema: rock-5b-plus ships a position map and validates" {
   run validate_manifest "$PIPELINE_DIR/manifests/boards/rock-5b-plus.yaml" "$BOARD_SCHEMA"
   [ "$status" -eq 0 ]
   [[ "$output" == *"VALID"* ]]
   run python3 -c "import yaml; d=yaml.safe_load(open('$PIPELINE_DIR/manifests/boards/rock-5b-plus.yaml')); print(d['modem_ports']['status'])"
   [ "$status" -eq 0 ]
-  [[ "$output" == "unverified" ]]
+  [[ "$output" == "verified" ]]
 }
 
 @test "modem_ports schema: a verified board with slot ID_PATHs validates" {
@@ -527,12 +823,31 @@ description: verified modem slots fixture
 modem_ports:
   status: verified
   slots:
-    modem0: platform-fc000000.usb-usb-0:1:1.0
-    modem1: platform-fc400000.usb-usb-0:1:1.0
+    modem0: platform-fc000000.usb-usb-0:1
+    modem1: platform-fc400000.usb-usb-0:1
 YAML
   run validate_manifest "$brd" "$BOARD_SCHEMA"
   [ "$status" -eq 0 ]
   [[ "$output" == *"VALID"* ]]
+}
+
+@test "modem_ports schema: a slot given as an interface or port ID_PATH is REJECTED" {
+  # The net/control port's ID_PATH carries an interface suffix; rules built
+  # from it match neither the USB device nor its ports.
+  local brd="$BATS_TEST_TMPDIR/interface-slot-board.yaml"
+  cat > "$brd" <<'YAML'
+family: rk3588
+board_id: modem-interface-slot
+dtb_name: none
+description: interface path in a modem slot
+modem_ports:
+  status: verified
+  slots:
+    internal_4g: platform-fc800000.usb-usb-0:1.4:2.0
+YAML
+  run validate_manifest "$brd" "$BOARD_SCHEMA"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"modem_ports"* ]]
 }
 
 @test "modem_ports schema: an out-of-enum status is REJECTED and names modem_ports" {
@@ -584,15 +899,18 @@ YAML
   [ ! -f "$rules_dir/78-mm-ceralive-slot-uid.rules" ]
 }
 
-@test "modem generator MATRIX: a verified fixture EMITS one ID_MM_PHYSDEV_UID rule per slot" {
-  run_modem_generator verified "modem0=platform-fc000000.usb-usb-0:1:1.0 modem1=platform-fc400000.usb-usb-0:1:1.0"
+@test "modem generator MATRIX: a verified fixture EMITS a device and a port ID_MM_PHYSDEV_UID rule per slot" {
+  run_modem_generator verified "modem0=platform-fc000000.usb-usb-0:1 modem1=platform-fc400000.usb-usb-0:1"
   [ "$MODEM_GEN_STATUS" -eq 0 ]
   [ -f "$MODEM_GEN_RULES" ]
-  grep -q 'ENV{ID_PATH}=="platform-fc000000.usb-usb-0:1:1.0", ENV{ID_MM_PHYSDEV_UID}="modem0"' "$MODEM_GEN_RULES"
-  grep -q 'ENV{ID_PATH}=="platform-fc400000.usb-usb-0:1:1.0", ENV{ID_MM_PHYSDEV_UID}="modem1"' "$MODEM_GEN_RULES"
-  # exactly two emitted RULE lines (count ACTION== rules, not the header comment
-  # line that also mentions ID_MM_PHYSDEV_UID)
-  [ "$(grep -c '^ACTION==.*ID_MM_PHYSDEV_UID' "$MODEM_GEN_RULES")" -eq 2 ]
+  grep -q 'ENV{ID_PATH}=="platform-fc000000.usb-usb-0:1", ENV{ID_MM_PHYSDEV_UID}="modem0"' "$MODEM_GEN_RULES"
+  grep -q 'ENV{ID_PATH}=="platform-fc400000.usb-usb-0:1", ENV{ID_MM_PHYSDEV_UID}="modem1"' "$MODEM_GEN_RULES"
+  # and the same UID on each slot's port devices
+  grep -q 'ENV{ID_PATH}=="platform-fc000000.usb-usb-0:1:\*", ENV{ID_MM_PHYSDEV_UID}="modem0"' "$MODEM_GEN_RULES"
+  grep -q 'ENV{ID_PATH}=="platform-fc400000.usb-usb-0:1:\*", ENV{ID_MM_PHYSDEV_UID}="modem1"' "$MODEM_GEN_RULES"
+  # exactly two emitted RULE lines per slot, device and ports (count ACTION
+  # rules, not the header comment line that also mentions ID_MM_PHYSDEV_UID)
+  [ "$(grep -c '^ACTION.*ID_MM_PHYSDEV_UID' "$MODEM_GEN_RULES")" -eq 4 ]
 }
 
 @test "modem generator MATRIX: a stale verified rule file is removed when status reverts to unverified" {
@@ -702,4 +1020,207 @@ YAML
     grep -Fq "$var" "$orchestrate" || { echo "$var missing from orchestrate.sh"; false; }
     grep -Eq "^PassEnvironment=.*$var" "$mkosi_conf" || { echo "$var missing from PassEnvironment"; false; }
   done
+}
+
+# ===========================================================================
+# 24. Upstream-signed regulatory.db. The kernel trusts only the upstream regdb
+#     keys; Debian's wireless-regdb defaults to its own signature, which the
+#     kernel rejects (world domain 00, `iw reg set` ignored). The fixtures run the
+#     real update-alternatives against a scratch root and sign scratch databases
+#     with throwaway keys, so the gate's logic is exercised without the archive.
+# ===========================================================================
+
+REGDB_LIB_REL="mkosi/runtime/regdb-upstream.sh"
+
+# regdb_fixture <root>: a scratch root with Debian's two alternatives registered
+# exactly as wireless-regdb's postinst does. The "upstream" pair is signed by the
+# test key that REGDB_CERTS trusts, the "debian" pair by a different key that
+# embeds its own certificate (as Debian's .p7s does).
+regdb_fixture() {
+  command -v update-alternatives >/dev/null || skip "update-alternatives not installed"
+  command -v openssl >/dev/null || skip "openssl not installed"
+  local root="$1" keys="$BATS_TEST_TMPDIR/regdb-keys" fw
+  fw="$root/lib/firmware"
+  mkdir -p "$fw" "$root/etc/alternatives" "$root/var/lib/dpkg/alternatives" "$keys"
+  local who
+  for who in upstream debian; do
+    [ -f "$keys/$who.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$who" \
+      -keyout "$keys/$who.key" -out "$keys/$who.pem" >/dev/null 2>&1
+  done
+  printf 'RGDB-scratch-database\n' >"$fw/regulatory.db-upstream"
+  cp "$fw/regulatory.db-upstream" "$fw/regulatory.db-debian"
+  regdb_sign "$keys/upstream" "$fw/regulatory.db-upstream" "$fw/regulatory.db.p7s-upstream"
+  regdb_sign "$keys/debian" "$fw/regulatory.db-debian" "$fw/regulatory.db.p7s-debian" embed
+  regdb_postinst_configure "$root"
+  export REGDB_ROOT="$root" REGDB_CERTS="$keys/upstream.pem"
+}
+
+# regdb_sign <keybase> <db> <p7s> [embed]
+regdb_sign() {
+  local -a nocerts=(-nocerts)
+  [ "${4:-}" = embed ] && nocerts=()
+  openssl smime -sign -binary -in "$2" -signer "$1.pem" -inkey "$1.key" \
+    -outform DER -out "$3" -nosmimecap -noattr "${nocerts[@]}"
+}
+
+# The two --install lines of wireless-regdb's postinst (configure), run on every
+# install AND upgrade of the package.
+regdb_postinst_configure() {
+  local root="$1"
+  update-alternatives --root "$root" --install /lib/firmware/regulatory.db regulatory.db \
+    /lib/firmware/regulatory.db-debian 100 \
+    --slave /lib/firmware/regulatory.db.p7s regulatory.db.p7s /lib/firmware/regulatory.db.p7s-debian >/dev/null
+  update-alternatives --root "$root" --install /lib/firmware/regulatory.db regulatory.db \
+    /lib/firmware/regulatory.db-upstream 50 \
+    --slave /lib/firmware/regulatory.db.p7s regulatory.db.p7s /lib/firmware/regulatory.db.p7s-upstream >/dev/null
+}
+
+regdb_run() {
+  run bash -c "source '$PIPELINE_DIR/$REGDB_LIB_REL'; $*"
+}
+
+@test "regdb: the gate rejects Debian's default (auto mode on the Debian-signed pair)" {
+  regdb_fixture "$BATS_TEST_TMPDIR/root"
+  [ "$(readlink "$BATS_TEST_TMPDIR/root/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-debian ]
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is 'auto' on '/lib/firmware/regulatory.db-debian'"* ]]
+}
+
+@test "regdb: selection switches both links to the upstream pair in manual mode and passes the gate" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  regdb_run 'regdb_select_upstream && regdb_verify_upstream'
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-upstream ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db.p7s")" = /lib/firmware/regulatory.db.p7s-upstream ]
+  update-alternatives --root "$root" --query regulatory.db | grep -Fxq 'Status: manual'
+}
+
+@test "regdb: a package upgrade (postinst --install again) keeps the upstream selection" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  regdb_postinst_configure "$root"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db.p7s")" = /lib/firmware/regulatory.db.p7s-upstream ]
+}
+
+@test "regdb: a manual selection of the Debian pair fails the gate" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  update-alternatives --root "$root" --set regulatory.db /lib/firmware/regulatory.db-debian >/dev/null
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"expected manual on /lib/firmware/regulatory.db-upstream"* ]]
+}
+
+@test "regdb: an upstream file the kernel keys cannot verify fails the gate" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  # Debian's signature (with its embedded certificate) under the upstream name:
+  # -nointern must refuse the embedded signer.
+  cp "$root/lib/firmware/regulatory.db.p7s-debian" "$root/lib/firmware/regulatory.db.p7s-upstream"
+  regdb_run 'regdb_select_upstream && regdb_verify_upstream'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not verify against the kernel's regdb certificates"* ]]
+}
+
+@test "regdb: a shadowing copy in updates/ fails unless it verifies as a pair" {
+  local root="$BATS_TEST_TMPDIR/root" fw
+  regdb_fixture "$root"
+  fw="$root/lib/firmware"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  mkdir -p "$fw/updates"
+  cp "$fw/regulatory.db-debian" "$fw/updates/regulatory.db"
+  cp "$fw/regulatory.db.p7s-debian" "$fw/updates/regulatory.db.p7s"
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/lib/firmware/updates holds a regulatory.db"* ]]
+  rm "$fw/updates/regulatory.db.p7s"
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  cp "$fw/regulatory.db.p7s-upstream" "$fw/updates/regulatory.db.p7s"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+}
+
+@test "regdb: per-release shadow checks follow the installed kernels, every subdirectory without one" {
+  local root="$BATS_TEST_TMPDIR/root" fw
+  regdb_fixture "$root"
+  fw="$root/lib/firmware"
+  regdb_run regdb_select_upstream
+  [ "$status" -eq 0 ]
+  mkdir -p "$fw/vendor"
+  cp "$fw/regulatory.db-debian" "$fw/vendor/regulatory.db"
+  # No kernel installed: an unverified copy in any subdirectory fails.
+  regdb_run regdb_verify_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/lib/firmware/vendor holds a regulatory.db"* ]]
+  # With a kernel installed, a directory the loader never searches is ignored...
+  mkdir -p "$root/lib/modules/9.9.9-test"
+  regdb_run regdb_verify_upstream
+  [ "$status" -eq 0 ]
+  # ...but that kernel's <kver>/ and updates/<kver>/ are still checked.
+  local d
+  for d in "$fw/9.9.9-test" "$fw/updates/9.9.9-test"; do
+    mkdir -p "$d"
+    cp "$fw/regulatory.db.p7s-debian" "$d/regulatory.db.p7s"
+    regdb_run regdb_verify_upstream
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"${d#"$root"} holds a regulatory.db"* ]]
+    rm -r "$d"
+  done
+}
+
+@test "regdb: selection refuses when the upstream pair is not installed" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  rm "$root/lib/firmware/regulatory.db.p7s-upstream"
+  regdb_run regdb_select_upstream
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is missing (is wireless-regdb installed?)"* ]]
+}
+
+@test "regdb: the runtime postinst helper selects and gates through the library" {
+  local root="$BATS_TEST_TMPDIR/root"
+  regdb_fixture "$root"
+  run env CERALIVE_RUNTIME_SRC="$PIPELINE_DIR/mkosi/runtime" \
+    bash -c "source '$POSTINST_ENTRY'; select_upstream_regdb"
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$root/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-upstream ]
+  run env CERALIVE_RUNTIME_SRC="$BATS_TEST_TMPDIR/empty-src" \
+    bash -c "source '$POSTINST_ENTRY'; select_upstream_regdb"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"regdb selection not found"* ]]
+}
+
+@test "regdb: the trusted certificates are exactly the kernel's two regdb keys" {
+  command -v openssl >/dev/null || skip "openssl not installed"
+  local certs="$PIPELINE_DIR/mkosi/runtime/regdb/kernel-regdb-certs.pem"
+  run bash -c "openssl crl2pkcs7 -nocrl -certfile '$certs' | openssl pkcs7 -print_certs | awk '/BEGIN CERT/{n++} {print > (\"$BATS_TEST_TMPDIR/c\" n \".pem\")}'
+    for f in '$BATS_TEST_TMPDIR'/c[0-9]*.pem; do openssl x509 -in \"\$f\" -noout -fingerprint -sha256; done"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'Fingerprint=' <<<"$output")" -eq 2 ]
+  [[ "$output" == *"CA:D3:DD:C5:F2:74:B8:21:3C:99:56:E2:61:1A:41:52:52:FD:36:19:CA:67:00:DC:8E:D3:96:ED:23:AC:F6:B0"* ]]
+  [[ "$output" == *"EE:B0:49:59:4E:B3:A8:3E:50:BF:B6:78:2E:7F:DF:9E:96:FB:D5:C2:95:4A:0B:BB:09:31:CD:55:32:1D:0B:CF"* ]]
+}
+
+@test "regdb: the runtime executor selects after the package install and the app layer gates the sealed rootfs" {
+  local runtime="$REPO_ROOT/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+  local app="$REPO_ROOT/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+  local install_line select_line
+  install_line="$(grep -nE '^[[:space:]]+install_runtime_packages([[:space:]]|$)' "$runtime" | cut -d: -f1)"
+  select_line="$(grep -nE '^[[:space:]]+select_upstream_regdb([[:space:]]|$)' "$runtime" | cut -d: -f1)"
+  [ -n "$install_line" ] && [ -n "$select_line" ]
+  [ "$select_line" -gt "$install_line" ]
+  local main_body
+  main_body="$(sed -n '/^main() {/,/^}/p' "$app")"
+  grep -Eq '^[[:space:]]+verify_regdb_selection([[:space:]]|$)' <<<"$main_body"
+  # After the layer's last package transaction (finalize_image_apt_source).
+  [ "$(grep -nE '^[[:space:]]+verify_regdb_selection' <<<"$main_body" | cut -d: -f1)" -gt \
+    "$(grep -nE '^[[:space:]]+finalize_image_apt_source' <<<"$main_body" | cut -d: -f1)" ]
 }

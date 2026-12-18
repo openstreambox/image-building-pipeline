@@ -29,15 +29,35 @@ slot_image_seed_uuid() {
   det_uuid "${COMPATIBLE_STRING:-ceralive}-slot-image-seed"
 }
 
-# inject_boot_payload <ext4-image> <payload-dir> — add the compiled boot.scr and its
-# SHA-256 line (install-boot.sh boot-payload) under /usr/lib/ceralive/boot/ of a finished
+# SOURCE_DATE_EPOCH clamps imported inode times starting with e2fsprogs 1.47.1.
+# FAKE_TIME alone only pins newly created metadata, not the -d source atimes.
+slot_require_timestamp_clamping() {
+  local version
+  version="$(mkfs.ext4 -V 2>&1)" || return 1
+  if [[ ! "$version" =~ mke2fs\ ([0-9]+)\.([0-9]+)\.([0-9]+) ]] ||
+    (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 &&
+       (BASH_REMATCH[2] < 47 || (BASH_REMATCH[2] == 47 && BASH_REMATCH[3] < 1))) )); then
+    printf 'e2fsprogs >= 1.47.1 is required for timestamp clamping\n' >&2
+    return 1
+  fi
+}
+
+# All directory population paths share the tool floor and explicit build clock.
+slot_mkfs_ext4() {
+  local epoch="${SOURCE_DATE_EPOCH:-0}"
+  slot_require_timestamp_clamping || return 1
+  SOURCE_DATE_EPOCH="${epoch}" E2FSPROGS_FAKE_TIME="${epoch}" mkfs.ext4 "$@"
+}
+
+# inject_boot_payload <ext4-image> <payload-dir> — add the compiled field boot.scr, its
+# SHA-256 line and boot.scr.keep (install-boot.sh boot-payload) under /usr/lib/ceralive/boot/ of a finished
 # slot image, for ceralive-boot-script-sync. Done on the image, not the tree: the tree is
 # mkosi output and may be root-owned or unreadable to this user.
 inject_boot_payload() {
   local img="$1" dir="$2" cmds epoch dest=/usr/lib/ceralive/boot
   require_cmd debugfs
   require_cmd e2fsck
-  [[ -f "${dir}/boot.scr" && -f "${dir}/boot.scr.sha256" ]] \
+  [[ -f "${dir}/boot.scr" && -f "${dir}/boot.scr.sha256" && -f "${dir}/boot.scr.keep" ]] \
     || { printf 'boot payload incomplete in %s\n' "${dir}" >&2; return 1; }
   epoch="$(date -u -d "@${SOURCE_DATE_EPOCH:-0}" +%Y%m%d%H%M%S)" || return 1
   cmds="$(mktemp)" || return 1
@@ -47,16 +67,17 @@ inject_boot_payload() {
     printf 'cd %s\n' "${dest}"
     printf 'write %s boot.scr\n' "${dir}/boot.scr"
     printf 'write %s boot.scr.sha256\n' "${dir}/boot.scr.sha256"
+    printf 'write %s boot.scr.keep\n' "${dir}/boot.scr.keep"
     printf 'sif %s mode 040755\nsif %s uid 0\nsif %s gid 0\n' "${dest}" "${dest}" "${dest}"
     local f
-    for f in boot.scr boot.scr.sha256; do
+    for f in boot.scr boot.scr.sha256 boot.scr.keep; do
       printf 'sif %s mode 0100644\nsif %s uid 0\nsif %s gid 0\n' "${f}" "${f}" "${f}"
     done
   } >"${cmds}"
   debugfs -w -f "${cmds}" "${img}" >/dev/null 2>&1 || { rm -f "${cmds}"; return 1; }
   rm -f "${cmds}"
   local name
-  for name in boot.scr boot.scr.sha256; do
+  for name in boot.scr boot.scr.sha256 boot.scr.keep; do
     debugfs -R "cat ${dest}/${name}" "${img}" 2>/dev/null | cmp -s - "${dir}/${name}" \
       || { printf 'boot payload %s did not read back from %s\n' "${name}" "${img}" >&2; return 1; }
   done
@@ -76,8 +97,7 @@ make_slot_image() {
   if tar -C "${tree}" -cf /dev/null . 2>/dev/null; then
     require_cmd mkfs.ext4
     require_cmd tune2fs
-    # Older mke2fs ignores SOURCE_DATE_EPOCH but honors its own clock override.
-    E2FSPROGS_FAKE_TIME="${SOURCE_DATE_EPOCH:-0}" mkfs.ext4 -q -L "${label}" -U "${seed}" \
+    slot_mkfs_ext4 -q -L "${label}" -U "${seed}" \
       -O metadata_csum,metadata_csum_seed -E hash_seed="${seed}" \
       -d "${tree}" "${out}" || return 1
     E2FSPROGS_FAKE_TIME="${SOURCE_DATE_EPOCH:-0}" tune2fs -U "${uuid}" "${out}" >/dev/null || return 1
@@ -93,7 +113,7 @@ make_slot_image() {
       -e "CERALIVE_SLOT_SEALED=${CERALIVE_SEALED_INPUTS:+1}" \
       -e "FS_UUID=${uuid}" -e "FS_SEED=${seed}" -e "FS_LABEL=${label}" \
       -v "${tree}:/rootfs-tree:ro" -v "${img_dir}:/out" "${image}" \
-      bash -euo pipefail -c '
+      bash -euo pipefail -c "$(declare -f slot_require_timestamp_clamping slot_mkfs_ext4)"$'\n''
         export DEBIAN_FRONTEND=noninteractive
         if ! command -v mkfs.ext4 >/dev/null 2>&1 || ! command -v tune2fs >/dev/null 2>&1; then
           if [[ "${CERALIVE_SLOT_SEALED}" == 1 ]]; then
@@ -104,7 +124,7 @@ make_slot_image() {
           apt-get install -y --no-install-recommends \
             -o Dpkg::Options::=--force-unsafe-io e2fsprogs >/dev/null
         fi
-        mkfs.ext4 -q -L "${FS_LABEL}" -U "${FS_SEED}" \
+        slot_mkfs_ext4 -q -L "${FS_LABEL}" -U "${FS_SEED}" \
           -O metadata_csum,metadata_csum_seed -E hash_seed="${FS_SEED}" \
           -d /rootfs-tree "/out/'"${img_base}"'"
         tune2fs -U "${FS_UUID}" "/out/'"${img_base}"'" >/dev/null

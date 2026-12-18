@@ -1,0 +1,42 @@
+[Unit]
+Description=CeraLive HDMI-RX audio: re-probe the receiver's sound card once a signal arrives
+Documentation=file:///usr/libexec/ceralive/ceralive-hdmirx-audio-watch
+# The card is first probed by WirePlumber; the EDID writer raises hot-plug.
+After=wireplumber.service ceralive-hdmirx-edid.service
+# /run/ceralive comes from ceralive-hdmirx-audio-watch.conf in tmpfiles.d; the
+# sandbox below cannot be set up without it.
+After=systemd-tmpfiles-setup.service
+Wants=wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/libexec/ceralive/ceralive-hdmirx-audio-watch
+Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
+Restart=on-failure
+RestartSec=10
+Nice=10
+# Runs as root without capabilities: root owns the card's uevent file, the
+# receiver node and /run/ceralive; the pipewire group opens the graph socket.
+SupplementaryGroups=pipewire
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/ceralive
+# /sys stays writable for root: the helper writes the card's uevent file, and
+# narrowing /sys to that subtree did not hold on hardware. Without capabilities,
+# only root-owned sysfs attributes are writable.
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+DevicePolicy=closed
+DeviceAllow=char-video4linux r
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

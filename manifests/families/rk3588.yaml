@@ -296,18 +296,37 @@ variants:
       # PIN HYGIENE — pin a SHA a fresh clone can reach, never a PR-head SHA. A
       # squash-merge orphans the pre-merge branch head, so pinning that would pin
       # a commit no ref reaches; #4, #8 and #11 were all squash-merged, which is
-      # why this pin is the RESULTING `main` commit and not the branch tip.
-      # Verified before pinning: `git ls-remote
-      # https://github.com/CERALIVE/rk3588-kernel-patches.git refs/heads/main`
-      # answers bc7e44fa35d3eded23567dd48e65f6dc799f4b34 (PR #28), with a
-      # 32-entry patches/series. Patch 0029's Rock Try.SRC preference is retired:
-      # the Rock connector defaults to sink; the Orange connector stays source.
-      # The whole series applies to v7.2 with its post-apply gate green.
+      # why those pins were the RESULTING `main` commit and not the branch tip.
+      # The current pin is the exception described below until its branch merges.
+      # The 32-entry base is the CERALIVE/rk3588-kernel-patches `main` commit
+      # bc7e44fa35d3eded23567dd48e65f6dc799f4b34 (PR #28). Patch 0029's Rock
+      # Try.SRC preference is retired: the Rock connector defaults to sink; the
+      # Orange connector stays source. The pin below is on the fork branch
+      # `osb/pr/image-9-kernel`, which descends from that commit and adds 0058,
+      # 0059 and 0060; the one later commit on that branch changes only docs.
+      # A fresh clone reaches the pin through that branch. Do not re-pin to
+      # `osb/pr/rtw89-leaving-flush` or `osb/pr/mt76-usb-tx-leak`: each carries
+      # only part of the series. If this branch is squash-merged, re-pin to the
+      # resulting fork `main` commit. The whole series applies to v7.2 with its
+      # post-apply gate green.
       # Island v2026.9.4: artifact-bound Rock qualification passed 2026-09-15.
       # Scope/receipts: docs/kernel-build-from-source.md, RGA ownership section.
       # Changes require independent exact-head review before merge.
-      patches_git_url: https://github.com/CERALIVE/rk3588-kernel-patches.git
-      patches_commit: bc7e44fa35d3eded23567dd48e65f6dc799f4b34
+      # No B-key patch on top: the fork candidate 0052 (FULL_CARD_POWER_OFF#
+      # off-on delay) was refuted on hardware and retired. The ROCK 5B+ slot
+      # power order is set by the boot script instead:
+      # docs/rock5bplus-internal-modem.md.
+      # The fork series adds two upstream mt76 commits to that 32-member base, in
+      # upstream order: f5dd4833463e (pad failure leaves the skb to its caller) and
+      # 82856da2d3b6 (USB transmit frees the skb on every error). The second alone
+      # frees a skb twice when padding fails, so neither may be dropped singly.
+      # No MediaTek USB Wi-Fi driver is enabled without this pair.
+      # It also adds one first-party rtw89 patch: 0060 adds a per-station flush
+      # that drops the frames still queued in hardware for a station mac80211
+      # removes or de-authorizes, and key removal after a station interface has
+      # left its AP takes the same drop. Every other flush keeps the stock wait.
+      patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
+      patches_commit: 2e321ba8e5f8e0c281296ae866da73d71e590039
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -320,7 +339,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 32-member series applied and the resolved
+      # pinned commit, with this exact 35-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -328,13 +347,29 @@ variants:
       # base spelled its own three components. A "7.2-ceralive-rk3588" spelling
       # looks right, matches the tag, and would fail build-kernel.sh's own
       # `kernelrelease != KERNEL_RELEASE` assertion before one object compiles.
-      # package_version uses KERNELVERSION + -ceralive<revision>; revision 9
-      # disables the family's excluded GPU, datacenter NIC and Intel IPU drivers.
-      # The source and PR #28 patch pins are unchanged; revisions 1 to 8 are
-      # immutable. Tagging, the two-board drill and publication remain owner steps.
+      # Revision 11 adds explicit rfkill configuration to revision 9. Revision 10
+      # (0052 plus rfkill) was built only as an unpublished candidate; it is retired.
+      # package_version uses KERNELVERSION + -ceralive<revision>; revision 8
+      # re-tags revision 7's kernel (nftables reject for NetworkManager shared mode and
+      # Rock 5B+ sink-first Type-C through the PR #28 patch pin) on a master that carries
+      # the unattended-rollback boot.scr fix (PR #229) and the real-Avahi contract wait fix;
+      # revisions 1 to 7 are never reissued. Revision 6 has an identity Release but was
+      # never published to APT; revision 7's release run failed in the Avahi contract.
       local_version: -ceralive-rk3588
       kernel_release: 7.2.0-ceralive-rk3588
-      package_version: 7.2.0-ceralive9
+      # Revision 9 adds the Rock board ramoops DT reservation at kernel build time.
+      # Revision 11 combines revision 9's ramoops reservation with the explicit
+      # rfkill configuration, without 0052; neither revision 9's nor the retired
+      # revision 10's bytes are reissued under this version.
+      # Revisions 12 to 15 are claimed by unmerged candidates and are not used.
+      # Revision 16 adds the mt76 USB transmit fixes (0058, 0059), the rtw89
+      # flush_sta drop (0060), the MediaTek USB Wi-Fi drivers and the dummy network
+      # driver to revision 11.
+      # Revision 17 is revision 16 with the hardware classes excluded by the RK3588
+      # family policy disabled as well (GPU, datacenter NIC and Intel IPU drivers;
+      # CERALIVE revision 9). It is not built yet: build, drill and pin it before an
+      # image uses it, and recapture tests/fixtures/kernel-firmware-v7.2.json.
+      package_version: 7.2.0-ceralive17
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -393,6 +428,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive1+test1
+      package_version: 7.2.0-ceralive16+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip

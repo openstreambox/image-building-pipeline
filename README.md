@@ -275,6 +275,88 @@ leftover CI access before sshd starts. Legacy single-slot images require a full
 re-flash because their data partition overlaps the new B-slot extent; they cannot
 be converted by OTA.
 
+### Single signed image apt source (fork release, opt-in)
+
+Set `CERALIVE_IMAGE_APT_SOURCE=1` on a fork release
+(`CERALIVE_FORK_RELEASE=1` with an update-channel preset,
+`CERALIVE_OS_RELEASE_VERSION` and `CERALIVE_DEBIAN_SNAPSHOT`). Also set
+`CERALIVE_IMAGE_APT_KEYRING_FILE` (public OpenPGP keyring) and
+`CERALIVE_EXPECT_IMAGE_APT_FPRS` (its exact primary fingerprints). The
+image then ships one apt source, `<channelUrl>/apt/`, with two suites:
+
+- `<board>-<os version>` carries exactly the packages in the image's
+  lock;
+- `<board>-<os version>-emergency` is normally empty.
+
+The build keeps its Debian and first-party sources through the
+application layer's last apt transaction. Then
+`mkosi/runtime/image-apt-source.sh` writes the following and asserts
+that nothing else ships:
+
+- `openstreambox.sources`;
+- the keyring;
+- `preferences.d/openstreambox-origin`: first-party names 990, that
+  host 500, installed versions 100, any other source -1;
+- `/usr/lib/ceralive/image-apt-source.json`.
+
+The legacy origin and local-override pins are replaced. The update
+capabilities are derived again from the new pin and leave out
+`kernel-apt-stage`. The first-party archive's client credentials stay
+installed for the add-on downloader, which does not use apt. They are never
+exported or served by the image apt source, so they get no origin stanza.
+Boot-package holds and the reprune hook are unchanged. Normal builds are
+unaffected.
+
+The build also writes `<stamp>.debs.tar` next to the lock, before any
+artifact is assembled. It holds every `.deb` the image installed except the
+credentials:
+- the staged non-Debian files, matched to their lock rows by SHA-256 and
+  control fields;
+- the Debian rows from the build's own dated snapshot pockets, with each
+  pocket's `InRelease` verified against the image's Debian archive keyring
+  and each file matched to the lock by digest.
+
+The tar also keeps each pocket's `InRelease` and `Packages.xz`, plus
+`SHA256SUMS` and `export.json`, which records the pocket and `Filename`
+per row. The published image suite can then be byte-identical to what the
+image runs, without refetching anything later.
+
+### Dated Debian build inputs and image SBOM
+
+Set `CERALIVE_DEBIAN_SNAPSHOT=YYYYMMDDTHHMMSSZ` for a build with
+the pinned mkosi version. Use a verified UTC archive import time for Debian
+and Debian Security. mkosi and the runtime install both use the dated base and
+security pockets. mkosi 26 omits the updates pocket in snapshot mode. On-device
+APT keeps its usual sources. A failed snapshot fetch has no live-mirror
+fallback. The normal build leaves the option unset.
+
+The date covers Debian archive resolution during target rootfs assembly.
+The rootfs records the date, scope, and exclusions in
+`/usr/lib/ceralive/build-lock/debian-snapshot.json`. The package lock and SBOM
+carry the same record. The exclusions cover RAUC packaging sources and
+builder APT inputs, the bundle-time live install of squashfs-tools and
+native RAUC dependencies, and host disk assembly tools, including fallback
+live e2fsprogs installs. Independently pinned kernel inputs and staged vendor
+and first-party packages have their own provenance.
+
+A warm mkosi cache can supply both authenticated pockets for the same date and
+may skip network metadata sync. The runtime APT update still runs with both
+dated pockets and fails on any update error. Each pocket needs its
+target-architecture Packages index. A binary-all index alone is incomplete.
+
+The build writes `*.sbom.cdx.json` and its SHA-256 sidecar next to the package lock and
+image artifacts. The CycloneDX inventory covers installed binary packages with
+their source package identities and a selected file subset. Directly pinned
+vendor packages use their source repository in the package URL. That subset includes
+CeraUI, srtla_send and MediaMTX executables, kernel and initramfs files, the
+boot.scr injected into RK3588 slots, and raw-gap bootloader blobs. Firmware
+package hashes describe the package archives. Per-file firmware content and
+factory boot-partition scripts are outside the subset. The reusable candidate
+workflow accepts the date through its `debian_snapshot` input, verifies the
+actual raw XZ, decompressed raw data and renamed RAUC bundle against the SBOM,
+and retains both SBOM files in the candidate upload. Public release promotion
+requires separate SBOM publication wiring.
+
 ## Directory Structure
 
 ```
@@ -879,7 +961,20 @@ First-party package versions are selected from
 to both architectures. When release builds produce different Debian versions per
 architecture, `package[amd64]=version` and `package[arm64]=version` override that
 generic entry. Resolution remains exact: the selected version is matched against
-the GPG-verified architecture index before its `.deb` is downloaded.
+the GPG-verified architecture index before its `.deb` is downloaded. The
+exceptions are two arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
+`1.24.2-2~ceralive.3+osb3`, with the fm350gl `+CGCONTRDP` fix, the two-digit AcT
+`+CREG`/`+CGREG`/`+CEREG` fix and the fm350gl radio cycle after `CME 5847`
+([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb3--2026-12-01)),
+and the sender `srtla` `4.2.0+osb2`, with reloaded-uplink registration, fresh-link
+probation, signal handlers installed before startup and reload lookups off the packet loop
+([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb2-2026-11-30)).
+They are not in that index, so a build supplies them through `--first-party-local-debs`,
+and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
+Every package a build takes from `--first-party-local-debs` is pinned in the
+image to the version it installed (`/etc/apt/preferences.d/ceralive-local-override`,
+priority 1001), so a newer apt.ceralive.tv build of the same name never becomes
+the candidate and the device never offers it as a package update.
 
 The engine pin is `cerastream=2026.12.0`, the minimum version required by
 CeraUI v2026.12.0. The engine provides
@@ -1429,7 +1524,13 @@ I watch". Three independent causes, so three fixes.
 **The journal now has a budget, and it is a budget against `/data`.**
 `/etc/systemd/journald.conf.d/10-ceralive-journal.conf` sets
 `Storage=persistent` with an explicit `SystemMaxUse=256M`, `SystemKeepFree=1G`
-and `SystemMaxFiles=16`. `/var/log` is bind-mounted from `/data/log`, so an
+and `SystemMaxFiles=100`, journald's own default. Those three bind;
+`MaxRetentionSec=100year` never does. journald counts a file's age from where
+the file starts, and without a clock at boot that is the fixed build date. With
+a real age limit, a board with short boots lost every earlier boot at each
+start once the build was a month old. From then on a boot leaves two or three
+small archived files, so at 16 files the journal reached back about seven
+boots. `/var/log` is bind-mounted from `/data/log`, so an
 unbounded journal does not merely lose logs — it competes with the OTA download
 directory, the cert store and the CeraUI config for the one partition that
 survives a slot swap. `RateLimitIntervalSec=`/`RateLimitBurst=` are journald's
@@ -1764,17 +1865,21 @@ WirePlumber picks that profile deterministically whenever the card enumerated on
 which is the case on any board probed with HDMI audio present. When the card was
 probed with no signal at all, ACP can describe no input profile, the card parks at
 `off`, and `hw:CARD=HDMIIN` is absent from the engine's device list until the card
-is re-enumerated. The image installs the root-owned, mode-0755 helper
-`/usr/libexec/ceralive/ceralive-audio-reprobe` for the engine to request this when
-the operator selects a kernel card with no PipeWire node. It accepts only an exact
-ALSA card id, sends remove, add and then change for that card, and limits attempts
-to one per card per 30 seconds, including failures. The change is required: udev
-marks a card `SOUND_INITIALIZED` only on a change event, and PipeWire skips a card
-without it, so remove and add alone take the card out of PipeWire until its next
-change event, normally the next boot. Each udev command has a one-second limit.
-The engine must still observe a usable node; helper success alone proves no audio.
-Host tests cover the helper and installation; boot-without-signal recovery on a
-physical receiver remains unqualified. The `pro-audio` floor that
+is re-enumerated. On RK3588 this is the normal boot order, not a corner case:
+WirePlumber probes the card about 0.3 s after `ceralive-hdmirx-edid` raises
+hot-plug, before any source can answer. `ceralive-hdmirx-audio-watch.service`
+therefore queries the receiver's DV timings every 2 s while the card is not known to
+be healthy. Once a signal is locked and PipeWire lists the card parked at `off`, with
+no input profile and no node, it asks
+`/usr/libexec/ceralive/ceralive-audio-reprobe HDMIIN` to re-enumerate that card
+alone (at most 3 accepted attempts per signal episode, at least 35 s apart). A
+healthy card is left alone: the watcher stops querying the receiver and re-reads
+PipeWire once a minute, re-opening an episode only if the card is parked again (for
+example after a WirePlumber restart). The service runs as root with no capabilities,
+a read-only system and write access only to `/run/ceralive`, which its tmpfiles.d entry creates at boot (0755 root) so the sandbox can be set up. Status readers do not depend on that mode: the attention status lives in `/run/ceralive-attention-status`. The helper sends
+a udev `remove` and then a `change`: `78-sound-card.rules` sets
+`SOUND_INITIALIZED` only on `change`, and PipeWire ignores a card without it, so an
+`add` would leave the card removed. The `pro-audio` floor that
 used to cover that case is removed: it published a capture node whose PCM cannot
 start without a signal (`set_hw_params: Link has been severed`), and the engine's
 always-on meter then leaked one PipeWire capture pipeline every 30 s against it —
@@ -2004,3 +2109,17 @@ This project is dual-licensed under either:
 - Apache-2.0 (see LICENSE-APACHE)
 
 You may choose either license.
+
+### Update identity in the release record
+
+The profile resolver emits `UPDATE_BOARD` from the board manifest filename only
+when that profile declares `os-updates`. Both rootfs writers include it with
+`UPDATE_COMPATIBLE` (the same `COMPATIBLE_STRING` used by RAUC) and `KERNEL_ARCH`
+(the profile's `ARCH`). `FAMILY` selects the kernel package suffix. An empty
+update slug means no image updates are offered; a family name alone grants
+nothing. In particular, this metadata does not qualify a new boot or recovery
+adapter, publish a channel, or change signing keys. The Orange Pi product slug
+remains distinct from its Armbian board ID.
+
+Power-key behaviour and the local confirmation API: [power button](docs/power-button.md)
+(draft; two-board bench qualification pending).

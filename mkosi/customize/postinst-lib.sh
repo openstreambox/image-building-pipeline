@@ -83,6 +83,8 @@ CERALIVE_POSTINST_MODULES=(
   persistence.sh
   services.sh
   tls-ssh.sh
+  update-preset.sh
+  remote-access.sh
 )
 
 for _ceralive_postinst_module in "${CERALIVE_POSTINST_MODULES[@]}"; do

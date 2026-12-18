@@ -6,6 +6,12 @@
 # about how the board reaches, and is reached over, a network —
 #
 #   * configure_networking      NetworkManager + mDNS + the resolved stub symlink
+#   * setup_nm_share_helper_shims  no-op modprobe entries for the NAT helpers NM
+#                               probes in shared mode and this kernel lacks
+#   * setup_nm_modem_ordering   NetworkManager after ModemManager, so shutdown
+#                               stops NetworkManager first
+#   * select_upstream_regdb     the upstream-signed regulatory.db, the only one the
+#                               kernel accepts, so the Wi-Fi country can apply
 #   * install_interface_naming  the eth0/eth1/wlan0 .link units SRTLA bonding globs
 #     (+ link_path_match)       depend on, and the loose rp_filter multi-WAN needs
 #   * setup_provisioning        the first-boot WiFi AP + captive portal, i.e. how a
@@ -40,6 +46,47 @@ if ! declare -F die >/dev/null 2>&1; then
 fi
 
 # --- 8. Networking (verbatim from postinst section 8) ---------------------
+# NetworkManager probes six NAT protocol helpers on every shared-mode activation
+# (hotspot, shared-LAN port); this kernel builds none of them, so each probe logged
+# an <error>. The committed modprobe.d fragment makes those lookups no-ops.
+# CERALIVE_MODPROBE_DIR overrides the target directory for the offline test.
+setup_nm_share_helper_shims() {
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/ceralive-nm-share-helpers.modprobe.conf" ]] \
+    || die "nm share helper shim not found: ${src}/ceralive-nm-share-helpers.modprobe.conf (is \$SRCDIR/runtime mounted?)"
+  local dir="${CERALIVE_MODPROBE_DIR:-/etc/modprobe.d}"
+  log "silencing NetworkManager's probes for NAT helpers this kernel does not build (${dir})"
+  install -D -m 0644 "${src}/ceralive-nm-share-helpers.modprobe.conf" "${dir}/ceralive-nm-share-helpers.conf"
+}
+
+# NetworkManager after ModemManager, so a shutdown stops CeraUI and NetworkManager
+# before ModemManager instead of all three in parallel. Ordering only; the reasons
+# are in the committed drop-in. CERALIVE_NM_DROPIN_DIR overrides the target
+# directory for the offline tests.
+setup_nm_modem_ordering() {
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/ceralive-nm-after-modemmanager.dropin.conf" ]] \
+    || die "nm modem ordering drop-in not found: ${src}/ceralive-nm-after-modemmanager.dropin.conf (is \$SRCDIR/runtime mounted?)"
+  local dir="${CERALIVE_NM_DROPIN_DIR:-/etc/systemd/system/NetworkManager.service.d}"
+  log "ordering NetworkManager after ModemManager (shutdown stops NetworkManager first)"
+  install -D -m 0644 "${src}/ceralive-nm-after-modemmanager.dropin.conf" "${dir}/20-ceralive-after-modemmanager.conf"
+}
+
+# The kernel trusts only the upstream regdb signing keys, and Debian's
+# wireless-regdb defaults to its own signature, which leaves cfg80211 on the world
+# domain and makes every `iw reg set` a silent no-op. The selection and its build
+# gate live in runtime/regdb-upstream.sh, which the app layer reuses to check the
+# sealed rootfs. REGDB_ROOT redirects both for the offline test.
+select_upstream_regdb() {
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/regdb-upstream.sh" ]] \
+    || die "regdb selection not found: ${src}/regdb-upstream.sh (is \$SRCDIR/runtime mounted?)"
+  # shellcheck source=mkosi/runtime/regdb-upstream.sh
+  source "${src}/regdb-upstream.sh"
+  regdb_select_upstream || die "could not select the upstream-signed regulatory.db"
+  regdb_verify_upstream || die "the selected regulatory.db is not the upstream-signed one the kernel accepts"
+}
+
 configure_networking() {
   log "configuring networking (NetworkManager + mDNS)"
   echo "ceralive" >/etc/hostname
@@ -97,6 +144,19 @@ wifi.scan-rand-mac-address=yes
 [connection-eth0-llv4]
 match-device=interface-name:eth0
 ipv4.link-local=3
+
+# Wi-Fi power saving off. The kernel turns it on by default for client radios,
+# and the drivers measured (rtw88, rtw89, mt7921u, mt7925u) honour it. The access
+# point then holds packets for the box until the radio next wakes: round trips to
+# an idle box take 50 to 200 ms instead of about 1 ms. On a bonded uplink that
+# can delay the receiver's answers, and the sender then moves traffic off a good
+# Wi-Fi link (seen with rtw89, not with rtw88); on a box that relays for another
+# one it can delay the stream itself. The match covers every Wi-Fi device, but
+# the kernel applies the setting in client mode only, so a hotspot does not
+# change. A profile that sets 802-11-wireless.powersave keeps its own value.
+[connection-wifi-powersave]
+match-device=type:wifi
+wifi.powersave=2
 EOF
 
   # dns=systemd-resolved above makes NetworkManager DELEGATE DNS to resolved (it
@@ -395,4 +455,50 @@ setup_dongle_netns_retirement() {
     "${unit_dir}/ceralive-dongle-netns-retire.service"
 
   enable_service ceralive-dongle-netns-retire.service
+}
+
+setup_cellular_clat() {
+  local src="${CERALIVE_RUNTIME_SRC:?}"
+  install -D -m 0755 "${src}/ceralive-clat.py" /usr/lib/ceralive/ceralive-clat
+  install -D -m 0644 "${src}/ceralive-clat.service" /usr/lib/systemd/system/ceralive-clat.service
+  # The package's single system-wide translator is not our per-link service.
+  systemctl mask tayga.service
+  enable_service ceralive-clat.service
+}
+
+# RM520N USB 2 quirk: udev starts ceralive-modem-usbspeed@<usb device>.service
+# for every added 2c7c:0801 device; nothing is enabled. All three files sit in
+# the admin tier with basenames the modem-support companion never ships
+# (manifests/modem-support-ownership.txt).
+setup_modem_usbspeed() {
+  local src="${CERALIVE_RUNTIME_SRC:?}"
+  local sbin_dir="${MODEM_USBSPEED_SBIN_DIR:-/usr/local/sbin}"
+  local unit_dir="${MODEM_USBSPEED_UNIT_DIR:-/etc/systemd/system}"
+  local rules_dir="${MODEM_USBSPEED_RULES_DIR:-/etc/udev/rules.d}"
+  install -D -m 0755 "${src}/ceralive-modem-usbspeed.py" "${sbin_dir}/ceralive-modem-usbspeed"
+  install -D -m 0644 "${src}/ceralive-modem-usbspeed@.service" "${unit_dir}/ceralive-modem-usbspeed@.service"
+  install -D -m 0644 "${src}/99-ceralive-modem-usbspeed.rules" "${rules_dir}/99-ceralive-modem-usbspeed.rules"
+}
+
+# FM350-GL carrier unlock (ceralive-modem-carrierlock), udev-started per
+# 0e8d:7127 device. Same tier and layout as setup_modem_usbspeed; basenames the
+# modem-support companion never ships (manifests/modem-support-ownership.txt).
+setup_modem_carrierlock() {
+  local src="${CERALIVE_RUNTIME_SRC:?}"
+  local sbin_dir="${MODEM_CARRIERLOCK_SBIN_DIR:-/usr/local/sbin}"
+  local unit_dir="${MODEM_CARRIERLOCK_UNIT_DIR:-/etc/systemd/system}"
+  local rules_dir="${MODEM_CARRIERLOCK_RULES_DIR:-/etc/udev/rules.d}"
+  install -D -m 0755 "${src}/ceralive-modem-carrierlock.py" "${sbin_dir}/ceralive-modem-carrierlock"
+  install -D -m 0644 "${src}/ceralive-modem-carrierlock@.service" "${unit_dir}/ceralive-modem-carrierlock@.service"
+  install -D -m 0644 "${src}/99-ceralive-modem-carrierlock.rules" "${rules_dir}/99-ceralive-modem-carrierlock.rules"
+}
+
+# ModemManager port hints: ID_MM_PORT_IGNORE on the RM520N's secondary AT port
+# (see the rules file for why). Admin tier,
+# basename never shipped by the modem-support companion
+# (manifests/modem-support-ownership.txt).
+setup_modem_port_hints() {
+  local src="${CERALIVE_RUNTIME_SRC:?}"
+  local rules_dir="${MODEM_PORT_HINTS_RULES_DIR:-/etc/udev/rules.d}"
+  install -D -m 0644 "${src}/78-ceralive-modem-port-hints.rules" "${rules_dir}/78-ceralive-modem-port-hints.rules"
 }
