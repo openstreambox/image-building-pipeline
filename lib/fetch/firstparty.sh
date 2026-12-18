@@ -217,6 +217,18 @@ debian_rebuild_rows() {
   [[ -z "${rows}" ]] || printf '%s\n' "${rows}"
 }
 
+# require_debian_rebuild_source: without a local override directory nothing supplies the reviewed
+# rebuilds, and the image would keep the stock packages without a word. Stop a real fetch then,
+# unless the build opted out (see the manifest header).
+require_debian_rebuild_source() {
+  local rebuilds
+  [[ -z "${DRY_RUN}" && -z "${CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR:-}" ]] || return 0
+  rebuilds="$(debian_rebuild_rows)" \
+    || die "unreadable reviewed Debian rebuild manifest: ${DEBIAN_REBUILD_DEBS_FILE}"
+  [[ -z "${rebuilds}" ]] \
+    || die "reviewed Debian rebuilds for ${ARCH} are not supplied: $(awk '{printf "%s%s=%s", s, $1, $2; s=" "}' <<<"${rebuilds}"); put the .debs in one directory and name it in CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR (--first-party-local-debs of ci/build-hardware-candidates.sh)"
+}
+
 _debian_rebuild_manifest_rows() {
   awk -v arch="${ARCH}" '
     $1 ~ /^#/ || NF == 0 { next }
@@ -364,6 +376,7 @@ fetch_first_party() {
     if [[ -n "${CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR:-}" ]]; then
       first_party_local_overrides "${debs}" "${CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR}"
     else
+      require_debian_rebuild_source
       printf '[]\n' >"${DEST}/first-party-local-override.json"
     fi
     # A downstream rebuild (+osbN) exists only as the reviewed local file. Never ask a
