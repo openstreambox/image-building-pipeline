@@ -90,6 +90,37 @@ else
 	echo "== SKIP real privilege-drop contract (set CERALIVE_RUN_REAL_PRIVILEGE_DROP_CONTRACT=required) =="
 fi
 
+# The probe user also has to be able to ENTER the run directory. Below a private
+# TMPDIR it cannot, and then every index is empty: the mode-0700 check passes for
+# the wrong reason and the consumer check fails for a reason that is not the
+# helper's. Move the fixture to a shared temp directory instead of skipping.
+unprivileged_can_enter() {
+	if [[ "$(id -u)" == "0" ]]; then
+		runuser -u nobody -- test -x "$1"
+	else
+		sudo -n -u nobody -- test -x "$1"
+	fi
+}
+if [[ "${PRIVILEGE_DROP}" -eq 1 ]] && ! unprivileged_can_enter "${RUN_DIR}"; then
+	private_run_dir="${RUN_DIR}"
+	for shared_tmp in /tmp /var/tmp; do
+		candidate="$(mktemp -d "${shared_tmp}/mkosi-package-staging.XXXXXX")" || continue
+		chmod 755 "${candidate}"
+		if unprivileged_can_enter "${candidate}"; then
+			cp -a "${private_run_dir}/." "${candidate}/"
+			RUN_DIR="${candidate}"
+			break
+		fi
+		rm -rf "${candidate}"
+	done
+	rm -rf "${private_run_dir}"
+	[[ "${RUN_DIR}" != "${private_run_dir}" ]] || {
+		printf 'FAIL no temp directory that the unprivileged probe user can enter\n' >&2
+		exit 1
+	}
+	ORCHESTRATOR_SOURCES="${RUN_DIR}/orchestrator-sources.sh"
+fi
+
 for class in bsp firstparty; do
 	install -d -m 0700 "${RUN_DIR}/blocked/${class}"
 	install -m 0644 "${RUN_DIR}/private-download/demo_1.0_arm64.deb" \
