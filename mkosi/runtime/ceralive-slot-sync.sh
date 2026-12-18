@@ -394,11 +394,24 @@ gate_other_slot_pending() {
   # Reuse the same RAUC status snapshot for both slots throughout preflight.
   [[ -n "${RAUC_STATUS_JSON}" ]] || load_rauc_status
   resolve_other_rootfs_slot || return 1
-  if json_has_object "${OTHER_SLOT_OBJECT}" installed && ! json_has_object "${OTHER_SLOT_OBJECT}" activated; then
-    REFUSE_REASON="other-slot-pending-activation"
-    return 1
+  local installed activated stamp count install_time activation_time marker primary
+  REFUSE_REASON="other-slot-pending-activation"
+  primary=$(json_field "$RAUC_STATUS_JSON" boot_primary)
+  [[ -n "$primary" && $(json_field "$(json_slot_object "$RAUC_STATUS_JSON" "$primary")" state) == booted ]] || return 1
+  installed=$(kernel_json_object "${OTHER_SLOT_OBJECT}" installed)
+  [[ -n "$installed" ]] || return 0
+  stamp=$(json_field "$installed" timestamp)
+  install_time=$(rauc_activation_stamp "$stamp") || return 1
+  activated=$(kernel_json_object "${OTHER_SLOT_OBJECT}" activated)
+  if [[ -n "$activated" ]]; then
+    activation_time=$(rauc_activation_stamp "$(json_field "$activated" timestamp)") || return 1
+    [[ "$install_time" > "$activation_time" ]] || return 0
   fi
-  return 0
+  [[ "$installed" =~ \"count\"[[:space:]]*:[[:space:]]*([1-9][0-9]*)[[:space:]]*[,}] ]] || return 1
+  count="${BASH_REMATCH[1]}"
+  marker="${UPDATE_STATE_DIR}/activation-taken-back"
+  [[ -f "$marker" && ! -L "$marker" ]] || return 1
+  cmp -s -- "$marker" <(printf '%s\n' "$OTHER_SLOT_NAME $stamp $count")
 }
 
 gate_hawkbit_idle() {

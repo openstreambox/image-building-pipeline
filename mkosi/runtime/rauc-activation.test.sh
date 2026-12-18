@@ -30,6 +30,11 @@ cat >"$TMP/bin/dpkg" <<'EOF'
 [ "$*" = '--print-architecture' ] || exit 9
 printf '%s\n' "$FIXTURE_ARCH"
 EOF
+cat >"$TMP/bin/busctl" <<'EOF'
+#!/bin/sh
+[ "$*" = 'get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation' ] || exit 9
+printf 's "%s"\n' "${RAUC_OPERATION_FIXTURE:-idle}"
+EOF
 cat >"$TMP/bin/rauc" <<'EOF'
 #!/bin/sh
 case "$*" in
@@ -40,7 +45,7 @@ case "$*" in
   *) exit 9 ;;
 esac
 EOF
-chmod +x "$TMP/bin/id" "$TMP/bin/rauc" "$TMP/bin/dpkg"
+chmod +x "$TMP/bin/id" "$TMP/bin/rauc" "$TMP/bin/dpkg" "$TMP/bin/busctl"
 export PATH="$TMP/bin:$PATH" RAUC_CALLS="$TMP/calls" FIXTURE_STATUS="$TMP/status"
 export CERALIVE_ACTIVATION_STATE_DIR="$TMP/state" CERALIVE_STREAMING_MARKER="$TMP/run/streaming"
 export CERALIVE_ACTIVATION_LOCK="$TMP/activation.lock"
@@ -61,6 +66,7 @@ EOF
     printf "RAUC_SYSTEM_SLOTS='rootfs.0 %s'\n" "${target_slot:-rootfs.1}"
     printf "RAUC_SLOT_STATUS_INSTALLED_TIMESTAMP_2='%s'\n" "${installed_at:-2026-09-23T12:00:00Z}"
     printf "RAUC_SLOT_STATUS_ACTIVATED_TIMESTAMP_2='%s'\n" "${activated_at:-2026-09-22T12:00:00Z}"
+    printf "RAUC_SLOT_STATUS_BUNDLE_VERSION_2='%s'\n" "${bundle_version:-2026.9.23}"
     if [[ ${install_count-4} != missing ]]; then
       printf "RAUC_SLOT_STATUS_INSTALLED_COUNT_2='%s'\n" "${install_count-4}"
     fi
@@ -174,6 +180,33 @@ done
 count_calls 4
 ok 'an empty legacy rootfs marker requires an explicit re-arm'
 
+pending_status
+printf '%s\n' '{"schema":1,"channel":"stable","version":"2026.9.23","stagedAt":1234,"installedImage":{"slot":"rootfs.1","installedAt":"2026-09-23T12:00:00Z","installedCount":4}}' >"$TMP/state/os-staged.json"
+printf '%s\n' '{"schema":1,"channel":"stable","version":"2026.9.23","stagedAt":1234,"serial":4,"origin":"owner"}' >"$TMP/state/os-taken-back.json"
+"$SCRIPT" --arm
+if RAUC_OPERATION_FIXTURE=installing "$SCRIPT" --take-back; then fail 'busy installer allowed take-back'; fi
+[[ -f "$TMP/state/activation-armed" ]] || fail 'busy installer lost the arm'
+"$SCRIPT" --take-back || fail 'take-back refused the current pending install'
+"$SCRIPT" --take-back || fail 'retry refused the same cancellation'
+grep -Fxq 'rootfs.1 2026-09-23T12:00:00Z 4' "$TMP/state/activation-taken-back" || fail 'take-back lost install identity'
+[[ ! -e "$TMP/state/activation-armed" ]] || fail 'take-back left the shutdown arm in place'
+if "$SCRIPT" --arm; then fail 'operator re-armed a taken-back install'; fi
+"$SCRIPT"
+count_calls 4
+install_count=5 pending_status
+"$SCRIPT" --arm || fail 'cancellation leaked into a later install with the same timestamp'
+if "$SCRIPT" --take-back; then fail 'old intent cancelled a different install'; fi
+grep -Fxq 'rootfs.1 2026-09-23T12:00:00Z 5' "$TMP/state/activation-armed" || fail 'old intent cleared the new arm'
+printf '%s\n' '{"schema":1,"channel":"stable","version":"2026.9.23","stagedAt":1234}' >"$TMP/state/os-staged.json"
+if "$SCRIPT" --take-back; then fail 'identity-less receipt allowed take-back without an install witness'; fi
+printf '%s\n' '{"schema":1,"channel":"stable","version":"2026.9.23","stagedAt":1234,"serial":4,"origin":"owner","installKey":"rootfs.1 2026-09-23T12:00:00Z 5"}' >"$TMP/state/os-taken-back.json"
+bundle_version=2026.9.24 install_count=5 pending_status
+if "$SCRIPT" --take-back; then fail 'install witness allowed take-back of another version'; fi
+install_count=5 pending_status
+"$SCRIPT" --take-back || fail 'identity-less receipt refused a matching install witness'
+[[ ! -e "$TMP/state/activation-armed" ]] || fail 'take-back of identity-less receipt left the arm'
+ok 'take-back fences operator arm, persists the exact install and leaves later installs alone'
+
 install_count=missing pending_status
 if "$SCRIPT" --arm; then fail 'armed a rootfs with no install count'; fi
 [[ ! -e "$TMP/state/activation-armed" ]] || fail 'incomplete identity created an arm'
@@ -200,12 +233,14 @@ enable_service() { [[ "$1" == ceralive-rauc-activate.service ]] || fail 'wrong u
 for fixture_arch in arm64 amd64; do
   export FIXTURE_ARCH="$fixture_arch"
   setup_rauc_activation
+  grep -Fxq 1 "$CERALIVE_RAUC_ACTIVATE_HELPER_DIR/rauc-take-back-version" \
+    || fail "$fixture_arch did not advertise the take-back helper"
   if [[ "$fixture_arch" == amd64 ]]; then boot_mount=/boot/efi; else boot_mount=/boot; fi
   grep -Fxq "RequiresMountsFor=$boot_mount" "$CERALIVE_RAUC_ACTIVATE_UNIT_DIR/ceralive-rauc-activate.service" \
     || fail "$fixture_arch rendered wrong boot mount"
   grep -Fxq "RequiresMountsFor=/data $boot_mount" "$CERALIVE_RAUC_ACTIVATE_UNIT_DIR/ceralive-rauc-arm@.service" \
     || fail "$fixture_arch arm template rendered wrong boot mount"
-  systemd-analyze verify --root "$TMP/root" ceralive-rauc-activate.service ceralive-rauc-arm@arm.service \
+  systemd-analyze verify --root "$TMP/root" ceralive-rauc-activate.service ceralive-rauc-arm@arm.service ceralive-rauc-arm@take-back.service \
     >"$TMP/rendered-verify" 2>&1 || { command cat "$TMP/rendered-verify"; fail "$fixture_arch rendered verify"; }
 done
 ok 'actual installer renders and verifies arm64 /boot and amd64 /boot/efi'

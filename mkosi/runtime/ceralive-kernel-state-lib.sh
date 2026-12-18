@@ -24,6 +24,12 @@ kernel_utc_timestamp_valid() {
     date -u -d "$1" +%s >/dev/null 2>&1
 }
 
+# RAUC's UTC timestamps compare at the same millisecond precision as CeraUI.
+rauc_activation_stamp() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z$ ]] || return 1
+  LC_ALL=C date -u -d "$1" +%Y%m%d%H%M%S%3N
+}
+
 # Adopted shared kernel reason vocabulary; journal detail is never serialized.
 kernel_reason_json() {
   case "$1" in
