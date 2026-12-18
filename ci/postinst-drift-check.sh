@@ -82,7 +82,7 @@ readonly CONSOLIDATED_FUNCS=(
   setup_data_persistence setup_boot_healthcheck setup_cert_rotation
   setup_journald_retention setup_machine_id_persistence setup_journal_dir_gc
   setup_provisioning setup_rtmp_gateway
-  setup_ingest_firewall setup_uplink_sharing_carrier setup_dongle_netns_retirement
+  setup_ingest_firewall setup_ingest_alias setup_uplink_sharing_carrier setup_dongle_netns_retirement
   setup_typec_policy setup_fan_curve apply_board_quirks
   setup_fan_kickstart setup_led_status setup_hdmirx_edid freeze_boot_packages
   setup_cpu_governor setup_pipewire_system_mode setup_dpkg_recovery setup_reset_evidence setup_power_policy

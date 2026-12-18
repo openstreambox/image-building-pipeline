@@ -1,0 +1,36 @@
+[Unit]
+Description=CeraLive saved ingest address (send a publisher's saved address, port and path to the LAN ingest gateway)
+Documentation=https://www.netfilter.org/projects/nftables/
+# SAVED-ADDRESS CARRIER. A publisher on the device hotspot keeps the ingest URL it
+# already has, for example rtmp://172.20.10.1:1935/live/<key>, and still lands in
+# ceralive-rtmp-gateway.service. CeraUI is the DECIDER: it writes the desired
+# state (client zones and saved endpoints) to /run/ceralive/ingest-alias.conf and
+# starts, reloads or stops this unit. /usr/local/sbin/ceralive-ingest-alias is
+# the CARRIER: it validates that file and renders two image-owned artifacts from
+# it, the `ip ceralive_ingest_alias` ruleset and the gateway's config copy.
+# The header of that script holds the mechanism and the record format.
+#
+# The same carrier shape as ceralive-share.service: oneshot, stays active after
+# it exits so reload and stop mean something, reload is apply-only, stop is the
+# teardown.
+After=nftables.service
+# After the ingest firewall so the boundary this alias relies on (no ingest from
+# a WAN uplink) is in place first. The tables are disjoint; this is ordering.
+After=ceralive-ingest-firewall.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ceralive-ingest-alias apply
+# Reload is the same apply: the ruleset load is an atomic replace of our own
+# table and the gateway config is refreshed in place, so a change never opens a
+# gap for a publisher that is already connected.
+ExecReload=/usr/local/sbin/ceralive-ingest-alias apply
+ExecStop=/usr/local/sbin/ceralive-ingest-alias teardown
+
+# NO [Install] SECTION, DELIBERATELY, for the reasons ceralive-share.service
+# gives: the desired state lives on /run and is written by CeraUI at runtime, so
+# there is nothing to apply at boot, and a unit with [Install] would be enabled
+# once by the first-boot `preset-all`.
