@@ -225,21 +225,32 @@ BENCH_BODY="$(head -1 "${WORK}/bench-payload/boot.scr.keep" 2>/dev/null)"
   && ok "the bench-label flashed selector's body is recorded in flashed-selector-bodies.txt" \
   || bad "bench selector changed (rc=${rc}): append ${BENCH_BODY:-?} to mkosi/platform/boot/flashed-selector-bodies.txt"
 # The history is append-only: every body an earlier commit of the file listed is still
-# listed (checks committed history when the tree is a Git checkout; shallow clones check
-# what they have).
-if git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
-  HIST_REL="mkosi/platform/boot/flashed-selector-bodies.txt"
-  dropped=""
+# listed. This needs the full Git history (CI checks out with fetch-depth: 0); a shallow
+# clone or a Git error fails the check rather than comparing HEAD with itself. Outside a
+# Git checkout (a source tarball) there is no history to compare, and it says so.
+HIST_REL="mkosi/platform/boot/flashed-selector-bodies.txt"
+if ! git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+  printf '  note not a Git checkout: append-only history check not run\n'
+elif [[ "$(git -C "${ROOT}" rev-parse --is-shallow-repository 2>/dev/null)" != false ]]; then
+  bad "append-only check needs the full Git history (shallow clone; fetch with --unshallow or fetch-depth: 0)"
+elif ! revs="$(git -C "${ROOT}" log --format=%H -- "${HIST_REL}")" || [[ -z "${revs}" ]]; then
+  bad "cannot list the commits of ${HIST_REL}"
+else
+  dropped="" unreadable=""
   while read -r rev; do
-    [[ -n "${rev}" ]] || continue
+    if ! old_hist="$(git -C "${ROOT}" show "${rev}:${HIST_REL}" 2>/dev/null)"; then
+      # A commit that deletes the file has no copy to read; anything else is an error.
+      git -C "${ROOT}" cat-file -e "${rev}:${HIST_REL}" 2>/dev/null && unreadable+=" ${rev:0:8}"
+      continue
+    fi
     while read -r h; do
       [[ -n "${h}" ]] || continue
       grep -qxF -- "${h}" <<<"${HIST_BODIES}" || dropped+=" ${h:0:12}@${rev:0:8}"
-    done < <(git -C "${ROOT}" show "${rev}:${HIST_REL}" 2>/dev/null | awk '!/^[[:space:]]*(#|$)/ { print $1 }')
-  done < <(git -C "${ROOT}" log --format=%H -- "${HIST_REL}" 2>/dev/null)
-  [[ -z "${dropped}" ]] \
+    done < <(awk '!/^[[:space:]]*(#|$)/ { print $1 }' <<<"${old_hist}")
+  done <<<"${revs}"
+  [[ -z "${dropped}${unreadable}" ]] \
     && ok "no body that an earlier commit of flashed-selector-bodies.txt listed has been removed" \
-    || bad "flashed-selector-bodies.txt is append-only; removed:${dropped}"
+    || bad "flashed-selector-bodies.txt is append-only; removed:${dropped:- none}; unreadable:${unreadable:- none}"
 fi
 # The recorded body is the one read back from the boot partitions of real flashed cards.
 grep -qxF 'f1433eb3366e5bc323df59f26501b1fcb5c9cdaf276879e653e188f28d6b53f6' <<<"${HIST_BODIES}" \

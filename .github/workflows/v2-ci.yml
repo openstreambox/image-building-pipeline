@@ -169,6 +169,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Full history: tests/boot-script-sync.test.sh checks that
+          # flashed-selector-bodies.txt never loses a line an earlier commit had.
+          fetch-depth: 0
           persist-credentials: false
           fetch-depth: 0 # The firmware receipt parity test loads its pinned master oracle.
 
