@@ -10,6 +10,10 @@ source "${repo}/lib/fetch/index.sh"
 source "${repo}/lib/rauc-build/source.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
+# The failure cases die() inside rauc_fetch_debian_packaging, which skips its RETURN
+# trap; give its scratch dirs a TMPDIR this suite removes.
+export TMPDIR="${work}/tmp"
+mkdir -p "${TMPDIR}"
 mkdir -p "${work}/bin" "${work}/fixtures"
 export CURL_FIXTURES="${work}/fixtures" CURL_ATTEMPTS="${work}/attempts"
 export PATH="${work}/bin:${PATH}"

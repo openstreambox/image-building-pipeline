@@ -3,7 +3,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT}/lib/fetch-debs.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "${TMP}"' EXIT
+# The fetch workers below run in subshells, which never run an EXIT trap they
+# inherit. Create fetch/retry.sh's scratch dir here, as the pool parent does in a
+# build, and keep its cleanup in this suite's own trap.
+fetch_scratch_init
+trap 'fetch_scratch_cleanup; rm -rf "${TMP}"' EXIT
 
 # Given the reviewed archive identity, when parsed or compared with signed-index
 # fields, then every axis must agree before the archive can be accepted.

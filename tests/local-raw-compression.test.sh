@@ -6,6 +6,10 @@ PIPELINE_DIR="$(cd "${HERE}/.." && pwd)"
 STAGE="${PIPELINE_DIR}/lib/stages/assemble.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
+# The missing-builder case dies after stage_assemble made its boot payload dir, so
+# the stage never reaches its cleanup; keep that dir inside this suite's scratch.
+export TMPDIR="${TMP}/tmp"
+mkdir -p "${TMPDIR}"
 
 out_dir="${TMP}/images"
 ts="20260829T120000Z"

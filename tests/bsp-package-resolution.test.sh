@@ -15,6 +15,12 @@ source "${AUTH}"
 source "${FETCH}"
 # shellcheck source=../lib/stages/bsp-gate.sh
 source "${PIPELINE_DIR}/lib/stages/bsp-gate.sh"
+# Sourcing fetch-debs.sh replaced the trap above with fetch/retry.sh's own. The
+# workers below run in subshells, which never run an inherited EXIT trap, so the
+# scratch dir is created here, as the pool parent does in a build, and one trap
+# removes both.
+fetch_scratch_init
+trap 'fetch_scratch_cleanup; rm -rf "${TMP}"' EXIT
 
 auto_marker_test_dir="${TMP}/auto-marker"
 mkdir -p "${auto_marker_test_dir}"
