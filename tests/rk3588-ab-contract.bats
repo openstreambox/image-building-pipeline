@@ -669,22 +669,28 @@ done
 : >"$dir/dirtied"
 SHIM
   chmod +x "$shim/systemd-repart"
+  # Keeps a copy of the slot image the assembler formats, so p2 is compared with
+  # exactly what was written rather than with a second, separately formatted build.
+  cat >"$shim/mkfs.ext4" <<SHIM
+#!/bin/sh
+"$(command -v mkfs.ext4)" "\$@" || exit
+for img; do :; done
+cp --sparse=always "\$img" "$dir/slot.img"
+SHIM
+  chmod +x "$shim/mkfs.ext4"
 
-  run env TMPDIR="$dir/tmp" bash "$PIPELINE_DIR/lib/assemble-disk-x86.sh" build \
-    --output "$dir/clean.raw" --no-format --rootfs-tree "$dir/tree"
-  [ "$status" -eq 0 ]
   run env TMPDIR="$dir/tmp" PATH="$shim:$PATH" bash "$PIPELINE_DIR/lib/assemble-disk-x86.sh" build \
     --output "$dir/dirty.raw" --no-format --rootfs-tree "$dir/tree"
   [ "$status" -eq 0 ]
   [ -e "$dir/dirtied" ]
+  [ -s "$dir/slot.img" ]
 
   local start size
   start="$(part_field "$dir/dirty.raw" 2 'First sector')"
   size="$(part_field "$dir/dirty.raw" 2 'Partition size')"
   [ -n "$start" ] && [ -n "$size" ]
-  [ "$(part_field "$dir/clean.raw" 2 'First sector')" = "$start" ]
-  cmp <(dd if="$dir/clean.raw" bs=512 skip="$start" count="$size" status=none) \
-      <(dd if="$dir/dirty.raw" bs=512 skip="$start" count="$size" status=none)
+  [ "$(stat -c %s "$dir/slot.img")" -eq $(( size * 512 )) ]
+  cmp "$dir/slot.img" <(dd if="$dir/dirty.raw" bs=512 skip="$start" count="$size" status=none)
 
   if ! punch_frees_blocks "$dir"; then
     skip "scratch filesystem does not free punched blocks; byte identity verified above"
