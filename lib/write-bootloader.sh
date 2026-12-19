@@ -311,6 +311,10 @@ do_write() {
 
   # Stage loose blobs from any .deb under the BSP dir (Armbian U-Boot package).
   local work; work="$(mktemp -d)"
+  # The identity and readback checks below die() on a bad blob; this script is
+  # always executed, never sourced, so an EXIT trap removes the extracted blobs then.
+  # shellcheck disable=SC2064
+  trap "rm -rf '${work}'" EXIT
   extract_debs "${bsp_dir}" "${work}"
 
   local blob_name sector ddbs sha pkg version blob size
