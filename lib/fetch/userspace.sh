@@ -197,6 +197,11 @@ fetch_rk3588_userspace() {
   log_info "RK3588 userspace set from $(basename "${family}") (${#want[@]} pkgs): ${want[*]}"
   log_info "RK3588 userspace pins: ${RK3588_USERSPACE_DEB_VERSIONS_FILE}"
 
+  # Materialise the shared scratch dir BEFORE the bounded pool forks, as
+  # _fetch_bsp_native does: each worker's retry_transient needs it, and a dir
+  # first created inside a worker subshell is never reaped by the EXIT trap.
+  fetch_scratch_init
+
   _RK3588_USERSPACE_DEBS="${debs}"
   local jobs="${FETCH_JOBS}"; [[ -n "${DRY_RUN}" ]] && jobs=1
   _run_bounded "${jobs}" _fetch_rk3588_userspace_one "${want[@]}" \
