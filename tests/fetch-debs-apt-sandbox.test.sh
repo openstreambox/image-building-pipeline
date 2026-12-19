@@ -242,6 +242,9 @@ mkdir -p "${CTX}/repo/tests/fixtures"
 cp -a "${PIPELINE_DIR}/lib" "${PIPELINE_DIR}/manifests" "${CTX}/repo/"
 cp -a "${TESTS_DIR}/fixtures/apt-sandbox" "${CTX}/repo/tests/fixtures/"
 cp -a "${REPO_ROOT}/versions.yaml" "${CTX}/repo/"
+# A checkout made under umask 077 would leave these unreadable to the rootless
+# leg's unprivileged uid; open up the copy, never the checkout.
+chmod -R a+rX "${CTX}/repo"
 
 run_leg() {
 	local leg="$1" cid rc=0
