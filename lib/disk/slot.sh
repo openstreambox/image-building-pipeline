@@ -11,13 +11,16 @@
 
 # shellcheck source=lib/disk/slot-image.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/slot-image.sh"
+# shellcheck source=lib/shared/slot-region.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../shared/slot-region.sh"
 
 # ---------------------------------------------------------------------------
 # Offline + rootless, matching the rest of this assembler: mkfs.ext4 -d builds a
 # pre-populated ext4 image FROM the directory (no loop mount, no root), sized to the
-# exact slot, then a single dd lands it at the slot's raw offset (conv=notrunc so the
-# surrounding partitions are untouched). An empty rootfs_tree is a no-op: the static
-# --no-format verify path passes "" and only lays GPT geometry.
+# exact slot, then write_slot_region lands it at the slot's raw offset (conv=notrunc
+# so the surrounding partitions are untouched; zero blocks stay holes). An empty
+# rootfs_tree is a no-op: the static --no-format verify path passes "" and only
+# lays GPT geometry.
 # ---------------------------------------------------------------------------
 populate_rootfs_slot() {
   local img="$1" rootfs_tree="$2" part_num="$3" slot_label="$4"
@@ -46,8 +49,8 @@ populate_rootfs_slot() {
   register_scratch "${rootfs_img}"
   SLOT_IMAGE_LABEL="${slot_label}" make_slot_image "${rootfs_tree}" "${rootfs_img}" \
     || die "mkfs.ext4 -d failed populating ${slot_label} from ${rootfs_tree}"
-  dd if="${rootfs_img}" of="${img}" bs="${SECTOR}" seek="${start_sector}" \
-    conv=notrunc status=none
+  write_slot_region "${rootfs_img}" "${img}" "${start_sector}" "${size_bytes}" \
+    || die "could not write the ${slot_label} slot image into ${img}"
   if [[ "${CERALIVE_BUILD_PURPOSE:-full}" == rootfs-measurement ]]; then
     : "${CERALIVE_RETAIN_SLOT_DIR:?measurement slot retention directory required}"
     [[ "${slot_label}" == rootfs_a || "${slot_label}" == rootfs_b ]] \

@@ -2009,7 +2009,9 @@ dev_delta_expected() {
   printf '%s\n' \
     alsa-utils can-utils ffmpeg htop i2c-tools iotop iperf3 lsof nano \
     netcat-openbsd nethogs pciutils socat strace \
-    tcpdump usbutils vnstat | sort
+    tcpdump usbutils vnstat | LC_ALL=C sort
 }
 
-active_pkgs_of() { sed -e 's/#.*//' "$1" | awk 'NF{print $1}' | sort -u; }
+# Byte order (LC_ALL=C) for every sort that feeds comm: a locale collation such
+# as en_US.UTF-8 ignores '-' and '_', and comm then rejects its input as unsorted.
+active_pkgs_of() { sed -e 's/#.*//' "$1" | awk 'NF{print $1}' | LC_ALL=C sort -u; }

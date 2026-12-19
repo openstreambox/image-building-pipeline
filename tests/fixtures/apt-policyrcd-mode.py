@@ -38,12 +38,13 @@ def main(apt_py: str) -> int:
     namespace: dict = {}
     exec(compile(Path(apt_py).read_text(), apt_py, "exec"), namespace)
 
-    root = Path(tempfile.mkdtemp())
-    context = types.SimpleNamespace(root=root)
-    namespace["Apt"].install(context, [])
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        context = types.SimpleNamespace(root=root)
+        namespace["Apt"].install(context, [])
 
-    policy = root / "usr/sbin/policy-rc.d"
-    print("%04o" % stat.S_IMODE(policy.stat().st_mode))
+        policy = root / "usr/sbin/policy-rc.d"
+        print("%04o" % stat.S_IMODE(policy.stat().st_mode))
     return 0
 
 

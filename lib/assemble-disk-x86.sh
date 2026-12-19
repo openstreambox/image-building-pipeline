@@ -58,8 +58,9 @@ source "${HERE}/disk/slot-image.sh"
 # shellcheck source=lib/verify-disk.sh
 source "${HERE}/verify-disk.sh"
 
-# shellcheck source=lib/disk/slot-image.sh
-source "${HERE}/disk/slot-image.sh"
+# write_slot_region: the same punch-then-sparse slot write as the RK3588 assembler.
+# shellcheck source=lib/shared/slot-region.sh
+source "${HERE}/shared/slot-region.sh"
 
 # ---------------------------------------------------------------------------
 # Locations + contract constants. The x86 SLOT sizes come from the FROZEN repart
@@ -147,9 +148,11 @@ populate_x86_slot() {
     rm -f "${rootfs_img}"
     die "mkfs.ext4 -d failed populating $label from ${rootfs_tree}"
   }
-  # Repart already formatted each slot. Sparse writes could retain old metadata.
-  dd if="${rootfs_img}" of="${img}" bs=1M seek="$((start_sector * SECTOR))B" \
-    conv=notrunc status=none || { rm -f "$rootfs_img"; die "failed to write $label"; }
+  # write_slot_region punches the slot back to a hole, dropping the ext4 metadata
+  # systemd-repart's own format left there, then writes sparse: the 4 GiB slot's
+  # zeros stay holes and the partition reads back exactly as the slot image.
+  write_slot_region "${rootfs_img}" "${img}" "${start_sector}" "${size_bytes}" \
+    || { rm -f "${rootfs_img}"; die "could not write the $label slot image into ${img}"; }
   rm -f "${rootfs_img}"
   log_success "$label populated (${size_bytes} byte slot <- partition $part)"
 }

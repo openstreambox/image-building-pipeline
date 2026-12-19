@@ -111,6 +111,26 @@ make_armbian_symlink_rootfs_tree() {
   mv "$tree/boot/initrd.img" "$tree/boot/initrd.img-$ver"
 }
 
+allocated_bytes() {
+  local blocks unit
+  read -r blocks unit < <(stat -c '%b %B' "$1")
+  printf '%s\n' $(( blocks * unit ))
+}
+
+# punch_frees_blocks <dir> — true when a hole punched into allocated data in <dir>
+# gives the blocks back, so allocation assertions mean something there.
+punch_frees_blocks() {
+  local probe="$1/.punch-probe" before
+  head -c 1048576 /dev/urandom >"$probe"
+  sync "$probe" 2>/dev/null || true
+  before="$(allocated_bytes "$probe")"
+  if fallocate --punch-hole --offset 0 --length 524288 "$probe" 2>/dev/null \
+      && [ "$(allocated_bytes "$probe")" -lt "$before" ]; then
+    rm -f "$probe"; return 0
+  fi
+  rm -f "$probe"; return 1
+}
+
 slot_contains_init() {
   local image="$1" part="$2" slot="$3"
   local start size slice
@@ -263,6 +283,12 @@ build_missing_artifact_image() {
   [ "$status" -eq 0 ]
   slot_contains_init "$image" 2 rootfs_a
   slot_contains_init "$image" 3 rootfs_b
+
+  # The two 4096 MiB slots are mostly zeros and must stay holes in the .raw, not
+  # 8 GiB of allocated zeros per image (the populate path, not only its helper).
+  if punch_frees_blocks "$BATS_TEST_TMPDIR"; then
+    [ "$(allocated_bytes "$image")" -lt $(( 512 * 1024 * 1024 )) ]
+  fi
 }
 
 @test "RK3588 boot paths identify the booted slot explicitly to RAUC" {
@@ -798,4 +824,114 @@ EOF
   done <"$log"
   run bash -c "ls -A '$outdir' 2>/dev/null | grep -c '^\.rootfs-slot\.' || true"
   [ "$output" -eq 0 ]
+}
+
+# The 4096 MiB slot image is mostly zeros. Landing it with a plain dd allocated
+# every one of them in the .raw (8 GiB per A/B image, tens of GB per run of this
+# file). write_slot_region must keep those zeros as holes and still read back
+# exactly like a full dd, including over stale bytes already in the slot range,
+# both when the filesystem punches holes and when it cannot.
+@test "slot region write is sparse and reads back byte-identical to a full dd" {
+  local dir="$BATS_TEST_TMPDIR/slot-region" shim="$BATS_TEST_TMPDIR/shim-nopunch"
+  mkdir -p "$dir" "$shim"
+  local slot_bytes=$((64 * 1024 * 1024)) start=2048 tail_bytes=$((1024 * 1024))
+  local total=$(( start * 512 + slot_bytes + tail_bytes ))
+
+  # Source: a few data blocks scattered through an otherwise all-zero slot.
+  truncate -s "$slot_bytes" "$dir/slot.img"
+  printf 'head' | dd of="$dir/slot.img" bs=1 conv=notrunc status=none
+  head -c 65536 /dev/urandom | dd of="$dir/slot.img" bs=1M seek=31 conv=notrunc status=none
+  printf 'tail' | dd of="$dir/slot.img" bs=1 seek=$(( slot_bytes - 4 )) conv=notrunc status=none
+
+  # Reference: today's full write over a range pre-filled with stale non-zero bytes.
+  head -c "$total" /dev/zero | tr '\0' '\377' >"$dir/stale.img"
+  cp "$dir/stale.img" "$dir/full.img"
+  dd if="$dir/slot.img" of="$dir/full.img" bs=512 seek="$start" conv=notrunc status=none
+
+  printf '#!/bin/sh\necho "fallocate: Operation not supported" >&2\nexit 1\n' >"$shim/fallocate"
+  chmod +x "$shim/fallocate"
+
+  local mode img
+  for mode in punch nopunch; do
+    img="$dir/$mode.img"
+    cp "$dir/stale.img" "$img"
+    # shellcheck disable=SC2016 # the inner script expands its own environment
+    run env PATH="$([ "$mode" = nopunch ] && printf '%s:' "$shim")$PATH" \
+      SRC="$dir/slot.img" IMG="$img" START="$start" BYTES="$slot_bytes" \
+      PIPELINE_DIR="$PIPELINE_DIR" bash -c '
+        SECTOR=512
+        source "$PIPELINE_DIR/lib/disk/slot.sh"
+        write_slot_region "$SRC" "$IMG" "$START" "$BYTES"'
+    [ "$status" -eq 0 ]
+    cmp "$dir/full.img" "$img"
+  done
+
+  # The punched write keeps the slot's zeros as holes: well under the 64 MiB slot,
+  # while the full dd reference allocates all of it. Only meaningful where punching
+  # really frees blocks and zero writes are stored densely; elsewhere the byte
+  # identity above is the whole proof.
+  if ! punch_frees_blocks "$dir" || [ "$(allocated_bytes "$dir/full.img")" -lt "$total" ]; then
+    skip "scratch filesystem does not show allocation; byte identity verified above"
+  fi
+  [ "$(allocated_bytes "$dir/punch.img")" -lt $(( 16 * 1024 * 1024 )) ]
+}
+
+# The x86 assembler lands rootfs_a through the same write_slot_region. A sparse dd
+# alone would seek over the slot image's zero blocks and leave whatever bytes
+# systemd-repart (or anything before it) put in that range. Dirty p2 right after
+# repart and require it to read back exactly as the slot image the assembler
+# formatted (captured by an mkfs.ext4 pass-through), still sparse.
+@test "x86 assembly punches rootfs_a before its sparse write: no stale bytes survive" {
+  local cmd
+  for cmd in sgdisk systemd-repart mkfs.ext4 fallocate; do
+    command -v "$cmd" >/dev/null 2>&1 || skip "missing $cmd"
+  done
+  local dir="$BATS_TEST_TMPDIR/x86-slot" shim="$BATS_TEST_TMPDIR/shim-dirty-repart"
+  mkdir -p "$dir/tree/etc" "$dir/tmp" "$shim"
+  printf 'x86-slot-probe\n' >"$dir/tree/etc/hostname"
+
+  # Wraps the real systemd-repart, then writes 0xff over 1 MiB in the middle and
+  # the last 1 MiB of p2: blocks the small slot image leaves zero.
+  cat >"$shim/systemd-repart" <<SHIM
+#!/bin/sh
+"$(command -v systemd-repart)" "\$@" || exit
+for img; do :; done
+start=\$(sgdisk -i 2 "\$img" | sed -n 's/^First sector: \([0-9]*\).*/\1/p')
+size=\$(sgdisk -i 2 "\$img" | sed -n 's/^Partition size: \([0-9]*\).*/\1/p')
+for at in \$(( start + size / 2 )) \$(( start + size - 2048 )); do
+  head -c 1048576 /dev/zero | tr '\\0' '\\377' |
+    dd of="\$img" bs=512 seek="\$at" conv=notrunc iflag=fullblock status=none || exit
+  left=\$(dd if="\$img" bs=512 skip="\$at" count=2048 status=none | tr -d '\\377' | wc -c)
+  [ "\$left" -eq 0 ] || exit 1
+done
+: >"$dir/dirtied"
+SHIM
+  chmod +x "$shim/systemd-repart"
+  # Keeps a copy of the slot image the assembler formats, so p2 is compared with
+  # exactly what was written rather than with a second, separately formatted build.
+  cat >"$shim/mkfs.ext4" <<SHIM
+#!/bin/sh
+"$(command -v mkfs.ext4)" "\$@" || exit
+for img; do :; done
+cp --sparse=always "\$img" "$dir/slot.img"
+SHIM
+  chmod +x "$shim/mkfs.ext4"
+
+  run env TMPDIR="$dir/tmp" PATH="$shim:$PATH" bash "$PIPELINE_DIR/lib/assemble-disk-x86.sh" build \
+    --output "$dir/dirty.raw" --no-format --rootfs-tree "$dir/tree"
+  [ "$status" -eq 0 ]
+  [ -e "$dir/dirtied" ]
+  [ -s "$dir/slot.img" ]
+
+  local start size
+  start="$(part_field "$dir/dirty.raw" 2 'First sector')"
+  size="$(part_field "$dir/dirty.raw" 2 'Partition size')"
+  [ -n "$start" ] && [ -n "$size" ]
+  [ "$(stat -c %s "$dir/slot.img")" -eq $(( size * 512 )) ]
+  cmp "$dir/slot.img" <(dd if="$dir/dirty.raw" bs=512 skip="$start" count="$size" status=none)
+
+  if ! punch_frees_blocks "$dir"; then
+    skip "scratch filesystem does not free punched blocks; byte identity verified above"
+  fi
+  [ "$(allocated_bytes "$dir/dirty.raw")" -lt $(( 512 * 1024 * 1024 )) ]
 }

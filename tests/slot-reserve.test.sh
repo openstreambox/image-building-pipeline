@@ -49,9 +49,9 @@ if awk '
 if awk '
   /^populate_rootfs_slot\(\) \{/ { active=1 }
   active && /make_slot_image "\$\{rootfs_tree\}" "\$\{rootfs_img\}"/ { gate=NR }
-  active && /dd if="\$\{rootfs_img\}"/ { dd=NR }
+  active && /write_slot_region "\$\{rootfs_img\}"/ { dd=NR }
   active && /^}/ { exit !(gate > 0 && dd > gate) }
-' "${REPO}/lib/disk/slot.sh"; then ok 'factory checks slot image before dd'; else bad 'factory dd precedes shared slot image gate'; fi
+' "${REPO}/lib/disk/slot.sh"; then ok 'factory checks slot image before writing it'; else bad 'factory slot write precedes shared slot image gate'; fi
 if (
   require_cmd() { command -v "$1" >/dev/null; }
   die() { printf 'factory: %s\n' "$*" >&2; exit 1; }

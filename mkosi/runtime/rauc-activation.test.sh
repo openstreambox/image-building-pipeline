@@ -223,7 +223,11 @@ if ! SYSTEMD_UNIT_PATH="$TMP/root/etc/systemd/system:$TMP/root/usr/lib/systemd/s
   command cat "$TMP/manager-dump"
   fail 'offline systemd manager dump'
 fi
-if ! grep -A 65 'ceralive-rauc-activate.service:' "$TMP/manager-dump" | grep -Fc 'Conflicts: shutdown.target' >/dev/null; then
+# Read whole files, never a producer piped into `grep -q`: grep exits at its
+# first match, the producer's next write takes SIGPIPE (status 141), and
+# pipefail turns a correct match into a failure.
+grep -A 65 'ceralive-rauc-activate.service:' "$TMP/manager-dump" >"$TMP/manager-unit" || true
+if ! grep -Fq 'Conflicts: shutdown.target' "$TMP/manager-unit"; then
   fail 'implicit Conflicts=shutdown.target not observed in offline manager dump'
 fi
 ok 'offline systemd manager: implicit Conflicts=shutdown.target'

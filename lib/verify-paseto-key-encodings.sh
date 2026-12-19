@@ -52,6 +52,13 @@ POSTINST_LIB="${POSTINST_LIB:-${HERE}/../mkosi/customize/postinst-lib.sh}"
 PUBLIC_PASERK_FILE_NAME="paseto.k4.public"
 PUBLIC_RAW_FILE_NAME="paseto.public.raw.b64"
 
+# Every scratch dir goes on this list and one EXIT trap removes them all. die()
+# exits from inside verify_pair, so a RETURN trap there would never fire and a
+# failed verification (the mismatch case) would leave its dir in TMPDIR.
+SCRATCH_DIRS=()
+cleanup_scratch() { [[ ${#SCRATCH_DIRS[@]} -eq 0 ]] || rm -rf -- "${SCRATCH_DIRS[@]}"; }
+trap cleanup_scratch EXIT
+
 die()  { printf '%s: error: %s\n' "${PROG}" "$*" >&2; exit 1; }
 pass() { printf '  [PASS] %s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
@@ -92,8 +99,7 @@ sha256_hex() { openssl dgst -sha256 -r | awk '{print $1}'; }
 verify_pair() {
 	local k4_public="$1" raw_b64="$2"
 	local work; work="$(mktemp -d "${TMPDIR:-/tmp}/paseto-verify.XXXXXX")" || die "mktemp failed"
-	# shellcheck disable=SC2064
-	trap "rm -rf '${work}'" RETURN
+	SCRATCH_DIRS+=("${work}")
 
 	# --- 1. both encodings decode to the SAME 32 raw bytes ------------------
 	[[ "${k4_public}" == k4.public.* ]] || die "k4.public string lacks the 'k4.public.' prefix"
@@ -161,8 +167,7 @@ verify_pair() {
 self_test() {
 	echo "== PASETO key-encoding verify: --self-test (ephemeral keypair) =="
 	local scratch; scratch="$(mktemp -d "${TMPDIR:-/tmp}/paseto-selftest.XXXXXX")" || die "mktemp failed"
-	# shellcheck disable=SC2064
-	trap "rm -rf '${scratch}'" EXIT
+	SCRATCH_DIRS+=("${scratch}")
 	# Mint an ephemeral Ed25519 keypair and derive the two PUBLIC encodings exactly
 	# as gen-keys.sh does (32-byte SPKI tail; base64url-nopad vs standard base64).
 	openssl genpkey -algorithm ed25519 -out "${scratch}/priv.pem" 2>/dev/null \

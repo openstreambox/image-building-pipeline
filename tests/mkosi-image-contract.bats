@@ -471,14 +471,14 @@ PY
   # therefore land on 0644, which invoke-rc.d reports as MISSING, not as denying.
   run python3 - <<'PY'
 import os, sys, tempfile
-d = tempfile.mkdtemp()
 modes = []
-for u in (~0o644, ~0o755):
-    old = os.umask(u & 0o777)
-    p = os.path.join(d, "p%o" % (u & 0o777))
-    open(p, "w").write("#!/bin/sh\nexit 101\n")
-    os.umask(old)
-    modes.append(os.stat(p).st_mode & 0o777)
+with tempfile.TemporaryDirectory() as d:
+    for u in (~0o644, ~0o755):
+        old = os.umask(u & 0o777)
+        p = os.path.join(d, "p%o" % (u & 0o777))
+        open(p, "w").write("#!/bin/sh\nexit 101\n")
+        os.umask(old)
+        modes.append(os.stat(p).st_mode & 0o777)
 print(" ".join("%04o" % m for m in modes))
 sys.exit(0 if modes == [0o644, 0o644] else 1)
 PY

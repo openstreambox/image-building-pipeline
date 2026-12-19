@@ -168,7 +168,8 @@ echo 'apt-mtls-and-dedupe: world-readable ext4 client.key mutation RED'
 if [[ "${EUID}" == 0 ]] || sudo -n true 2>/dev/null; then
   ownership_helper="${ownership_repro}/exercise-ownership-producers.sh"
   {
-    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    # Root writes the outputs read back below; a 077 umask would make them 0600.
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'umask 022'
     declare -f fail require_cmd
     printf '%s\n' "${emit_artifact_fn}"
     printf '%s\n' 'export SOURCE_DATE_EPOCH=0' 'emit_artifact "$1" "$2"'
@@ -246,7 +247,9 @@ if ! unshare -rm --map-root-user true 2>/dev/null; then
 fi
 
 REPRO="$(mktemp)"
-trap 'rm -f "${REPRO}"' EXIT
+# Keep the ownership fixture's cleanup: replacing the EXIT trap alone would leave
+# its root-owned exact-rootfs behind in TMPDIR.
+trap 'rm -f "${REPRO}"; cleanup_ownership_repro' EXIT
 AWK_BIN="$(readlink -f "$(command -v awk)")"
 cat >"${REPRO}" <<REPRO_EOF
 set -euo pipefail
