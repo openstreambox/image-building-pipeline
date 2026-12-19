@@ -199,8 +199,9 @@ assert_repos_integrity
 # libmm-glib0, and the libmbim/libqmi/libqrtr packages provide the QMI/MBIM
 # transport its glib libs bind to — all nine carry the v1.4.0 release's
 # per-source `~ceralive.3` rebuild counter. On arm64, modemmanager and libmm-glib0
-# are the downstream `~ceralive.3+osb3` rebuild (fm350gl +CGCONTRDP fix, two-digit
-# AcT in +CREG/+CGREG/+CEREG, fm350gl radio cycle after CME 5847), which is
+# are the downstream `~ceralive.3+osb4` rebuild (fm350gl +CGCONTRDP fix, two-digit
+# AcT in +CREG/+CGREG/+CEREG, fm350gl radio cycles after CME 5847 and after the
+# attach context is written while detached, no +COPS=0 in automatic mode), which is
 # not on apt.ceralive.tv and comes in through --first-party-local-debs
 # (docs/first-party-pin-currency.md). The same holds for the arm64 sender
 # `srtla` 4.3.0+git20261218.e4fa335.osb5 (the fork's sender on 4.3.0, with

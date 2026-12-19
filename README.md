@@ -963,9 +963,9 @@ architecture, `package[amd64]=version` and `package[arm64]=version` override tha
 generic entry. Resolution remains exact: the selected version is matched against
 the GPG-verified architecture index before its `.deb` is downloaded. The
 exceptions are three arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
-`1.24.2-2~ceralive.3+osb3`, with the fm350gl `+CGCONTRDP` fix, the two-digit AcT
-`+CREG`/`+CGREG`/`+CEREG` fix and the fm350gl radio cycle after `CME 5847`
-([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb3--2026-12-01)),
+`1.24.2-2~ceralive.3+osb4`, with the fm350gl `+CGCONTRDP` fix, the two-digit AcT
+`+CREG`/`+CGREG`/`+CEREG` fix and the fm350gl recovery after `CME 5847` and after a
+corrected APN ([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb4--2026-12-19)),
 and the sender `srtla` `4.3.0+git20261218.e4fa335.osb5`, the fork's sender on 4.3.0
 with fresh-link probation, non-blocking reload joins, stall detection on SRT ACK
 evidence and bounded REG3 waits

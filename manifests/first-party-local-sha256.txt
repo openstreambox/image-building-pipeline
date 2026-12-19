@@ -2,7 +2,7 @@
 # A build supplies each one with --first-party-local-debs, and the override must be exactly
 # these bytes; an override of the same package with another version or other bytes is refused.
 # sha256  filename (package_version_arch.deb, the version as pinned in first-party-deb-versions.txt)
-791f1566824b2cd337f92358af525120f5a47fb29adeaa8078334c7a4eaa5d2d  modemmanager_1.24.2-2~ceralive.3+osb3_arm64.deb
-ff79128ed04a0e17355ace132cae074be838fbba2b8690fe3d32ef5faa9a82c0  libmm-glib0_1.24.2-2~ceralive.3+osb3_arm64.deb
+54baf41969b7e3e1de7d06e8aba9698b4d73ec1df64dc94077728b2aee24aade  modemmanager_1.24.2-2~ceralive.3+osb4_arm64.deb
+5ab28750df25c1995e0f43661cf68f8021c60ca49c0f0d9aff5047f403747f27  libmm-glib0_1.24.2-2~ceralive.3+osb4_arm64.deb
 500694e11cb154bb49f6800a92c4bd1998c37a66ba14d086d693956f88e6431f  srtla_4.3.0+git20261218.e4fa335.osb5_arm64.deb
 afee1dbae40457af4c9403ed6db040e63a84d41276bb2e4d1fad951ef87e593f  cerastream_2026.12.0+osb1_arm64.deb
