@@ -1,0 +1,24 @@
+[Unit]
+Description=CeraLive reset witness: record the PMIC power-on source
+Documentation=file:///usr/lib/ceralive/ceralive-reset-witness
+# Reads RK806 ON_SOURCE, OFF_SOURCE and SYS_CFG3 through the regmap debugfs
+# file once per boot and logs them to the journal and to
+# /data/ceralive/reset-witness.log. Why that read path: the script header.
+#
+# Ordering only. /data is a nofail mount, and RequiresMountsFor= would also
+# require it: a board without /data must still get the journal line. The
+# script checks the mount itself and then writes nothing to the root fs.
+After=sys-kernel-debug.mount data.mount systemd-udev-trigger.service
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/ceralive/ceralive-reset-witness
+TimeoutStartSec=30
+PrivateNetwork=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
