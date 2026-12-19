@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # An unactivated install record on the other slot either refuses with a named,
-# bounded reason or is recorded as consumed before the mirror changes a byte.
-# Never forever, and never armable again once the slot's bytes may change.
+# bounded reason or is invalidated before the mirror changes a byte and recorded
+# as activated only after the mirror is verified. Never forever, never armable
+# once the slot's bytes may change, and no power cut boots an unverified slot.
 
 setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/.." && pwd)"
@@ -54,6 +55,10 @@ case "$*" in
   'status --detailed --output-format=shell') shell_status; exit 0 ;;
 esac
 printf '%s\n' "$*" >>"${FIXTURE}/mirror-writes"
+# CRASH_AFTER=<n>: power is cut right after the n-th selector write lands.
+if [[ -n "${CRASH_AFTER:-}" && "$(wc -l <"${FIXTURE}/mirror-writes")" -eq "${CRASH_AFTER}" ]]; then
+  trap 'kill -KILL "${PPID}"' EXIT
+fi
 case "$*" in
   'status mark-bad other') order remove rootfs.1 ;;
   'status mark-good other') order append rootfs.1 ;;
@@ -110,8 +115,12 @@ check_field() {
   jq -e "$1" <<<"$output"
 }
 
+MARKER_ID='rootfs.1 2026-12-18T10:00:00Z 3'
+
 consumed() {
-  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-active other\nstatus mark-active booted\nstatus mark-bad other\nstatus mark-good other' ]
+  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-good other\nstatus mark-active other\nstatus mark-active booted' ]
+  [ ! -e "${FIXTURE}/state/slot-sync-invalidated" ]
+  [ "$(jq -r .target_slot "${CERALIVE_SYNC_RECEIPT_FILE}")" = rootfs.1 ]
   [ "$(cat "${FIXTURE}/boot-order")" = 'rootfs.0 rootfs.1' ]
   check_field '.other_slot_disposition == "clean" and .other_slot_activated'
   jq -e '.boot_primary == "rootfs.0" and .slots[1]["rootfs.1"].slot_status.activated.timestamp > .slots[1]["rootfs.1"].slot_status.installed.timestamp' \
@@ -125,9 +134,9 @@ consumed() {
   run mirror run
   [ "$status" -eq 0 ]
   [[ "$output" == *"failed install (rootfs.1 2026-12-18T10:00:00Z 3)"* ]]
-  [[ "$output" == *"recorded the unactivated install on rootfs.1 as activated before overwriting it"* ]]
+  [[ "$output" == *"recorded the install on rootfs.1 (rootfs.1 2026-12-18T10:00:00Z 3) as invalidated before overwriting it"* ]]
+  [[ "$output" == *"recorded the replaced install on rootfs.1 as activated; booted slot stays primary"* ]]
   consumed
-  [ "$(jq -r .target_slot "${CERALIVE_SYNC_RECEIPT_FILE}")" = rootfs.1 ]
 }
 
 @test "an install nothing armed is counted by observe, held for three healthy boots, then mirrored" {
@@ -180,7 +189,7 @@ consumed() {
   consumed
 }
 
-@test "an interrupted mirror leaves nothing the activation helper will arm" {
+@test "an interrupted mirror leaves nothing the activation helper will arm, and the next run finishes it" {
   other_installed ok
   # Isolate the RAUC record: no stale overlay may be what stops the helper.
   rm "${FIXTURE}/state/slot-overlay-B.json"
@@ -196,44 +205,92 @@ consumed() {
   [ "$status" -eq 143 ]
   [[ "$output" == *"SIGTERM received — aborting; target slot stays bad"* ]]
   [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
-  [ ! -e "${FIXTURE}/state/slot-overlay-B.json" ]
+  [ "$(cat "${FIXTURE}/state/slot-sync-invalidated")" = "${MARKER_ID}" ]
   run helper --arm
   [ "$status" -eq 1 ]
-  [[ "$output" == *"other rootfs already activated; no pending install"* ]]
+  [[ "$output" == *"slot-sync began overwriting this install; nothing to activate"* ]]
   [ ! -e "${FIXTURE}/state/activation-armed" ]
+  run helper --activate
+  [ "$status" -eq 1 ]
+  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
+  check_field '.would_refuse == false and .other_slot_disposition == "invalidated-install"'
+  rm "${FIXTURE}/mirror-writes"
+  run mirror run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"an earlier mirror began overwriting (rootfs.1 2026-12-18T10:00:00Z 3)"* ]]
+  consumed
 }
 
-@test "SIGTERM to the whole group while recording the activation completes all three RAUC calls" {
+@test "power cut after each selector write never boots an unverified slot or leaves it armable" {
+  local n order
+  for n in 1 2 3 4; do
+    STAGE_FIXTURE_UNCONFIRMED=1 stage_fixture_reset
+    printf 'rootfs.0 rootfs.1\n' >"${FIXTURE}/boot-order"
+    rm -f "${FIXTURE}/mirror-writes" "${FIXTURE}/state/slot-sync-invalidated" "${FIXTURE}/state/slot-overlay-B.json"
+    healthy_boot 1
+    other_installed ok
+    run mirror confirm
+    [ "$status" -eq 0 ]
+    run env CRASH_AFTER="$n" RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN=/usr/bin/rsync "${CERALIVE_SLOT_SYNC_LIB}" run
+    [ "$status" -eq 137 ]
+    [ "$(wc -l <"${FIXTURE}/mirror-writes")" -eq "$n" ]
+    order="$(cat "${FIXTURE}/boot-order")"
+    # rootfs.1 may boot only once it holds the verified mirror.
+    if [[ " ${order} " == *" rootfs.1 "* ]]; then
+      [ "$(jq -r .target_slot "${CERALIVE_SYNC_RECEIPT_FILE}")" = rootfs.1 ]
+    fi
+    run helper --arm
+    [ "$status" -eq "$(( n == 1 ? 0 : 1 ))" ]
+    case "$n" in
+      # Cut before the marker: not one byte changed, so the install may still be armed.
+      1) [ "${order}" = rootfs.0 ]
+         [ ! -e "${FIXTURE}/state/slot-sync-invalidated" ]
+         [ "$(cat "${CERALIVE_SYNC_RECEIPT_FILE}")" = '{"old":"receipt"}' ]
+         helper --disarm ;;
+      2) [ "${order}" = 'rootfs.0 rootfs.1' ]
+         [[ "$output" == *"slot-sync began overwriting this install"* ]] ;;
+      # The verified mirror is primary until mark-active booted runs.
+      3) [ "${order}" = 'rootfs.1 rootfs.0' ]
+         [[ "$output" == *"primary/booted rootfs mismatch"* ]] ;;
+      4) [ "${order}" = 'rootfs.0 rootfs.1' ]
+         [[ "$output" == *"already activated; no pending install"* ]] ;;
+    esac
+    # The next run always completes, without waiting for another hold.
+    rm "${FIXTURE}/mirror-writes"
+    [ "$n" -ne 1 ] || { run mirror confirm; [ "$status" -eq 0 ]; }
+    run mirror run
+    [ "$status" -eq 0 ]
+    [ "$(cat "${FIXTURE}/boot-order")" = 'rootfs.0 rootfs.1' ]
+    jq -e '.boot_primary == "rootfs.0"' "${FIXTURE}/rauc.json"
+    [ ! -e "${FIXTURE}/state/slot-sync-invalidated" ]
+    check_field '.other_slot_disposition == "clean"'
+  done
+}
+
+@test "SIGTERM to the whole group while recording the activation completes both RAUC calls" {
   other_installed failed
   run env TERM_DURING_ACTIVATION=1 RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN=/usr/bin/rsync \
     "${CERALIVE_SLOT_SYNC_LIB}" run
   [ "$status" -eq 143 ]
-  [[ "$output" == *"SIGTERM received while recording the activation — aborting; rootfs.1 is bad and unchanged"* ]]
-  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-active other\nstatus mark-active booted\nstatus mark-bad other' ]
-  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
-  jq -e '.boot_primary == "rootfs.0"' "${FIXTURE}/rauc.json"
-  [ "$(cat "${CERALIVE_SYNC_RECEIPT_FILE}")" = '{"old":"receipt"}' ]
-  # The record is consumed and reads as clean, so the usual bounded hold applies
-  # and the next run mirrors without another activation.
-  rm "${FIXTURE}/mirror-writes"
-  check_field '.other_slot_disposition == "clean" and .refuse_reason == "fallback-hold"'
-  run mirror confirm
-  [ "$status" -eq 0 ]
-  run mirror run
-  [ "$status" -eq 0 ]
-  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-good other' ]
+  [[ "$output" == *"SIGTERM received while recording the activation; rootfs.1 holds the verified mirror"* ]]
+  consumed
 }
 
-@test "a clock behind the install stamp refuses before any byte changes" {
-  other_installed failed
+@test "a clock behind the install stamp keeps the install invalidated and never blocks the next mirror" {
+  other_installed ok
+  rm "${FIXTURE}/state/slot-overlay-B.json"
+  run mirror confirm
+  [ "$status" -eq 0 ]
   run env ACTIVATION_STAMP=2026-12-18T09:00:00Z RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN=/usr/bin/rsync \
     "${CERALIVE_SLOT_SYNC_LIB}" run
-  [ "$status" -eq 75 ]
+  [ "$status" -eq 0 ]
   [[ "$output" == *"is the clock behind the install stamp?"* ]]
-  [[ "$output" == *"refuse: other-slot-activation-not-recorded"* ]]
-  [[ "$output" != *"beginning destructive mirror"* ]]
-  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
-  [ "$(cat "${CERALIVE_SYNC_RECEIPT_FILE}")" = '{"old":"receipt"}' ]
+  [ "$(cat "${FIXTURE}/boot-order")" = 'rootfs.0 rootfs.1' ]
+  [ "$(cat "${FIXTURE}/state/slot-sync-invalidated")" = "${MARKER_ID}" ]
+  run helper --arm
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"slot-sync began overwriting this install"* ]]
+  check_field '.would_refuse == false and .other_slot_disposition == "invalidated-install"'
 }
 
 @test "an activation in progress makes the mirror refuse instead of racing the arm" {
@@ -259,17 +316,27 @@ consumed() {
   [ ! -e "${FIXTURE}/mirror-writes" ]
 }
 
-@test "a failed second activation is reported with the slot still bad, never a silent success" {
+@test "a failed activation after the mirror is reported, and only the verified mirror can boot" {
   other_installed failed
   sed -i "s/^  'status mark-active booted') activate rootfs.0 ;;/  'status mark-active booted') exit 1 ;;/" "${WORK}/mirror-rauc"
   run mirror run
   [ "$status" -eq 1 ]
-  [[ "$output" == *"mark-active booted failed (rc=1); rootfs.1 is bad and unchanged"* ]]
-  [[ "$output" != *"beginning destructive mirror"* ]]
-  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
+  [[ "$output" == *"mark-active booted failed (rc=1); rootfs.1 holds the verified mirror and may boot next"* ]]
+  [ "$(cat "${FIXTURE}/boot-order")" = 'rootfs.1 rootfs.0' ]
+  [ "$(jq -r .target_slot "${CERALIVE_SYNC_RECEIPT_FILE}")" = rootfs.1 ]
 }
 
-@test "kernel staging refuses any unactivated install until a mirror records it as consumed" {
+@test "an unreadable invalidation marker stops the helper and only loses slot-sync's shortcut" {
+  other_installed ok
+  rm "${FIXTURE}/state/slot-overlay-B.json"
+  mkdir "${FIXTURE}/state/slot-sync-invalidated"
+  run helper --arm
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot read slot-sync invalidation marker"* ]]
+  check_field '.refuse_reason == "fallback-hold" and .other_slot_disposition == "unarmed-install"'
+}
+
+@test "kernel staging refuses any unactivated install until a mirror records it as activated" {
   other_installed failed
   run stage_run
   [ "$status" -eq 75 ]

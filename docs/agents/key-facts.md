@@ -3804,21 +3804,25 @@ disposition until a mirror consumes it.
 
 Outside `check`, gate 4 first takes the activation helper's lock
 (`/run/lock/ceralive-rauc-activate.lock`, non-blocking) and holds it until the
-record is consumed, so no arm can land between classification and the mirror.
+install is recorded as invalidated, so no arm can land between classification and the mirror.
 A busy lock refuses `activation-lock-busy`; an `activation-armed` marker that is
 not a readable file refuses `activation-marker-unreadable` for an otherwise
 unarmed install.
 
-Before the first byte of a non-clean slot changes, `run` consumes the record:
-after `mark-bad other` it runs `rauc status mark-active other`, `mark-active
-booted` and `mark-bad other` again. The activation is then newer than the
-install, so neither the helper nor CeraUI can arm an interrupted or finished
-mirror as that bundle, and the booted slot stays primary with the target out of
-the boot order. The three RAUC clients ignore SIGTERM (the unit stops its whole
-control group) and always run; a SIGTERM during them aborts with exit 143 before
-the mirror. Slot-sync re-reads RAUC status afterwards; if the record still reads
-as not activated (the clock is behind the install stamp) it refuses
-`other-slot-activation-not-recorded` with the slot bad and unchanged. A failed
+Before the first byte of a non-clean slot changes, `run` writes that install's
+identity (`<slot> <installed stamp> <count>`) to `slot-sync-invalidated` in the
+activation state directory, atomically and fsynced, after `mark-bad other`.
+`ceralive-rauc-activate` refuses to arm or activate an install named there, so
+an interrupted mirror is never selected as the bundle; the next run sees
+`invalidated-install` and mirrors at once, without the fallback hold. RAUC's boot
+selection is not touched before the mirror is verified: after `mark-good other`,
+`run` calls `rauc status mark-active other` then `mark-active booted`, so the
+record reads activated and the booted slot is primary again. Power loss between
+the two calls boots the verified mirror of the healthy slot. Both clients ignore
+SIGTERM (the unit stops its whole control group); a SIGTERM during them exits
+143 afterwards. The marker is removed once RAUC reads the record as activated;
+if it still reads as pending (the clock is behind the install stamp), slot-sync
+logs that and keeps the marker.A failed
 call exits 1 naming the slot state. The bundle fields of the mirrored slot stay
 RAUC's old values; RAUC has no interface to rewrite them, so `sync-receipt.json`
 stays the authority for its content.

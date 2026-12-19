@@ -3,6 +3,8 @@ set -uo pipefail
 
 STATE_DIR="${CERALIVE_ACTIVATION_STATE_DIR:-${CERALIVE_UPDATE_STATE_DIR:-/data/ceralive/update-state}}"
 ARMED="${STATE_DIR}/activation-armed"
+# ceralive-slot-sync names an install here before it overwrites that slot.
+INVALIDATED="${STATE_DIR}/slot-sync-invalidated"
 STREAMING="${CERALIVE_STREAMING_MARKER:-/run/ceralive/streaming}"
 LOCK="${CERALIVE_ACTIVATION_LOCK:-/run/lock/ceralive-rauc-activate.lock}"
 
@@ -132,6 +134,10 @@ if [[ "${kernel_pending}" == 0 ]]; then
   count="${installed_counts[$other_idx]:-}"
   [[ "$count" =~ ^[0-9]+$ ]] || die 'invalid RAUC installed count'
   arm_identity="$other $stamp $count"
+  if [[ -e "$INVALIDATED" || -L "$INVALIDATED" ]]; then
+    [[ -f "$INVALIDATED" ]] && invalidated=$(<"$INVALIDATED") || die 'cannot read slot-sync invalidation marker'
+    [[ "$invalidated" != "$arm_identity" ]] || die 'slot-sync began overwriting this install; nothing to activate'
+  fi
 else
   # Kernel arms keep the attempt and target in their validated state and overlay.
   arm_identity=''

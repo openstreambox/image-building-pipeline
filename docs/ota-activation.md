@@ -48,10 +48,12 @@ install at once, since that slot's old content is already gone. Any other
 unactivated install (an unarmed external install, a lost or mismatched marker,
 a `pending` record after a crash) is kept for the fallback hold, then mirrored.
 It holds this helper's activation lock from that decision until it has recorded
-the install as consumed, and refuses if the lock is busy. Before the mirror
-changes any byte it runs `rauc status mark-active other`, `mark-active booted`
-and `mark-bad other`, so the record no longer reads as pending, `--arm` refuses
-it even after an interrupted mirror, and the booted slot stays primary.
+the install in `slot-sync-invalidated`, and refuses if the lock is busy. This
+helper refuses to arm or activate an install named in that marker, so an
+interrupted mirror is never selected. Only after the mirror is verified and
+marked good does slot-sync run `rauc status mark-active other` then
+`mark-active booted`, so the record no longer reads as pending and the booted
+slot stays primary; it then removes the marker.
 
 The pinned RAUC 1.15.2 retains `activate-installed=false`, which requires manual activation,
 and `rauc status mark-active other` as selecting the other slot for the next boot:
