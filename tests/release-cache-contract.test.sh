@@ -539,6 +539,8 @@ cp -- "${LOADER_FIXTURES}/${1##*/}" "$3"
             "CERALIVE_RELEASE_BOARD": board, "RUNNER_TEMP": str(runner_temp),
             "GITHUB_OUTPUT": str(job / "step-outputs"), "GITHUB_SHA": "1" * 40,
             "CERALIVE_OS_RELEASE_VERSION": "2026.11.1",
+            # The job always defines it (input default ''): no snapshot, the sealed raw path.
+            "CERALIVE_DEBIAN_SNAPSHOT": "",
         }
         subprocess.run(["bash", "-euo", "pipefail", "-c", fetch_step["run"]],
                        cwd=job, env=env, check=True, timeout=15)
