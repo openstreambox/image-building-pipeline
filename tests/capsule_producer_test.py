@@ -32,6 +32,19 @@ from capsule_transport_fixture import IDENTITY, PUBLIC, PUBLIC_V6, fixture_dns
 from sealed_inputs_test import deb
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def shipping_kernel_version() -> str:
+    """The RK3588 shipping kernel version that the candidate identity check compares against."""
+    output = subprocess.run(["bash", str(ROOT / "lib/resolve.sh"), "rock-5b-plus", "--variant", "default"],
+                            check=True, capture_output=True, text=True, timeout=60).stdout
+    for line in output.splitlines():
+        key, _, value = line.partition("=")
+        if key == "KERNEL_SOURCE_PACKAGE_VERSION":
+            return shlex.split(value)[0]
+    raise AssertionError("the shipping manifest names no kernel package version")
+
+
 sys.path.insert(0, str(ROOT / "ci/kernel-runner"))
 from image_capsule import Capsule, unpack
 from image_stream import Identity
@@ -69,7 +82,7 @@ def test_candidate_sealing_binds_the_exact_private_producer_bundle() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         bundle = work / LOCAL_PATH_CANARY
-        version = "7.2.0-ceralive9"
+        version = shipping_kernel_version()
         package = "linux-image-7.2.0-ceralive-rk3588"
         deb_name = f"{package}_{version}_arm64.deb"
         payloads = (deb_name, *CANDIDATE_META)

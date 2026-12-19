@@ -51,6 +51,17 @@ KERNEL_PACKAGE = "linux-image-7.2.0-ceralive-rk3588"
 KERNEL_FILES = ("kernel-artifact.json", "resolved.config", "built-modules.txt", "SHA256SUMS")
 
 
+def shipping_kernel_version() -> str:
+    """The RK3588 shipping kernel version that the candidate identity check compares against."""
+    output = subprocess.run(["bash", str(ROOT / "lib/resolve.sh"), "rock-5b-plus", "--variant", "default"],
+                            check=True, capture_output=True, text=True, timeout=60).stdout
+    for line in output.splitlines():
+        key, _, value = line.partition("=")
+        if key == "KERNEL_SOURCE_PACKAGE_VERSION":
+            return shlex.split(value)[0]
+    raise AssertionError("the shipping manifest names no kernel package version")
+
+
 def kernel_metadata_fixture(objects, version, deb="d" * 64):
     files = {
         "kernel-artifact.json": json.dumps({
@@ -803,7 +814,7 @@ def test_guest_stages_only_controller_approved_candidate_and_records_exact_lock(
         inputs = root / "inputs"
         inputs.mkdir()
         artifact = root / "fixture"
-        version = "7.2.0-ceralive9"
+        version = shipping_kernel_version()
         deb_name = f"{KERNEL_PACKAGE}_{version}_arm64.deb"
         subprocess.run(
             ["bash", "-euo", "pipefail", "-c", 'ROOT="$1"; WORK="$2"; '
@@ -899,7 +910,8 @@ def test_guest_stages_only_controller_approved_candidate_and_records_exact_lock(
             "sha256": pins[deb_name]["sha256"], "origin": "measurement-candidate"}
         receipts = staging / "packages-lock"
         receipts.mkdir()
-        for name, body in (("debian.dates", "stable\t2026-01-01\n"),
+        # The lock writer parses each authenticated Release Date: field (RFC 2822).
+        for name, body in (("debian.dates", "stable\tThu, 01 Jan 2026 00:00:00 UTC\n"),
                            ("measurement-candidate.jsonl", json.dumps(receipt) + "\n")):
             path = receipts / name
             path.write_text(body)
