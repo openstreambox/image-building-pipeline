@@ -389,8 +389,11 @@ or only traffic passed on for others. Only the own stream pauses lending.
   wrapper for it.
 - **Tested:** the first pin's package on a ROCK 5B+ running an earlier image: installed,
   lending a 5G modem to a test stream, paused and resumed by the marker, and purged. An
-  earlier build of the same service lent the modem to two streams at once. No image was built
-  with it yet.
+  earlier build of the same service lent the modem to two streams at once. This package on the
+  same kind of board: installed, lending a 5G modem to a 720p60 stream at 3 Mbit/s, the main
+  line cut for 30 s. The receiver got every picture (longest gap 0.14 s, the same as without a
+  cut), the modem carried 3.4 Mbit/s during the cut, and the status file showed it carrying and
+  went back to standby after the line returned. Then purged. No image was built with it yet.
 
 | Package (arm64) | sha256 |
 |---|---|
