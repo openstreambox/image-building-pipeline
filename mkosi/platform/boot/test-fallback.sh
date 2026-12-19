@@ -297,7 +297,8 @@ mk_stub() { # <name> <line...> ; writes an executable stub of those body lines
   { printf '#!/usr/bin/env bash\n'; printf '%s\n' "$@"; } >"${f}"
   chmod +x "${f}"
 }
-mk_stub systemctl  'exit 0'
+# `show` reports a stable app: active/running for a while, no restarts.
+mk_stub systemctl  '[[ "${1:-}" == show ]] && printf "ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=12000000\nInvocationID=0f2d3c4b5a69788796a5b4c3d2e1f001\n"' 'exit 0'
 mk_stub rauc       'exit 0'
 mk_stub dpkg       '[[ "$*" == --audit ]]'
 mk_stub cerastream  'echo "cerastream (stub) 0.0.0"; exit 0'
@@ -311,6 +312,7 @@ printf 'Package: cerastream\nStatus: install ok installed\n' >"${WORK}/dpkg-stat
 printf 'root=PARTLABEL=rootfs_a rauc.slot=A\n' >"${WORK}/hc-cmdline"
 printf 'BUILD_ID="fallback-fixture"\n' >"${WORK}/hc-os-release"
 printf '847ee4ac-0b00-4043-8d1b-5a5e1eb5b930\n' >"${WORK}/hc-boot-id"
+printf '120.00 400.00\n' >"${WORK}/hc-uptime"   # past the 60 s confirmation floor
 
 run_healthcheck() { # <conf> <marker> [cerastream-bin] -> healthcheck exit code
   local rc=0
@@ -322,6 +324,7 @@ run_healthcheck() { # <conf> <marker> [cerastream-bin] -> healthcheck exit code
   CERALIVE_HEALTHCHECK_CMDLINE_FILE="${WORK}/hc-cmdline" \
   CERALIVE_OS_RELEASE_FILE="${WORK}/hc-os-release" \
   CERALIVE_HEALTHCHECK_BOOT_ID_FILE="${WORK}/hc-boot-id" \
+  CERALIVE_HEALTHCHECK_UPTIME_FILE="${WORK}/hc-uptime" CERALIVE_HEALTHCHECK_SLEEP_BIN=false \
   CERALIVE_HEALTHY_STATE_FILE="${WORK}/healthy-state.json" \
   CERALIVE_PARTLABEL_FAILURE="${WORK}/partlabel-guard.failed" \
   CERALIVE_DEBUG_MARKER="${WORK}/debug-image" \

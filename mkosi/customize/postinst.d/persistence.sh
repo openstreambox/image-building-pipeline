@@ -566,9 +566,11 @@ CHANNEL=stable
 # IRL_SERVER_SRT_PORT        : SRT/SRTLA port (TCP-reach probed).
 # HEALTHCHECK_TIMEOUT        : seconds to reach health before giving up (→ rollback).
 # HEALTHCHECK_RETRY_INTERVAL : seconds between health attempts.
+# HEALTHCHECK_MIN_ACTIVE_SEC : seconds the app must run without a restart (min 30).
+# HEALTHCHECK_MIN_UPTIME_SEC : boot uptime before mark-good (min 60).
 IRL_SERVER_HOST=
 IRL_SERVER_SRT_PORT=9000
-HEALTHCHECK_TIMEOUT=60
+HEALTHCHECK_TIMEOUT=90
 HEALTHCHECK_RETRY_INTERVAL=5
 CONF
     chmod 0644 "$DATA/ceralive/update.conf"

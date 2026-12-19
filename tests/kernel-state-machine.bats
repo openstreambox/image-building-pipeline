@@ -23,7 +23,11 @@ setup() {
   export CERALIVE_DEBUG_MARKER="$FIXTURE/debug"
   export CERALIVE_FORCE_HEALTHCHECK_FAIL="$FIXTURE/force-fail"
   export RAUC_BIN="$FIXTURE/bin/rauc"
-  export SYSTEMCTL_BIN=true CERASTREAM_BIN=/usr/bin/true SRTLA_SEND_BIN=/usr/bin/true CURL_BIN=true
+  export SYSTEMCTL_BIN="$FIXTURE/bin/systemctl" CERASTREAM_BIN=/usr/bin/true SRTLA_SEND_BIN=/usr/bin/true CURL_BIN=true
+  # The healthcheck needs a stable app (active/running, no restarts, older than its
+  # window) and a boot past the confirmation floor.
+  export CERALIVE_HEALTHCHECK_UPTIME_FILE="$FIXTURE/uptime"
+  export CERALIVE_HEALTHCHECK_SLEEP_BIN=/bin/false
   export DPKG_BIN="$FIXTURE/bin/dpkg" DPKG_QUERY_BIN="$FIXTURE/bin/dpkg-query"
   export UNAME_BIN="$FIXTURE/bin/uname"
   export SYNC_BIN="$FIXTURE/bin/sync"
@@ -50,6 +54,15 @@ SH
   printf 'HEALTHCHECK_TIMEOUT=0\n' >"$FIXTURE/update.conf"
   printf 'fixture package database\n' >"$FIXTURE/status"
   : >"$FIXTURE/calls"
+  printf '120.00 400.00\n' >"$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  cat >"$SYSTEMCTL_BIN" <<'SH'
+#!/bin/sh
+case "$1" in
+  show) printf 'ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=12000000\nInvocationID=0f2d3c4b5a69788796a5b4c3d2e1f001\n' ;;
+  *) exit 0 ;;
+esac
+SH
+  chmod +x "$SYSTEMCTL_BIN"
   cat >"$FIXTURE/bin/id" <<'SH'
 #!/bin/sh
 printf '0\n'

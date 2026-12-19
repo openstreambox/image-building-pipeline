@@ -170,10 +170,22 @@ EOF
   # just can't ENCODE (cerastream stripped). is-active → 0. This is the realistic
   # "boots but can't encode" trap the healthcheck must still catch via the binary
   # loader probe (so the differentiator is the encoder binary, not the service).
+  # `show` reports a stable app: active/running for a while, no restarts.
   cat >"${bin}/systemctl" <<'EOF'
 #!/usr/bin/env bash
 [ "${1:-}" = "is-active" ] && exit 0
+if [ "${1:-}" = "show" ]; then
+  printf 'ActiveState=active\nSubState=running\nNRestarts=0\n'
+  printf 'ActiveEnterTimestampMonotonic=12000000\nInvocationID=0f2d3c4b5a69788796a5b4c3d2e1f001\n'
+fi
 exit 0
+EOF
+  # Boot uptime past the confirmation floor; the sleep stub advances it instead of
+  # waiting, so the bad slot's retry loop reaches its deadline at once.
+  cat >"${bin}/sleep-uptime" <<'EOF'
+#!/usr/bin/env bash
+read -r up _ <"${CERALIVE_HEALTHCHECK_UPTIME_FILE}"
+printf '%s.00 400.00\n' "$(( ${up%%.*} + $1 ))" >"${CERALIVE_HEALTHCHECK_UPTIME_FILE}"
 EOF
 
   # A healthy cerastream (loads + prints a version). The BAD slot points CERASTREAM_BIN
@@ -197,6 +209,7 @@ EOF
   printf 'root=PARTLABEL=rootfs_a rauc.slot=A\n' >"${SIM}/cmdline"
   printf '00000000-0000-4000-8000-000000000001\n' >"${SIM}/boot-id"
   printf '1\n' >"${SIM}/boot-sequence"
+  printf '120.00 400.00\n' >"${SIM}/uptime"
 
   # Short healthcheck timeouts so the EXPECTED-to-fail (bad slot) run finishes fast.
   # IRL_SERVER_HOST empty → TCP reach SKIPPED (the on-silicon run exercises reach;
@@ -242,6 +255,8 @@ mock_run_healthcheck() {
    RAUC_BIN="${SIM}/bin/rauc" \
    DPKG_BIN="${SIM}/bin/dpkg" \
   SYSTEMCTL_BIN="${SIM}/bin/systemctl" \
+  CERALIVE_HEALTHCHECK_UPTIME_FILE="${SIM}/uptime" \
+  CERALIVE_HEALTHCHECK_SLEEP_BIN="${SIM}/bin/sleep-uptime" \
   CERASTREAM_BIN="${cerastream}" \
   SRTLA_SEND_BIN="${SIM}/bin/srtla_send" \
   BIN_PROBE_TIMEOUT=2 SRT_CONNECT_TIMEOUT=2 \

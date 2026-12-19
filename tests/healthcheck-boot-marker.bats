@@ -41,10 +41,42 @@ printf 'mark-good %s\n' "$TEST_SLOT" >> "$TEST_CALLS"
 [[ ${TEST_RAUC_FAIL:-0} == 0 ]] || exit 1
 bash "$TEST_STATE_HELPER" set-state "$TEST_SLOT" good
 SH
+  # Boot uptime (CLOCK_BOOTTIME) and a sleep that advances it, so waits cost no
+  # real time. The app entered active at TEST_SVC_ENTER seconds of uptime.
+  export CERALIVE_HEALTHCHECK_UPTIME_FILE="$BATS_TEST_TMPDIR/uptime"
+  export CERALIVE_HEALTHCHECK_SLEEP_BIN="$BATS_TEST_TMPDIR/sleep"
+  printf '120.47 400.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  cat > "$CERALIVE_HEALTHCHECK_SLEEP_BIN" <<'SH'
+#!/bin/bash
+printf 'sleep %s\n' "$1" >> "$TEST_CALLS"
+read -r up idle < "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+printf '%s.47 %s\n' "$(( ${up%%.*} + $1 ))" "$idle" > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+SH
   cat > "$SYSTEMCTL_BIN" <<'SH'
 #!/bin/bash
-printf 'check-service\n' >> "$TEST_CALLS"
-exit "${TEST_SERVICE_FAIL:-0}"
+up="$(cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE")"
+enter="${TEST_SVC_ENTER:-12}"
+if [[ ${TEST_SERVICE_FAIL:-0} != 0 ]]; then active=failed sub=failed
+elif (( up < enter )); then active=activating sub=start
+else active="${TEST_SVC_ACTIVE:-active}" sub="${TEST_SVC_SUB:-running}"
+fi
+case "$*" in
+  'is-active --quiet ceralive.service')
+    printf 'check-service\n' >> "$TEST_CALLS"
+    [[ $active == active ]] ;;
+  'show ceralive.service '*)
+    printf 'check-service\n' >> "$TEST_CALLS"
+    [[ ${TEST_SVC_SHOW_FAIL:-0} == 0 ]] || exit 1
+    printf 'NRestarts=%s\n' "${TEST_SVC_RESTARTS:-0}"
+    printf 'InvocationID=%s\n' "${TEST_SVC_INVOCATION:-0f2d3c4b5a69788796a5b4c3d2e1f001}"
+    printf 'ActiveState=%s\nSubState=%s\n' "$active" "$sub"
+    if [[ $active == active ]]; then
+      printf 'ActiveEnterTimestampMonotonic=%s\n' "$(( enter * 1000000 + 250000 ))"
+    else
+      printf 'ActiveEnterTimestampMonotonic=0\n'
+    fi ;;
+  *) exit 90 ;;
+esac
 SH
   cat > "$DPKG_BIN" <<'SH'
 #!/bin/bash
@@ -70,7 +102,8 @@ if [[ ${TEST_ENCODER_FAIL:-0} == 1 ]]; then
 fi
 SH
   printf '#!/bin/bash\nexit 0\n' > "$SRTLA_SEND_BIN"
-  chmod +x "$RAUC_BIN" "$SYSTEMCTL_BIN" "$CERASTREAM_BIN" "$SRTLA_SEND_BIN" "$DPKG_BIN"
+  chmod +x "$RAUC_BIN" "$SYSTEMCTL_BIN" "$CERASTREAM_BIN" "$SRTLA_SEND_BIN" "$DPKG_BIN" \
+    "$CERALIVE_HEALTHCHECK_SLEEP_BIN"
   bash "$TEST_STATE_HELPER" init
   bash "$TEST_STATE_HELPER" set-state B bad
 }
@@ -509,6 +542,7 @@ replay_hostname_retry() {
 #!/bin/bash
 case "$*" in
   'is-active --quiet '*) exec "$TEST_HEALTH_SYSTEMCTL" "$@" ;;
+  'show ceralive.service '*) exec "$TEST_HEALTH_SYSTEMCTL" "$@" ;;
   '--no-block restart ceralive-healthcheck.service'|'--no-block start ceralive-healthcheck.service')
     printf '%s\n' "$*" >>"$TEST_CALLS"
     bash "$TEST_HEALTH_SCRIPT" ;;
@@ -567,5 +601,134 @@ SH
   HOSTNAME_HEALTH_ACTIVE_STATE=activating run replay_hostname_retry
   [ "$status" -eq 0 ]
   grep -Fxq -- '--no-block restart ceralive-healthcheck.service' "$TEST_CALLS"
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+# --- stable-service gate: a slowly crash-looping release is never confirmed ---
+
+uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
+
+@test "an app that restarted this boot is refused at once, without waiting out the deadline" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  export TEST_SVC_RESTARTS=2
+  run assess_boot
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'restarted 2 time(s) this boot'* ]]
+  [ "$(grep -cx check-service "$TEST_CALLS")" = 1 ]
+  ! grep -q '^sleep ' "$TEST_CALLS"
+  ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "an app between restarts or reloading is not active/running" {
+  local state
+  for state in activating/auto-restart active/reload deactivating/stop-sigterm; do
+    : > "$TEST_CALLS"
+    TEST_SVC_ACTIVE="${state%/*}" TEST_SVC_SUB="${state#*/}" run assess_boot
+    [ "$status" -ne 0 ]
+    ! grep -q mark-good "$TEST_CALLS"
+  done
+}
+
+@test "a young app is assessed only after 30 s active, and the verdict names its invocation" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  export TEST_SVC_ENTER=110
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  grep -q '^sleep ' "$TEST_CALLS"
+  (( $(uptime_now) >= 140 ))
+  grep -Fxq 'invocation 0f2d3c4b5a69788796a5b4c3d2e1f001' "$CERALIVE_HEALTHCHECK_ASSESSMENT"
+  grep -Fxq "$(<"$CERALIVE_HEALTHCHECK_BOOT_ID_FILE")" "$CERALIVE_HEALTHCHECK_ASSESSMENT"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "an unreadable service state fails closed" {
+  export TEST_SVC_SHOW_FAIL=1
+  run assess_boot
+  [ "$status" -ne 0 ]
+  ! grep -q mark-good "$TEST_CALLS"
+  printf 'garbage\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  TEST_SVC_SHOW_FAIL=0 run assess_boot
+  [ "$status" -ne 0 ]
+  ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "update.conf cannot shorten the 30 s window or the 60 s confirmation floor" {
+  printf 'HEALTHCHECK_TIMEOUT=0\nHEALTHCHECK_MIN_ACTIVE_SEC=0\nHEALTHCHECK_MIN_UPTIME_SEC=0\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=15
+  run assess_boot
+  [ "$status" -eq 0 ]
+  (( $(uptime_now) >= 60 ))
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "confirmation re-checks the app and refuses one that restarted after the assessment" {
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  TEST_SVC_RESTARTS=1 run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  ! grep -q mark-good "$TEST_CALLS"
+  [ "$(cat "$CERALIVE_HEALTHCHECK_MARKER")" = 'marked-good 2026-07-19T17:06:10Z' ]
+  [ ! -e "$CERALIVE_HEALTHY_STATE_FILE" ]
+}
+
+@test "a new app invocation after the assessment must serve its own 30 s before confirmation" {
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  : > "$TEST_CALLS"
+  TEST_SVC_INVOCATION=a1b2c3d4e5f60718293a4b5c6d7e8f90 TEST_SVC_ENTER=118 \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'invocation changed since the assessment'* ]]
+  grep -q '^sleep ' "$TEST_CALLS"
+  (( $(uptime_now) >= 148 ))
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "no confirmation before 60 s of boot uptime, past the stream start decision" {
+  printf '45.00 90.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=10
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  ! grep -q '^sleep ' "$TEST_CALLS"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  grep -q '^sleep ' "$TEST_CALLS"
+  (( $(uptime_now) >= 60 ))
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "a wall-clock step during the assessment does not expire the deadline" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  # chrony steps a box without an RTC forward by months about 21 s into boot.
+  cat > "$BATS_TEST_TMPDIR/bin/date" <<'SH'
+#!/bin/bash
+if [[ "$*" == +%s ]]; then
+  n="$(cat "$BATS_TEST_TMPDIR/date-calls" 2>/dev/null || echo 0)"
+  printf '%s\n' "$(( n + 1 ))" > "$BATS_TEST_TMPDIR/date-calls"
+  (( n == 0 )) && echo 1000000 || echo 9000000
+  exit 0
+fi
+exec /usr/bin/date "$@"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/bin/date"
+  export TEST_SVC_ENTER=125
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run assess_boot
+  [ "$status" -eq 0 ]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "an unreachable receiver warns but does not fail a slot that can stream" {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "2: eth0: <UP> mtu 1500 state UP"\n' > "$BATS_TEST_TMPDIR/bin/ip"
+  printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/nc"
+  chmod +x "$BATS_TEST_TMPDIR/bin/ip" "$BATS_TEST_TMPDIR/bin/nc"
+  printf 'HEALTHCHECK_TIMEOUT=0\nIRL_SERVER_HOST=receiver.invalid\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" IP_BIN="$BATS_TEST_TMPDIR/bin/ip" run assess_boot
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'WARN: SRT port NOT reachable'* ]]
   grep -Fxq 'mark-good B' "$TEST_CALLS"
 }

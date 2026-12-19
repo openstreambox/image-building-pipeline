@@ -13,14 +13,18 @@
 # reboot (see platform/boot/ceralive-rauc-boot-adapter.sh + ceralive-boot-state).
 #
 # HEALTH CHECKS, IN ORDER (ALL must pass within HEALTHCHECK_TIMEOUT):
-#   1. ceralive.service is `active`        — the Bun/CeraUI binary that drives
-#                                            cerastream/srtla is up (primary signal).
+#   1. ceralive.service is active/running, has run for HEALTHCHECK_MIN_ACTIVE_SEC
+#      (at least 30 s) and has NRestarts=0 this boot — the Bun/CeraUI binary that
+#      drives cerastream/srtla is up AND stays up. `is-active` alone confirmed a
+#      release that crashed every 20 s: Restart=always made each probe see a fresh
+#      process. A restart count never returns to 0 by waiting, so NRestarts>0
+#      fails at once.
 #   2. cerastream binary present + LOADS   — runs under a hard timeout; a dynamic
 #   3. srtla_send binary present + LOADS      loader failure (missing libsrt / wrong
 #                                            arch) is the canonical can't-encode
 #                                            signature → hard fail.
 #   4. SRT/SRTLA port reachable            — TCP connect to IRL_SERVER_HOST:PORT;
-#                                            NON-FATAL on a fresh offline device.
+#                                            WARN only, never fatal.
 #
 # "REACHABLE" = a TCP connection to the SRT port succeeds. SRT/SRTLA itself is
 # UDP; this is deliberately NOT a full SRT handshake (inherited wisdom + brief):
@@ -31,23 +35,38 @@
 # any receiver). In BOTH cases the local stack checks (service active + binaries
 # load) still gate mark-good, so a can't-encode image is still caught and still
 # rolls back; a healthy device with no SRT receiver can confirm itself and avoid a
-# first-boot rollback loop (the highest brick risk on a single-slot image). Reach
-# only HARD-FAILS when the device is BOTH provisioned AND online but the configured
-# cloud edge does not answer.
+# first-boot rollback loop (the highest brick risk on a single-slot image). A
+# configured receiver that does not answer is only a WARN: a receiver outage, a
+# captive portal, a modem without data or a UDP-only receiver says nothing about
+# the slot, and three such boots would otherwise abandon a good slot.
+#
+# CONFIRMATION (--mark-good) re-checks the app right before `rauc mark-good`: it
+# waits for the same stable state (bounded), refuses an app that restarted, and
+# never confirms before HEALTHCHECK_MIN_UPTIME_SEC (at least 60 s) of boot uptime.
+# That floor sits past the stream start decision (about 25 s), so a box that hangs
+# soon after it starts streaming spends its attempts and falls back instead of
+# refilling its budget on every watchdog lap.
+#
+# TIME: every deadline and age uses boot uptime (/proc/uptime, CLOCK_BOOTTIME).
+# The wall clock steps when chrony first syncs a box without an RTC, which would
+# expire a wall-clock deadline at once.
 #
 # CONFIG (all overridable from /data/ceralive/update.conf; never hardcoded):
 #   IRL_SERVER_HOST            irl-srt-server host (empty/offline → skip reach)
 #   IRL_SERVER_SRT_PORT        SRT/SRTLA port                       (default 9000)
-#   HEALTHCHECK_TIMEOUT        overall seconds to reach health      (default 60)
+#   HEALTHCHECK_TIMEOUT        overall seconds to reach health      (default 90);
+#                              a young app may run past it until its window ends
 #   HEALTHCHECK_RETRY_INTERVAL seconds between attempts             (default 5)
+#   HEALTHCHECK_MIN_ACTIVE_SEC app stable window   (default 30, never below 30)
+#   HEALTHCHECK_MIN_UPTIME_SEC confirmation floor  (default 60, never below 60)
 #
 # IDEMPOTENCY is per BOOT, not per install: the bootloader spends an attempt on
 # every boot, including an ordinary reboot of the same slot. /data is shared,
 # so only a marker carrying this kernel boot_id can suppress repeated checks.
 #
 # This is a standalone DEVICE script: it does NOT source the repo lib/common.sh
-# (not present on the device). DUAL-TRACK: an inline twin lives in
-# mkosi.images/runtime/mkosi.postinst.chroot — keep the two in sync.
+# (not present on the device). setup_boot_healthcheck (customize/postinst-lib.sh)
+# installs this file as is; there is no inline copy to keep in sync.
 #
 # NOTE: not `set -e` — the checks are EXPECTED to fail transiently and are retried;
 # each is evaluated explicitly so a failing probe never aborts the retry loop.
@@ -81,8 +100,21 @@ BOOT_ID=""
 CERALIVE_SERVICE="${CERALIVE_SERVICE:-ceralive.service}"
 IRL_SERVER_HOST=""
 IRL_SERVER_SRT_PORT="9000"
-HEALTHCHECK_TIMEOUT="60"
+HEALTHCHECK_TIMEOUT="90"
 HEALTHCHECK_RETRY_INTERVAL="5"
+HEALTHCHECK_MIN_ACTIVE_SEC="30"
+HEALTHCHECK_MIN_UPTIME_SEC="60"
+# Floors that /data/ceralive/update.conf can raise but never lower.
+MIN_ACTIVE_FLOOR=30
+MIN_UPTIME_FLOOR=60
+UPTIME_FILE="${CERALIVE_HEALTHCHECK_UPTIME_FILE:-/proc/uptime}"
+SLEEP_BIN="${CERALIVE_HEALTHCHECK_SLEEP_BIN:-sleep}"
+# Set by check_service_active: the app restarted this boot (terminal), or it is
+# active/running but younger than its window (worth waiting for).
+SERVICE_FLAPPED=0
+SERVICE_YOUNG=0
+SVC_INVOCATION=""
+UPTIME_NOW=0
 
 # Per-probe guards (kept short so a misbehaving binary/port can never hang boot).
 BIN_PROBE_TIMEOUT="${BIN_PROBE_TIMEOUT:-5}"
@@ -296,14 +328,102 @@ load_conf() {
   fi
 }
 
-# Step 1 — the primary health signal: the app that loads the streaming stack.
-check_service_active() {
-  if "${SYSTEMCTL_BIN}" is-active --quiet "${CERALIVE_SERVICE}"; then
-    log "OK: ${CERALIVE_SERVICE} is active"
-    return 0
+# Integer seconds of boot uptime (CLOCK_BOOTTIME) into UPTIME_NOW.
+read_uptime() {
+  local up rest
+  read -r up rest <"${UPTIME_FILE}" 2>/dev/null || return 1
+  up="${up%%.*}"
+  [[ "${up}" =~ ^[0-9]+$ ]] || return 1
+  UPTIME_NOW="${up}"
+}
+
+# The conf is sourced shell: validate what it set, and keep the floors.
+enforce_limits() {
+  [[ "${HEALTHCHECK_TIMEOUT}" =~ ^[0-9]+$ ]] || HEALTHCHECK_TIMEOUT=90
+  [[ "${HEALTHCHECK_RETRY_INTERVAL}" =~ ^[1-9][0-9]*$ ]] || HEALTHCHECK_RETRY_INTERVAL=5
+  if ! [[ "${HEALTHCHECK_MIN_ACTIVE_SEC}" =~ ^[0-9]+$ ]] ||
+    (( HEALTHCHECK_MIN_ACTIVE_SEC < MIN_ACTIVE_FLOOR )); then
+    HEALTHCHECK_MIN_ACTIVE_SEC="${MIN_ACTIVE_FLOOR}"
   fi
-  fail "${CERALIVE_SERVICE} is NOT active"
-  return 1
+  if ! [[ "${HEALTHCHECK_MIN_UPTIME_SEC}" =~ ^[0-9]+$ ]] ||
+    (( HEALTHCHECK_MIN_UPTIME_SEC < MIN_UPTIME_FLOOR )); then
+    HEALTHCHECK_MIN_UPTIME_SEC="${MIN_UPTIME_FLOOR}"
+  fi
+}
+
+# Step 1 — the primary health signal: the app that loads the streaming stack,
+# up and staying up. Sets SERVICE_FLAPPED / SERVICE_YOUNG for the callers.
+check_service_active() {
+  local out key val active="" sub="" restarts="" enter="" invocation="" age
+  SERVICE_FLAPPED=0
+  SERVICE_YOUNG=0
+  if ! out="$("${SYSTEMCTL_BIN}" show "${CERALIVE_SERVICE}" -p ActiveState -p SubState \
+      -p NRestarts -p ActiveEnterTimestampMonotonic -p InvocationID 2>/dev/null)"; then
+    fail "${CERALIVE_SERVICE} state unreadable"
+    return 1
+  fi
+  while IFS='=' read -r key val; do
+    case "${key}" in
+      ActiveState) active="${val}" ;;
+      SubState) sub="${val}" ;;
+      NRestarts) restarts="${val}" ;;
+      ActiveEnterTimestampMonotonic) enter="${val}" ;;
+      InvocationID) invocation="${val}" ;;
+    esac
+  done <<<"${out}"
+  if ! [[ "${restarts}" =~ ^[0-9]+$ && "${enter}" =~ ^[0-9]+$ &&
+    "${invocation}" =~ ^[0-9a-f]{32}$ ]]; then
+    fail "${CERALIVE_SERVICE} state unreadable"
+    return 1
+  fi
+  if (( restarts != 0 )); then
+    SERVICE_FLAPPED=1
+    fail "${CERALIVE_SERVICE} restarted ${restarts} time(s) this boot — a crash-looping release is not confirmed"
+    return 1
+  fi
+  if [[ "${active}" != active || "${sub}" != running ]]; then
+    fail "${CERALIVE_SERVICE} is ${active:-unknown}/${sub:-unknown}, not active/running"
+    return 1
+  fi
+  read_uptime || { fail 'boot uptime unreadable'; return 1; }
+  age=$(( UPTIME_NOW - enter / 1000000 ))
+  SVC_INVOCATION="${invocation}"
+  if (( age < HEALTHCHECK_MIN_ACTIVE_SEC )); then
+    SERVICE_YOUNG=1
+    fail "${CERALIVE_SERVICE} active for ${age}s, needs ${HEALTHCHECK_MIN_ACTIVE_SEC}s without a restart"
+    return 1
+  fi
+  log "OK: ${CERALIVE_SERVICE} active/running for ${age}s, NRestarts=0, invocation ${invocation}"
+  return 0
+}
+
+# Confirmation phase: the app must still be stable right before `rauc mark-good`,
+# and the boot must be past the confirmation floor. Bounded; a restart is final.
+wait_confirmable() {
+  local assessed="$1" deadline
+  read_uptime || { fail 'boot uptime unreadable'; return 1; }
+  deadline=$(( UPTIME_NOW + HEALTHCHECK_TIMEOUT + HEALTHCHECK_MIN_ACTIVE_SEC ))
+  while :; do
+    if check_service_active; then
+      if [[ -n "${assessed}" && "${SVC_INVOCATION}" != "${assessed}" ]]; then
+        log "NOTE: ${CERALIVE_SERVICE} invocation changed since the assessment (${assessed} -> ${SVC_INVOCATION}); the new one passed its own window"
+        assessed="${SVC_INVOCATION}"
+      fi
+      read_uptime || { fail 'boot uptime unreadable'; return 1; }
+      if (( UPTIME_NOW >= HEALTHCHECK_MIN_UPTIME_SEC )); then
+        return 0
+      fi
+      log "boot uptime ${UPTIME_NOW}s; confirmation waits for ${HEALTHCHECK_MIN_UPTIME_SEC}s"
+    elif (( SERVICE_FLAPPED )); then
+      return 1
+    fi
+    read_uptime || { fail 'boot uptime unreadable'; return 1; }
+    if (( UPTIME_NOW >= deadline )); then
+      fail "${CERALIVE_SERVICE} not stable for confirmation in time — slot left unconfirmed"
+      return 1
+    fi
+    "${SLEEP_BIN}" "${HEALTHCHECK_RETRY_INTERVAL}"
+  done
 }
 
 # Steps 2 & 3 — a streaming binary exists, is executable, and its shared libs
@@ -363,8 +483,10 @@ check_srt_reach() {
      log "OK: SRT port reachable (tcp ${host}:${port} via /dev/tcp)"
      return 0
    fi
-   fail "SRT port NOT reachable (tcp ${host}:${port}) — cloud edge unreachable"
-   return 1
+   # Outside network state says nothing about the slot: warn, never fail.
+   printf '%s %s: WARN: SRT port NOT reachable (tcp %s:%s) — receiver or uplink down; this does NOT block mark-good\n' \
+     "$(ts)" "${PROG}" "${host}" "${port}" >&2
+   return 0
 }
 
 # Step 5 — mDNS self-resolution (non-fatal; warns on failure but does not block mark-good).
@@ -432,7 +554,7 @@ run_checks() {
    check_service_active   || return 1
    check_binary "${CERASTREAM_BIN}" || return 1
    check_binary "${SRTLA_SEND_BIN}" || return 1
-   check_srt_reach        || return 1
+   check_srt_reach
    check_mdns_resolution  || return 1
    check_tls_endpoints    || return 1
    return 0
@@ -470,6 +592,9 @@ mark_good() {
     fail "rauc ('${RAUC_BIN}') not found — cannot mark the slot good"
     return 1
   fi
+  local assessed
+  assessed="$(sed -n 's/^invocation //p' "${ASSESSMENT}" 2>/dev/null | head -n1)"
+  wait_confirmable "${assessed}" || return 1
   log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
   if "${RAUC_BIN}" status mark-good; then
     local temporary="${MARKER}.tmp.$$"
@@ -495,7 +620,8 @@ mark_good() {
 record_assessment() {
   local temporary="${ASSESSMENT}.tmp.$$"
   if mkdir -p "$(dirname "${ASSESSMENT}")" &&
-    printf '%s\n' "${BOOT_ID}" >"${temporary}" && mv -f "${temporary}" "${ASSESSMENT}"; then
+    printf '%s\ninvocation %s\n' "${BOOT_ID}" "${SVC_INVOCATION}" >"${temporary}" &&
+    mv -f "${temporary}" "${ASSESSMENT}"; then
     return 0
   fi
   rm -f "${temporary}"
@@ -511,6 +637,7 @@ main() {
    data_ready_ok || exit 1
    partlabel_guard_ok && dpkg_integrity_ok && drill_guard_ok || exit 1
   load_conf
+  enforce_limits
 
   if ! BOOT_ID="$(cat "${BOOT_ID_FILE}")" ||
     [[ ! ${BOOT_ID} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
@@ -550,26 +677,34 @@ main() {
     exit $?
   fi
 
-  local now deadline attempt
-  now="$(date +%s)"
-  deadline=$(( now + HEALTHCHECK_TIMEOUT ))
-  attempt=0
+  # Boot uptime, not the wall clock: chrony may step the clock mid-assessment.
+  # A young app may run past the deadline until its stable window has elapsed.
+  local deadline window_deadline attempt=0
+  read_uptime || { fail 'boot uptime unreadable — slot left unconfirmed'; exit 1; }
+  deadline=$(( UPTIME_NOW + HEALTHCHECK_TIMEOUT ))
+  window_deadline=$(( deadline + HEALTHCHECK_MIN_ACTIVE_SEC ))
 
   while :; do
     attempt=$(( attempt + 1 ))
-    log "streaming healthcheck attempt #${attempt} (deadline in $(( deadline - $(date +%s) ))s)"
+    log "streaming healthcheck attempt #${attempt} (deadline in $(( deadline - UPTIME_NOW ))s)"
    if run_checks; then
         partlabel_guard_ok && dpkg_integrity_ok && drill_guard_ok || exit 1
       record_assessment || exit 1
       log "all health checks passed — ready for boot completion"
       exit 0
     fi
-    if [ "$(date +%s)" -ge "${deadline}" ]; then
+    if (( SERVICE_FLAPPED )); then
+      fail "${CERALIVE_SERVICE} restarted during this boot — NOT calling mark-good; this slot rolls back on the next reboot"
+      exit 1
+    fi
+    read_uptime || { fail 'boot uptime unreadable — slot left unconfirmed'; exit 1; }
+    if (( UPTIME_NOW >= window_deadline )) ||
+      { (( UPTIME_NOW >= deadline )) && (( SERVICE_YOUNG == 0 )); }; then
       fail "streaming health NOT reached within ${HEALTHCHECK_TIMEOUT}s — NOT calling mark-good; this slot rolls back on the next reboot"
       exit 1
     fi
     log "retrying in ${HEALTHCHECK_RETRY_INTERVAL}s..."
-    sleep "${HEALTHCHECK_RETRY_INTERVAL}"
+    "${SLEEP_BIN}" "${HEALTHCHECK_RETRY_INTERVAL}"
   done
 }
 
