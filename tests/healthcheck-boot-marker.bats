@@ -388,17 +388,33 @@ PY
 }
 
 
-@test "a readiness change after startup still prevents mark-good" {
+# Readiness that holds for the first $1 checks and is lost after that.
+readiness_lost_after() {
   export CERALIVE_DATA_READY_BIN="$BATS_TEST_TMPDIR/data-ready"
-  cat >"$CERALIVE_DATA_READY_BIN" <<'SH'
+  cat >"$CERALIVE_DATA_READY_BIN" <<SH
 #!/bin/bash
-echo readiness >>"$TEST_CALLS"
-[[ $(grep -cx readiness "$TEST_CALLS") == 1 ]]
+echo readiness >>"\$TEST_CALLS"
+(( \$(grep -cx readiness "\$TEST_CALLS") <= $1 ))
 SH
   chmod +x "$CERALIVE_DATA_READY_BIN"
-  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+}
+
+# The assessment and the confirmation are separate runs here (assess_boot), so
+# the change can come before the confirmation phase starts or inside it.
+@test "a readiness change after startup still prevents mark-good" {
+  readiness_lost_after 1
+  run assess_boot
   [ "$status" -ne 0 ]
   [ "$(grep -cx readiness "$TEST_CALLS")" = 2 ]
+  ! grep -q mark-good "$TEST_CALLS"
+  [ ! -e "$CERALIVE_HEALTHY_STATE_FILE" ]
+}
+
+@test "a readiness change just before the RAUC call still prevents mark-good" {
+  readiness_lost_after 2
+  run assess_boot
+  [ "$status" -ne 0 ]
+  [ "$(grep -cx readiness "$TEST_CALLS")" = 3 ]
   ! grep -q mark-good "$TEST_CALLS"
   [ ! -e "$CERALIVE_HEALTHY_STATE_FILE" ]
 }
