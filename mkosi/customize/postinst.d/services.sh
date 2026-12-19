@@ -13,7 +13,7 @@
 #                              the seven stock units this image cannot use
 #   * configure_ntp, setup_boot_healthcheck, pin_system_locale,
 #     setup_avahi_restart, setup_cerastream_ordering, setup_ceralive_watchdog_margin,
-#     setup_rtmp_gateway
+#     setup_hardware_watchdog, setup_rtmp_gateway
 #
 # NOT to be confused with customize/services.sh one directory up: that is a
 # run-all.sh module (an ENTRY the mkosi hooks dispatch), while this is a library
@@ -806,6 +806,18 @@ setup_button_ingress() {
   # nginx would compete for 443. Keep its installed config for rollback only.
   mask_service nginx.service
   enable_service ceralive-button-ingress.service
+}
+
+# PID 1 arms the SoC hardware watchdog: a hung kernel or PID 1 resets the board
+# instead of leaving it dark until someone power-cycles it. Manager settings
+# live in system.conf.d so the stock /etc/systemd/system.conf stays untouched.
+setup_hardware_watchdog() {
+  log "Installing the systemd hardware watchdog drop-in..."
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/60-ceralive-hardware-watchdog.conf" ]] \
+    || die "hardware watchdog drop-in not found under CERALIVE_RUNTIME_SRC=${src:-<unset>}"
+  install -D -m 0644 "${src}/60-ceralive-hardware-watchdog.conf" \
+    "${CERALIVE_SYSTEM_CONF_DIR:-/etc/systemd/system.conf.d}/60-ceralive-hardware-watchdog.conf"
 }
 
 # Stock pstore owns archiving and acknowledgement in every rootfs slot.
