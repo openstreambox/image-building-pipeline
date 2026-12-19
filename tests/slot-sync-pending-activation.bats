@@ -210,8 +210,14 @@ consumed() {
   [ "$status" -eq 1 ]
   [[ "$output" == *"slot-sync began overwriting this install; nothing to activate"* ]]
   [ ! -e "${FIXTURE}/state/activation-armed" ]
-  run helper --activate
-  [ "$status" -eq 1 ]
+  # Even a matching arm cannot select it, at shutdown or by the escalation.
+  arm "${MARKER_ID}"
+  for action in --stop --now; do
+    run helper "${action}"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"slot-sync began overwriting this install; nothing to activate"* ]]
+  done
+  rm "${FIXTURE}/state/activation-armed"
   [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
   check_field '.would_refuse == false and .other_slot_disposition == "invalidated-install"'
   rm "${FIXTURE}/mirror-writes"
