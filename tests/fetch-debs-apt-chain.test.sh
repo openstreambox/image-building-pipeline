@@ -28,7 +28,7 @@ mkdir -p "${FAKE_BIN}" "${FAKE_CURL_BIN}" "${ARTIFACT_DIR}" "${FETCH_OUT}"
 # Downstream rebuilds (+osbN rows) never come through a transport: the fetch refuses them
 # unless the reviewed local file is supplied (first-party-local-override.test.sh). This chain
 # exercises the released pins, so it reads the manifest without those rows.
-grep -v '+osb' "${PIPELINE_DIR}/manifests/first-party-deb-versions.txt" >"${RUN_DIR}/first-party-deb-versions.txt"
+grep -Ev '[+.]osb[1-9][0-9]*$' "${PIPELINE_DIR}/manifests/first-party-deb-versions.txt" >"${RUN_DIR}/first-party-deb-versions.txt"
 export FIRST_PARTY_DEB_VERSIONS_FILE="${RUN_DIR}/first-party-deb-versions.txt"
 # Likewise it opts out of the reviewed Debian rebuilds, which have the same source.
 export DEBIAN_REBUILD_REQUIRED="" DEBIAN_REBUILD_DEBS_FILE=/dev/null
