@@ -485,6 +485,20 @@ class PinCurrencyTest(unittest.TestCase):
         pins.write_text(original)
         self.assertEqual(self.run_guard().returncode, 0)
 
+    def test_decorated_rebuild_pins_are_refused(self) -> None:
+        pins = self.root / "manifests/first-party-deb-versions.txt"
+        original = pins.read_text()
+        old = "srtla[arm64]=4.3.0+git20261218.e4fa335.osb5"
+        self.assertIn(old, original)
+        for version in ("4.3.0+git20261218.e4fa335.osb5+abcdef0", "4.3.0+osb5+abcdef0"):
+            with self.subTest(version):
+                pins.write_text(original.replace(old, f"srtla[arm64]={version}", 1))
+                result = self.run_guard()
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("decorated downstream rebuild pin for srtla[arm64]", result.stdout + result.stderr)
+        pins.write_text(original)
+        self.assertEqual(self.run_guard().returncode, 0)
+
     def test_bare_rebuild_platform_rows_are_refused(self) -> None:
         pins = self.root / "manifests/rk3588-userspace-deb-versions.txt"
         original = pins.read_text()

@@ -132,7 +132,12 @@ def image_pins(root: Path) -> tuple[Pin, ...]:
             version = entries.get(f"{package}[{arch}]", entries.get(package))
             if version is None:
                 raise PinError(f"missing pin: {package}[{arch}]")
-            if _BARE_REBUILD.fullmatch(release_version(version)) and (package, arch) not in BARE_REBUILD_PINS:
+            normalized = release_version(version)
+            # The fetch path recognises a rebuild only by a trailing osbN, so a decorated
+            # rebuild (X.Y.Z+osbN+<commit>) would read as a published release there.
+            if re.search(r"[+.]osb[1-9]\d*$", normalized) and normalized != version:
+                raise PinError(f"decorated downstream rebuild pin for {package}[{arch}]: {version}")
+            if _BARE_REBUILD.fullmatch(normalized) and (package, arch) not in BARE_REBUILD_PINS:
                 raise PinError(f"downstream rebuild pin not allowed for {package}[{arch}]: {version}")
             pins.append(Pin(component, f"{package}[{arch}]", version, package, arch))
 

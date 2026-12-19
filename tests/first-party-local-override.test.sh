@@ -399,6 +399,39 @@ if ! PATH="${STUB}:${PATH}" rebuild_case git-no-local "" \
 else
   bad "+git….osbN pin without a local file was not refused up front: $(<"${WORK}/rebuild-git-no-local.log") $(cat "${CALLS}" 2>/dev/null)"
 fi
+
+# A decorated rebuild pin (osbN followed by more) is refused outright: the fetch path would
+# otherwise read it as a published release and ask a transport for it.
+printf 'modemmanager[arm64]=1.0+osb1+abcdef0\nmodemmanager=1.0\n' >"${WORK}/rebuild-decorated-pins"
+export TEST_REBUILD_PINS="${WORK}/rebuild-decorated-pins"
+rm -f "${CALLS}"
+if ! PATH="${STUB}:${PATH}" rebuild_case decorated "" \
+   && grep -Fq 'pin 1.0+osb1+abcdef0 decorates a downstream rebuild' "${WORK}/rebuild-decorated.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a decorated +osbN pin is refused before any download'
+else
+  bad "decorated +osbN pin was not refused: $(<"${WORK}/rebuild-decorated.log") $(cat "${CALLS}" 2>/dev/null)"
+fi
+export TEST_REBUILD_PINS="${WORK}/rebuild-git-pins"
+
+# A sealed import trusts the signed index digest, so it must refuse a rebuild pin before it
+# opens the sealed repository, as the online transport does.
+rm -f "${CALLS}"
+mkdir -p "${WORK}/rebuild-sealed/debs"
+if ! env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR PATH="${STUB}:${PATH}" DEST="${WORK}/rebuild-sealed" ARCH=arm64 CERALIVE_DEBCACHE=0 \
+     CERALIVE_SEALED_INPUTS="${WORK}/no-such-sealed-inputs" bash -c '
+    source "$1"
+    FIRST_PARTY_APT_PKGS=(modemmanager)
+    FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_REBUILD_PINS"
+    FIRST_PARTY_LOCAL_SHA256_FILE="$TEST_REBUILD_SHA"
+    fetch_first_party "$DEST/debs"
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${WORK}/rebuild-sealed.log" 2>&1 \
+   && grep -Fq 'modemmanager=1.0+git20261218.e4fa335.osb1 is a reviewed downstream rebuild' "${WORK}/rebuild-sealed.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a sealed import refuses a +git….osbN pin before staging'
+else
+  bad "sealed import did not refuse the rebuild pin first: $(<"${WORK}/rebuild-sealed.log") $(cat "${CALLS}" 2>/dev/null)"
+fi
 export TEST_REBUILD_PINS="${WORK}/rebuild-pins" TEST_REBUILD_SHA="${WORK}/rebuild-sha"
 
 # Reviewed Debian rebuilds (manifests/debian-rebuild-debs.txt): Debian package names the

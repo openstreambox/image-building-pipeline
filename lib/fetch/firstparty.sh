@@ -31,6 +31,17 @@ first_party_arch_all_ok() {
 }
 
 first_party_pinned_version() {
+  local version
+  version="$(_first_party_pinned_version_raw "$1")" || return 1
+  # A rebuild is recognised by a trailing osbN alone; a decorated one (X.Y.Z+osbN+<commit>)
+  # would otherwise read as a published release and skip the reviewed-digest checks.
+  if [[ "${version}" =~ [+.]osb[1-9][0-9]* ]] && ! first_party_is_downstream_rebuild "${version}"; then
+    die "first-party ${1}/${ARCH} pin ${version} decorates a downstream rebuild; the osbN suffix must end the version"
+  fi
+  printf '%s\n' "${version}"
+}
+
+_first_party_pinned_version_raw() {
   local pkg="$1" arch_key="${1}[${ARCH}]"
   local -a values=()
 
@@ -193,6 +204,18 @@ validate_first_party_staged_debs() {
 # (4.3.0+git20261218.e4fa335.osb5). Such a version exists only as a reviewed local file.
 first_party_is_downstream_rebuild() {
   [[ "$1" =~ [+.]osb[1-9][0-9]*$ ]]
+}
+
+# first_party_refuse_remote_rebuilds <pkg=version>... — a downstream rebuild (+osbN or +git….osbN)
+# exists only as the reviewed local file. Never ask a transport or a sealed import for it: a
+# signed index carrying that version under another digest would otherwise stand in for the
+# reviewed bytes.
+first_party_refuse_remote_rebuilds() {
+  local spec
+  for spec in "$@"; do
+    ! first_party_is_downstream_rebuild "${spec#*=}" \
+      || die "first-party ${spec} is a reviewed downstream rebuild; it comes only from --first-party-local-debs on a non-sealed build, never from ${APT_CERALIVE_URL} or a sealed import"
+  done
 }
 
 # first_party_reviewed_rebuild_sha <package_version_arch.deb> — the reviewed sha256 rows for a
@@ -382,9 +405,13 @@ fetch_first_party() {
   log_info "first-party packages: ${FIRST_PARTY_APT_PKGS[*]}"
   local -a download_specs=()
   mapfile -t download_specs < <(first_party_download_specs)
+  # A die inside the process substitution does not stop this shell: insist on one spec per package.
+  (( ${#download_specs[@]} == ${#FIRST_PARTY_APT_PKGS[@]} )) \
+    || die "first-party pin resolution failed: ${#download_specs[@]} specs for ${#FIRST_PARTY_APT_PKGS[@]} packages"
   log_info "first-party apt specs: ${download_specs[*]}"
   local -a staged_specs=("${download_specs[@]}")
   if [[ -n "${CERALIVE_SEALED_INPUTS:-}" && -z "${DRY_RUN}" ]]; then
+    first_party_refuse_remote_rebuilds "${download_specs[@]}"
     sealed_repository firstparty "${debs}/.sealed-firstparty" || return 1
     _FIRST_PARTY_INDEX="${_SEALED_INDEX}"
     _SEALED_BASE="${APT_CERALIVE_URL}/dists/${CHANNEL}/binary-${ARCH}"
@@ -407,14 +434,7 @@ fetch_first_party() {
       require_debian_rebuild_source
       printf '[]\n' >"${DEST}/first-party-local-override.json"
     fi
-    # A downstream rebuild (+osbN or +git….osbN) exists only as the reviewed local file. Never ask a
-    # transport for it: a signed index carrying that version under another digest would
-    # otherwise stand in for the reviewed bytes.
-    local remote_spec
-    for remote_spec in "${download_specs[@]}"; do
-      ! first_party_is_downstream_rebuild "${remote_spec#*=}" \
-        || die "first-party ${remote_spec} is a reviewed downstream rebuild; supply it with --first-party-local-debs, it is never fetched from ${APT_CERALIVE_URL}"
-    done
+    first_party_refuse_remote_rebuilds "${download_specs[@]}"
   fi
 
   # mTLS pair must be whole (both or neither) — apt-ceralive-repo.sh contract.
