@@ -13,7 +13,7 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
   [ "$status" -eq 0 ]
 }
 @test "power button: double tap gap keeps a split press from confirming (recorded traces)" {
-  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_double_tap_gap Gestures.test_recorded_traces
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_double_tap_gap Gestures.test_gap_bounds_in_event_time Gestures.test_recorded_traces
   [ "$status" -eq 0 ]
 }
 @test "power button: release cancels and only full hold shuts down while live" {

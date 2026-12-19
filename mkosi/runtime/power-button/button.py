@@ -17,8 +17,9 @@ BROKER = '/run/ceralive-power/request.sock'
 # first release. The lower bound keeps one press whose contact opens briefly
 # (seen once as 70 ms down, 115 ms up, 125 ms down on a ROCK 5B+) from reading
 # as two taps; deliberate fast double taps measured 139 to 181 ms apart. The
-# upper bound refuses two separate clicks (385 ms and more apart).
-TAP_GAP = (0.13, 0.35)
+# upper bound refuses two separate clicks (385 ms and more apart). Whole
+# microseconds, as evdev stamps them, so float error cannot move the bounds.
+TAP_GAP_US = (130_000, 350_000)
 
 
 class PowerRequestRefused(OSError):
@@ -116,7 +117,8 @@ class Gestures:
                 return
             self.light('status', 0)
             if self.request and self.request[2] <= pressed <= now < self.request[0]:
-                if self.tap is not None and TAP_GAP[0] <= pressed - self.tap <= TAP_GAP[1]:
+                if (self.tap is not None and
+                        TAP_GAP_US[0] <= round((pressed - self.tap) * 1_000_000) <= TAP_GAP_US[1]):
                     self.expire(current_time())  # final decision after callbacks
                     if not self.request:
                         return

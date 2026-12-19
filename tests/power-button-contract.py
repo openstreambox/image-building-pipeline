@@ -54,8 +54,8 @@ class Gestures(unittest.TestCase):
         self.assertFalse(self.g.request_confirm(0, 10, self.replies.append))
         self.tap(1)
         self.tap(1.2)
-        self.tap(1.3)
-        self.tap(1.4)
+        self.tap(1.4)  # a valid pair after the request was consumed
+        self.tap(1.6)
         self.assertEqual(self.replies, ['CONFIRMED'])
         self.assertFalse(self.off)
 
@@ -72,7 +72,7 @@ class Gestures(unittest.TestCase):
         self.g.request_confirm(2, 1, self.replies.append)
         self.g.drop_request()
         self.tap(2.1)
-        self.tap(2.2)
+        self.tap(2.3)
         self.assertEqual(self.replies, ['TIMEOUT'])
 
     def test_holds(self):
@@ -184,11 +184,11 @@ class Gestures(unittest.TestCase):
     def test_queued_events(self):
         decoder = b.Input(self.g, event_clock=True)
         self.g.request_confirm(10, 10, self.replies.append)
-        def tap(at):
+        def tap(sec, usec=0):
             for value in (1, 0):
-                decoder.feed(b.EVENT.pack(at, 0, 1, 116, value), 15)
+                decoder.feed(b.EVENT.pack(sec, usec, 1, 116, value), 15)
         tap(8)
-        tap(9)  # old physical events delivered after admission cannot confirm
+        tap(8, 200000)  # old physical events delivered after admission cannot confirm
         self.assertEqual(self.replies, [])
         tap(11)
         tap(12)  # same read time, physically too far apart
@@ -201,9 +201,9 @@ class Gestures(unittest.TestCase):
         self.g.key(1, 9.9)
         self.g.request_confirm(10, 1, self.replies.append)
         self.g.key(0, 10.01)
-        self.tap(10.1)
+        self.tap(10.2)  # 190 ms after the straddling release: only admission refuses it
         self.assertEqual(self.replies, [])
-        self.tap(10.3)
+        self.tap(10.4)
         self.assertEqual(self.replies, ['CONFIRMED'])
 
     def test_delayed_confirmation(self):
@@ -242,8 +242,21 @@ class Gestures(unittest.TestCase):
             self.assertEqual(self.replay(((0, .1), (.1 + gap, .2 + gap))),
                              ['CONFIRMED'] if confirmed else [], gap)
         # A refused second press can still start a pair with the next one.
-        self.assertEqual(self.replay(((0, .1), (.15, .25), (.4, .5))), ['CONFIRMED'])
+        self.assertEqual(self.replay(((0, .1), (.15, .25), (.48, .55))), ['CONFIRMED'])
         self.assertEqual(self.replay(((0, .1), (.5, .6), (.75, .85))), ['CONFIRMED'])
+
+    def test_gap_bounds_in_event_time(self):
+        for sec, gap_usec, confirmed in ((100, 130000, True), (1000, 350000, True),
+                                         (100, 129999, False), (1000, 350001, False),
+                                         (581599, 130000, True), (581599, 350000, True)):
+            self.setUp()
+            decoder = b.Input(self.g, event_clock=True)
+            self.g.request_confirm(sec - 1, 60, self.replies.append)
+            release = sec * 1_000_000
+            press = release + gap_usec
+            for at, value in ((release - 80000, 1), (release, 0), (press, 1), (press + 80000, 0)):
+                decoder.feed(b.EVENT.pack(at // 1_000_000, at % 1_000_000, 1, 116, value), sec)
+            self.assertEqual(self.replies, ['CONFIRMED'] if confirmed else [], (sec, gap_usec))
 
     def test_recorded_traces(self):
         """Power key edges recorded from the evdev node of two ROCK 5B+ boards."""
