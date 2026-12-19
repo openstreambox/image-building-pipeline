@@ -611,6 +611,9 @@ ensure_rauc_builder_image "$2" fixture-base fixture-tag linux/amd64
                 '"${runtime}" run "${container_args[@]}" "${KERNEL_BUILDER_IMAGE_TAG}" \\',
             ),
             "lib/kernel/builder.sh": ('if "${runtime}" image inspect "${tag}" >/dev/null 2>&1; then',),
+            # build-kernel.sh asks for the ccache owner only after ensure_kernel_builder_image ran the
+            # guard, which binds docker to the engine. tests/fixtures/kernel-producer.sha256 hashes it.
+            "lib/kernel/cache-dir.sh": ("""options="$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || return 0""",),
             "lib/rauc-build/builder.sh": ('if "${runtime}" image inspect "${tag}" >/dev/null 2>&1; then',),
             # Baked payload uses only the daemon inside the disposable guest.
             "ci/kernel-runner/provision.sh": ("docker buildx version",),

@@ -68,7 +68,7 @@ kernel_ccache_leaf() {
 kernel_ccache_owner() {
   local runtime="$1" options
   [[ "${runtime}" == docker && "$(id -u)" != 0 ]] || return 0
-  options="$(container_engine docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || return 0
+  options="$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || return 0
   [[ "${options}" == *rootless* ]] && return 0
   printf '%s:%s' "$(id -u)" "$(id -g)"
 }

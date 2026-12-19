@@ -455,8 +455,6 @@ grep -Fq 'ccache_dir="$(kernel_ccache_leaf "${ccache_dir}" "${builder_digest}")"
   && ok 'the stage mounts the per-image ccache leaf' || bad 'the stage mounts an unscoped ccache'
 mkdir -p "${WORK}/fakebin"
 printf '#!/bin/sh\necho "[name=seccomp,profile=builtin ${FAKE_ROOTLESS}]"\n' >"${WORK}/fakebin/docker"; chmod 755 "${WORK}/fakebin/docker"
-# The engine boundary (lib/common.sh) is not loaded here; pass straight to the fake CLI.
-container_engine() { [[ "$1" == docker ]] || return 1; shift; docker "$@"; }
 owner_rootful="$(PATH="${WORK}/fakebin:${PATH}" FAKE_ROOTLESS='' kernel_ccache_owner docker)"
 owner_rootless="$(PATH="${WORK}/fakebin:${PATH}" FAKE_ROOTLESS='name=rootless' kernel_ccache_owner docker)"
 owner_podman="$(kernel_ccache_owner podman)"
