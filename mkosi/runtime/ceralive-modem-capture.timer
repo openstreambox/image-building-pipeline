@@ -1,0 +1,11 @@
+[Unit]
+Description=CeraLive modem incident capture every 30 s
+
+[Timer]
+# Monotonic, so the battery-less RTC never matters (no clock gate needed).
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1025,6 +1025,7 @@ main() {
   setup_modem_usbspeed         # RM520N: keep the module on USB 2 (udev-started, once per boot)
   setup_modem_carrierlock      # FM350-GL: unlock a carrier lock so the profile follows the SIM (udev-started)
   setup_modem_port_hints       # ModemManager leaves the RM520N secondary AT port alone
+  setup_modem_capture          # 30 s read-only modem sampler; snapshot to /var/log when a modem drops
   setup_uplink_sharing_carrier # REQ-USB-020..026: ceralive-share.service carrier + teardown script + CeraUI After=nftables drop-in (NOT enabled; CeraUI drives it)
   setup_power_button
   setup_button_ingress
