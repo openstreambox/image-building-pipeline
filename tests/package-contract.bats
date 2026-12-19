@@ -860,11 +860,16 @@ PY
 }
 
 @test "fetch-debs cerastream registry and both architectures select the exact runtime release" {
-  local expected_engine_version="2026.12.0"
-  local arch engine_version
+  # arm64 carries the downstream rebuild of the same release; amd64 takes it as published.
+  local release="2026.12.0"
+  local arch engine_version expected_engine_version
 
-  [ "$(get_pin cerastream)" = "v${expected_engine_version}" ]
+  [ "$(get_pin cerastream)" = "v${release}" ]
   for arch in amd64 arm64; do
+    case "$arch" in
+      amd64) expected_engine_version="$release" ;;
+      arm64) expected_engine_version="${release}+osb1" ;;
+    esac
     engine_version="$(ARCH="$arch" bash -c 'source "$1" >/dev/null; first_party_pinned_version cerastream' _ "$FETCH_DEBS")"
     [ "$engine_version" = "$expected_engine_version" ]
   done
