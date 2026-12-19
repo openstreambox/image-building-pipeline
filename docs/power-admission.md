@@ -219,7 +219,9 @@ that reference would keep systemd from unloading it after it stops, and a unit b
 that name couldn't start again until the next boot. Stop order is the reverse, so during
 any shutdown its `ExecStop` runs first. It writes its own fence,
 `fence.d/shutdown`, and doesn't continue until that write has succeeded (until
-then it counts as busy and retries). Then it returns only when no write runs (the same checks as above, plus dpkg's lock holder). That
+then it counts as busy and retries). Then it returns when no write runs (the same
+checks as above, plus dpkg's lock holder), or when the only writers left are ones
+it may cut and they have stalled (next section). That
 covers paths that don't use the broker: logind's own power-key handling (the
 daemon-down fallback, where a short tap powers off) and a plain root `poweroff` on
 an idle box. Networking stays up meanwhile, which a streamed RAUC install needs.
@@ -235,29 +237,45 @@ inactive slot, and by a long backstop for everything else.
 | --- | --- | --- |
 | RAUC install (`os-install`) | after 10 min without progress | RAUC marks the target slot bad before it writes; a cut slot is never activated and the next install rewrites it |
 | slot sync (`ceralive-slot-sync.service`) | after 10 min without progress | the target slot stays marked bad until a sync completes |
-| boot.scr sync (`ceralive-boot-script-sync.service`) | after 10 min without progress | it writes a `.new` file and renames it |
+| boot.scr sync (`ceralive-boot-script-sync.service`) | after 10 min without progress; systemd stops it at shutdown start anyway | it writes a `.new` file and renames it |
 | CeraUI's OS-stage lease (`ceralive-os-stage-guard.service`) | after 10 min without progress | it writes nothing itself (it is also let go earlier, above) |
 | an install fence that can't be written (`install fence (...)`) | after 10 min | a shutdown that waits on a full or read-only `/run` would never end |
-| dpkg/apt (`package-install`), `ceralive-software-update`, support packages (`ceralive-support-deb-*`), kernel staging, slot arming (`ceralive-rauc-arm@*`), slot activation, an unreadable unit state | never; only the 2 h backstop | they write the booted slot or its boot selection |
+| dpkg/apt (`package-install`), `ceralive-software-update`, support packages (`ceralive-support-deb-*`), kernel staging, slot arming (`ceralive-rauc-arm@*`), slot activation (the activation lock is held), an unreadable unit state | never; only the 2 h backstop | they write the booted slot or its boot selection |
+
+The boot.scr sync takes the activation lock while it replaces the file, so for
+that time the drain also sees "slot activation", which it never cuts. That costs
+little: the sync is a boot-only oneshot that isn't ordered against the drain, so
+a shutdown's stop job for it runs at once, beside the drain, and is bounded by
+its 90 s stop timeout. Shutdown activation itself
+(`ceralive-rauc-activate.service`) stops after the drain has returned, with its
+own 60 s stop timeout. Boot-time dpkg recovery (`ceralive-dpkg-recover`) bounds
+its `dpkg --configure -a` at 600 s and re-runs on the next boot.
 
 **Progress.** The drain samples once per second. Progress is a writer of the
 first five kinds that wasn't there before, a change in the summed `rbytes` and
 `wbytes` of its cgroup's `io.stat` (rauc.service, the slot sync, the boot.scr sync),
-or a change in RAUC's `Installer.Progress`. Reads count too: a streamed install
+or a change in RAUC's `Installer.Progress`. A writer is known by its name
+without the detail in brackets, so a RAUC install whose status text changes is
+not a new writer, and one that leaves and comes back is not new either (its
+cgroup is read afresh). Reads count too: a streamed install
 or an `e2fsck` reads for long stretches. The image turns on `IOAccounting=` for
 those three units (a `rauc.service.d/60-ceralive-io-accounting.conf` drop-in and
 the two unit files), so `io.stat` exists. A reading that can't be taken, or
 one that appears for the first time, is not progress; the drain logs once per
-unit that it can't see its I/O. Without readings, a RAUC install is still seen
+unit that it can't see its I/O. A missed reading keeps the last good one, so
+the next reading is compared with that. Without readings, a RAUC install is still seen
 through its progress text, and the others are cut 10 minutes after they
 appeared. That is the trade: a cut costs one more install or sync.
 
 **The rule.** The drain returns when nothing runs. It also returns when every
-remaining item is cuttable and none has made progress for 600 s (`STALL_S`). It
-then writes a wall message naming them, and systemd stops them like any other
-unit. The stall clock keeps running while a protected writer is busy, so a RAUC
-install that stalled during a package install is let go as soon as dpkg is done,
-not 10 minutes later. A protected writer is never cut by the drain, however long
+remaining item is cuttable and none has made progress for 600 s (`STALL_S`).
+Before it lets go it takes dpkg's frontend lock without waiting and checks the
+writers once more: a package install that started during the last readings
+holds that lock or shows up in the check, and the drain then waits for it.
+Otherwise it writes a wall message naming them, releases the lock and returns,
+and systemd stops them like any other unit. The stall clock keeps running while
+a protected writer is busy, so a RAUC install that stalled during a package
+install is let go as soon as dpkg is done, not 10 minutes later. A protected writer is never cut by the drain, however long
 it is silent. The broker's fence stays in place, so no new install starts. After
 15 minutes the drain writes one wall message saying what it waits for and what
 happens next.
@@ -320,7 +338,9 @@ unreadable state waits like a shutdown.
   600 s, writes and reads that keep it waiting, RAUC's progress text as the only
   signal, a new writer getting its own window, dpkg and the other protected
   writers never cut (three hours of silence), a stalled install beside dpkg let
-  go when dpkg ends, and an unwritable fence.
+  go when dpkg ends, an unwritable fence, a package install that takes dpkg's
+  lock during the last readings (waited for), a missed reading, a writer whose
+  detail text changes, and a writer that leaves and comes back.
 - `CERALIVE_POWER_TEST_CONTAINER=<name> tests/real-power-admission.sh [--shutdown]`
   runs against real systemd 257, logind, polkit, OpenSSH and RAUC in a disposable
   container. It covers every origin, the raw `-i` refusal, a missing logind or

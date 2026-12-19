@@ -553,6 +553,13 @@ def stall_cuttable(item):
     return item.startswith(STALL_CUT_PREFIXES) or item in STALL_CUT_UNITS
 
 
+def writer_identity(item):
+    """The writer an item names, without its diagnostic detail: an install whose
+    state flips between readable and unreadable, or a fence whose error text
+    changes, is still the same writer."""
+    return item.split(' (', 1)[0]
+
+
 def measured_unit(item):
     """The unit whose cgroup I/O is the item's progress, or None."""
     if item.startswith('os-install'):
@@ -584,14 +591,16 @@ def rauc_progress(runner=run):
 
 class Progress:
     """How long the cuttable writers have gone without progress. Progress is a
-    new cuttable writer, a change in the summed rbytes + wbytes of a measured
-    unit's cgroup (io.stat), or a change in RAUC's progress. A reading that
-    can't be taken is no progress: the cut costs only a rewrite of the inactive
-    slot, and a slow writer that does move keeps its window."""
+    cuttable writer not seen before in this drain, a change in the summed
+    rbytes + wbytes of a measured unit's cgroup (io.stat), or a change in RAUC's
+    progress. Each signal is compared with its last successful reading, so a
+    missed reading neither counts as progress nor erases the one before it. A
+    reading that can't be taken is no progress: the cut costs only a rewrite of
+    the inactive slot, and a slow writer that does move keeps its window."""
 
     def __init__(self, runner, now):
         self.runner, self.now = runner, now
-        self.members, self.samples, self.cgroups = set(), {}, {}
+        self.seen, self.samples, self.cgroups = set(), {}, {}
         self.moved_at = now()
         self.unreadable = set()
 
@@ -615,6 +624,7 @@ class Progress:
             with open(os.path.join(CGROUP_ROOT, path.lstrip('/'), 'io.stat')) as source:
                 return io_bytes(source.read())
         except OSError as error:
+            self.cgroups.pop(unit, None)  # looked up again: the unit may have restarted elsewhere
             if unit not in self.unreadable:
                 self.unreadable.add(unit)
                 log(f'No I/O reading for {unit} ({error.strerror or error}); its progress is not seen.')
@@ -623,19 +633,46 @@ class Progress:
     def observe(self, cuttable):
         """Seconds since the cuttable writers last made progress."""
         t = self.now()
-        members = set(cuttable)
-        samples = {}
-        for unit in sorted({measured_unit(item) for item in members} - {None}):
-            samples[unit] = self.unit_bytes(unit)
-        if any(item.startswith('os-install') for item in members):
-            samples['rauc progress'] = rauc_progress(self.runner)
-        moved = bool(members - self.members) or any(
-            value is not None and self.samples.get(key) is not None and value != self.samples[key]
-            for key, value in samples.items())
-        if moved or not members:
+        writers = {writer_identity(item) for item in cuttable}
+        units = {measured_unit(item) for item in cuttable} - {None}
+        moved = bool(writers - self.seen)
+        self.seen |= writers
+        keys = set(units)
+        if 'os-install' in writers:
+            keys.add('rauc progress')
+        for key in sorted(keys):
+            value = rauc_progress(self.runner) if key == 'rauc progress' else self.unit_bytes(key)
+            if value is None:
+                continue
+            if key in self.samples and value != self.samples[key]:
+                moved = True
+            self.samples[key] = value
+        for key in set(self.samples) - keys:
+            # A writer that has left starts from a first reading if it comes back.
+            del self.samples[key]
+        for unit in set(self.cgroups) - units:
+            del self.cgroups[unit]
+        if moved:
             self.moved_at = t
-        self.members, self.samples = members, samples
         return t - self.moved_at
+
+
+def hold_dpkg_lock():
+    """Take dpkg's frontend lock for the moment the drain lets go, so no package
+    install starts between its last check and its return. Returns the open fd
+    (close it to release), None when there is no lock to take (no dpkg
+    database, or one that can't be written, where dpkg can't run either), or
+    False when a package install holds it."""
+    try:
+        fd = os.open(DPKG_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
+    except OSError:
+        return None
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return False
 
 
 def wall(runner, message):
@@ -692,10 +729,21 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
         cuttable = [item for item in busy if stall_cuttable(item)]
         stalled = progress.observe(cuttable)
         if len(cuttable) == len(busy) and stalled >= STALL_S:
-            wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
-                 'These writes are stopped now; an interrupted OS install or slot sync leaves the other '
-                 'slot marked bad, and the next update writes it again.')
-            return 0
+            # The checks above and the progress readings take time; a package
+            # install that started meanwhile must not be let go. Hold dpkg's lock
+            # and look again (without the dpkg probe, which would drop that lock).
+            held = hold_dpkg_lock()
+            again = [] if held is False else busy_writers(runner=runner, check_dpkg=False)
+            if held is not False and all(stall_cuttable(item) for item in again):
+                wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
+                     'These writes are stopped now; an interrupted OS install or slot sync leaves the other '
+                     'slot marked bad, and the next update writes it again.')
+                if held is not None:
+                    os.close(held)
+                return 0
+            if held:
+                os.close(held)
+            log('A protected write started while the drain was about to let go; it waits for it.')
         if waited >= ESCALATE_S and not escalated:
             escalated = True
             wall(runner, 'Power-off is still waiting for a system write (' + ', '.join(busy) + '). '

@@ -1166,6 +1166,87 @@ class DrainBound(Drain):
         self.assertEqual(done, 5000)
         self.assertIn('install fence', self.walls()[-1])
 
+    def test_a_package_install_that_starts_during_the_last_readings_is_waited_for(self):
+        lock = self.scratch_path()
+        Path(lock).write_text('')
+        self.system.installing = True
+        self.io('rauc.service', 1)
+        system, holder = self.system, []
+        def runner(argv, timeout):
+            if 'Progress' in argv and self.clock[0] >= broker.STALL_S and not holder:
+                r, w = os.pipe()
+                pid = os.fork()
+                if pid == 0:  # dpkg takes its lock while the drain reads RAUC's progress
+                    fd = os.open(lock, os.O_RDWR)
+                    fcntl.lockf(fd, fcntl.LOCK_EX)
+                    os.write(w, b'x')
+                    time.sleep(60)
+                    os._exit(0)
+                os.read(r, 1)
+                holder.append(pid)
+            return system(argv, timeout)
+        def sleep(s):
+            self.clock[0] += s
+            if self.clock[0] >= 1000 and holder and holder[0]:
+                os.kill(holder[0], 9)
+                os.waitpid(holder[0], 0)
+                holder[0] = None
+            self.assertLess(self.clock[0], 4000, 'the drain still waits')
+        try:
+            with patch.object(broker, 'DPKG_LOCK', lock):
+                broker.drain(sleep=sleep, now=lambda: self.clock[0], runner=runner)
+        finally:
+            if holder and holder[0]:
+                os.kill(holder[0], 9)
+                os.waitpid(holder[0], 0)
+        self.assertTrue(holder, 'the race was set up')
+        self.assertEqual(self.clock[0], 1000, 'let go only once dpkg was done')
+        self.assertIn('os-install', self.walls()[-1])
+
+    def test_a_missed_reading_does_not_erase_the_one_before(self):
+        self.system.installing = True
+        self.system.progress = 40
+        def tick(t):
+            if t == broker.STALL_S - 1:
+                self.system.progress = None  # D-Bus timed out once
+            elif t == broker.STALL_S:
+                self.system.progress = 41
+        self.assertEqual(self.run_drain(tick), 2 * broker.STALL_S)
+
+    def test_a_writer_whose_detail_flips_is_the_same_writer(self):
+        clock = [0]
+        progress = broker.Progress(self.system, lambda: clock[0])
+        labels = ('os-install (rauc.service)', 'os-install (RAUC unreadable: timed out)',
+                  'install fence (No space left on device)', 'install fence (Read-only file system)')
+        for t in range(0, 1200, 100):
+            clock[0] = t
+            stalled = progress.observe([labels[(t // 100) % 2], labels[2 + (t // 300) % 2]])
+        self.assertEqual(stalled, 1100)
+
+    def test_a_writer_that_leaves_and_comes_back_is_not_new_but_is_read_afresh(self):
+        clock, group = [0], ['/system.slice/a']
+        system = self.system
+        def runner(argv, timeout):
+            if '--property=ControlGroup' in argv:
+                return subprocess.CompletedProcess(argv, 0, group[0] + '\n', '')
+            return system(argv, timeout)
+        def write(path, n):
+            Path(self.cgroups, path.lstrip('/')).mkdir(parents=True, exist_ok=True)
+            Path(self.cgroups, path.lstrip('/'), 'io.stat').write_text(f'8:0 rbytes=0 wbytes={n}\n')
+        unit = 'ceralive-slot-sync.service'
+        progress = broker.Progress(runner, lambda: clock[0])
+        write('/system.slice/a', 1)
+        self.assertEqual(progress.observe([unit]), 0)
+        clock[0] = 100
+        progress.observe([])
+        group[0] = '/system.slice/b'  # started again: a new control group
+        write('/system.slice/b', 5)
+        clock[0] = 200
+        self.assertEqual(progress.observe([unit]), 200, 'back, not new; a first reading is not progress')
+        write('/system.slice/b', 9)
+        clock[0] = 300
+        self.assertEqual(progress.observe([unit]), 0, 'its bytes in the new group are seen')
+
     def test_the_bound_is_the_documented_one(self):
         self.assertEqual(broker.STALL_S, 600)
         self.assertEqual(broker.io_bytes('8:0 rbytes=5 wbytes=7 rios=1\n8:16 rbytes=1 wbytes=2 dbytes=99\n'), 15)
