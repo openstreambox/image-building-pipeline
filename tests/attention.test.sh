@@ -141,8 +141,10 @@ assert sock['Socket']['ListenStream']=='0.0.0.0:80'
 assert sock['Socket']['Accept']=='yes'
 assert 'ceralive.service' not in sock.get('Unit','Conflicts',fallback='')
 installer=Path('mkosi/customize/postinst.d/persistence.sh').read_text()
-assert installer.index('ceralive-attention.py') < installer.index('if [[ "${BOARD_ID:-}" == rock-5b-plus ]]; then')
-assert 'Wants=ceralive-attention.service data.mount ceralive-grow-data.service systemd-growfs@data.service' in installer
+# Every board gets attention: it is installed before the growth wiring, which only
+# boards with a growth order (upstream's A/B layouts) receive.
+assert installer.index('ceralive-attention.py') < installer.index('if [[ -n "$grow_order" ]]; then')
+assert 'Wants=ceralive-attention.service ceralive-grow-data.service data.mount systemd-growfs@data.service' in installer
 assert 'ExecStartPost=-/usr/bin/systemctl stop ceralive-data-diagnostic.socket' in installer
 print('shared install, no-data dependency, fixed listener and recovery stop contracts pass')
 PY
