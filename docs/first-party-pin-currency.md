@@ -475,6 +475,32 @@ the network and AKM (CVE-2026-78807).
 | `libnm0_1.52.1-1+ceralive.1_arm64.deb` | `49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce` |
 | `wpasupplicant_2.10-24+deb13u2+ceralive.1_arm64.deb` | `16011666873f1212579c155314e7310ff92fd49cfedae6949ffed908c1deb9dc` |
 
+## Downstream engine rebuild 2026.12.0+osb2 (2026-12-19)
+
+On arm64 the image now selects `cerastream` `2026.12.0+osb2`. amd64 keeps
+CeraLive's `2026.12.0`. It is the `+osb1` build below plus the audio meter
+fixes: the PipeWire meter and probe sources end with EOS before release, a
+stalled capture open no longer holds the meter, the meter source is re-probed
+with a fresh sidecar after an HDMI reconnect, and a quarantined release is
+judged by when it actually reached NULL.
+
+- **Source:** commit `240032763bcf8973f068f3070856ae7952926a93`, which has
+  `+osb1`'s `c61ab56ea97762bc5ecd8a4e25e9244bba5b90c9` as an ancestor. IPC
+  `SCHEMA_VERSION` is unchanged at `0.32.0`. Between the two commits nothing
+  under `.github` or `ci` changed, and `Cargo.lock` only lists `gstreamer-base`
+  as one more dependency of the engine crate.
+- **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
+  commit time (`1797696151`).
+- **Package check:** the `+osb1` install check, with `cerastream --version`
+  printing `2026.12.0+2400327`.
+- **CeraUI contract:** CeraUI requires `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. This package meets both.
+- **Ordering:** `2026.12.0+osb1 < 2026.12.0+osb2 < 2026.12.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb2_arm64.deb` | `ef59af4810181c8b0dee91a8a0d14ae4387e76e3c8a3d245f33904932163a856` |
+
 ## Downstream engine rebuild 2026.12.0+osb1 (2026-12-19)
 
 On arm64 the image selects `cerastream` `2026.12.0+osb1`. amd64 keeps

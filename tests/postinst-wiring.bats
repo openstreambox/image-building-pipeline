@@ -647,19 +647,19 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   [ "$(awk -v f="srtla_4.3.0+git20261218.e4fa335.osb5_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
 }
 
-@test "cerastream: arm64 engine is the downstream +osb1 build of 2026.12.0, amd64 keeps 2026.12.0" {
+@test "cerastream: arm64 engine is the downstream +osb2 build of 2026.12.0, amd64 keeps 2026.12.0" {
   local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
-  # The engine on 2026.12.0 plus the later bitrate and egress fixes, IPC schema 0.32.0. It is
+  # The engine on 2026.12.0 plus the later bitrate, egress and audio meter fixes, IPC schema 0.32.0. It is
   # not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs. The UI
   # declares cerastream (>= 2026.12.0), which this version meets.
-  [ "$(awk -F= '$1=="cerastream[arm64]"{print $2}' "$pins")" = "2026.12.0+osb1" ]
+  [ "$(awk -F= '$1=="cerastream[arm64]"{print $2}' "$pins")" = "2026.12.0+osb2" ]
   [ "$(awk -F= '$1=="cerastream"{print $2}' "$pins")" = "2026.12.0" ]
   ! grep -q '^cerastream\[amd64\]' "$pins"
-  dpkg --compare-versions 2026.12.0+osb1 ge 2026.12.0
-  dpkg --compare-versions 2026.12.0 lt 2026.12.0+osb1
-  dpkg --compare-versions 2026.12.0+osb1 lt 2026.12.1
+  dpkg --compare-versions 2026.12.0+osb2 ge 2026.12.0
+  dpkg --compare-versions 2026.12.0 lt 2026.12.0+osb2
+  dpkg --compare-versions 2026.12.0+osb2 lt 2026.12.1
   local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt"
-  [ "$(awk -v f="cerastream_2026.12.0+osb1_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+  [ "$(awk -v f="cerastream_2026.12.0+osb2_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
 }
 
 @test "reviewed Debian rebuilds: arm64 NetworkManager and wpa_supplicant are pinned, staged and installed by the app layer" {

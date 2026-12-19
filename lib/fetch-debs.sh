@@ -206,8 +206,8 @@ assert_repos_integrity
 # (docs/first-party-pin-currency.md). The same holds for the arm64 sender
 # `srtla` 4.3.0+git20261218.e4fa335.osb5 (the fork's sender on 4.3.0, with
 # fresh-link probation, early signal handlers, off-loop reload lookups and the
-# later link fixes), and for the arm64 engine `cerastream` 2026.12.0+osb1
-# (2026.12.0 with the later bitrate and egress fixes).
+# later link fixes), and for the arm64 engine `cerastream` 2026.12.0+osb2
+# (2026.12.0 with the later bitrate, egress and audio meter fixes).
 # The companion is separately versioned at bare SemVer. They are staged like every
 # other first-party .deb (exact pins in
 # first-party-deb-versions.txt) and installed by the app layer (RUNTIME_APP_PKGS).
