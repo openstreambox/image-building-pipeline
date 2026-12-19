@@ -3,12 +3,16 @@ Description=CeraLive count this boot toward the slot fallback hold once it prove
 Documentation=file:///usr/share/doc/ceralive/partition-contract.md
 # Started by ceralive-slot-sync-observe.timer ten minutes into the boot. A boot
 # that crashed, rebooted or restarted its app before then is never counted.
+# Until it is counted (late confirmation, a busy lock, a gate refusing for now)
+# the service retries; it stops once a run succeeds.
 After=ceralive-mark-good.service
 RequiresMountsFor=/data
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-ExecCondition=/usr/bin/systemctl is-active --quiet ceralive-mark-good.service
 ExecStart=/usr/libexec/ceralive/ceralive-slot-sync observe
+Restart=on-failure
+RestartSec=5min
 Nice=19
 IOSchedulingClass=idle

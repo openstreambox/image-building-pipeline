@@ -1618,6 +1618,11 @@ boot log:
   including a legacy timestamp-only one, never suppresses checks. Same-slot
   reboots must replenish the attempt budget just as A/B swaps do; install-time
   marker removal alone cannot provide that guarantee.
+- The marker also names the `ceralive.service` invocation the final sample
+  confirmed. Slot-sync observe, mirror and kernel staging count or overwrite the
+  other slot only after ten minutes of uptime, while that same invocation still
+  runs unrestarted with a fresh watchdog pulse; any later app start waits for the
+  next boot's confirmation.
 - It is deliberately **non-fatal** for cosmetic/secondary probes (e.g. the mDNS
   probe, or the HTTPS `:443` check on a device whose uplink is briefly down
   during provisioning) — see this repo's `docs/agents/add-on-subsystem.md` "CeraUI TLS front" section.

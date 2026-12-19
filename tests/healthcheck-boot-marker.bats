@@ -334,6 +334,7 @@ PY
   grep -Fxq 'mark-good B' "$TEST_CALLS"
   grep -Fxq BOOT_B_LEFT=3 "$CERALIVE_BOOT_STATE_FILE"
   grep -Fxq "boot-id $(cat "$CERALIVE_HEALTHCHECK_BOOT_ID_FILE")" "$CERALIVE_HEALTHCHECK_MARKER"
+  grep -Fxq 'invocation 0f2d3c4b5a69788796a5b4c3d2e1f001' "$CERALIVE_HEALTHCHECK_MARKER"
 }
 
 @test "stale marker cannot confirm a dead encoder" {
@@ -715,6 +716,15 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   grep -q '^sleep ' "$TEST_CALLS"
   (( $(uptime_now) >= 178 ))
   grep -Fxq 'mark-good B' "$TEST_CALLS"
+  # The marker names the invocation confirmed, not the one assessed.
+  grep -Fxq 'invocation a1b2c3d4e5f60718293a4b5c6d7e8f90' "$CERALIVE_HEALTHCHECK_MARKER"
+  # Restarting the confirmation unit for a later app start is a no-op: the
+  # marker keeps the invocation that was actually confirmed.
+  TEST_SVC_INVOCATION=ffffffffffffffffffffffffffffffff TEST_SVC_ENTER=200 \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'no-op'* ]]
+  grep -Fxq 'invocation a1b2c3d4e5f60718293a4b5c6d7e8f90' "$CERALIVE_HEALTHCHECK_MARKER"
 }
 
 @test "no confirmation before 60 s of boot uptime, past the stream start decision" {

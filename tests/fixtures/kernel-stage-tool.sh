@@ -41,20 +41,31 @@ case "${tool}" in
         checkpoint after_mark_good ;;
       *) exit 2 ;;
     esac ;;
+  pulse-sleep)
+    printf '%s\n' "$*" >>"${FIXTURE}/sleeps"
+    [[ ! -e "${FIXTURE}/next-pulse" ]] || mv "${FIXTURE}/next-pulse" "${FIXTURE}/app-pulse" ;;
   busctl) printf 's "%s"\n' "${TEST_RAUC_OPERATION:-idle}" ;;
   systemctl)
-    # The boot stability gate: by default a boot confirmed at 200 s whose app
-    # started at 100 s and has not restarted since (tests override fields).
+    # The boot stability gate: by default mark-good is active and the app runs
+    # the invocation the healthcheck marker names, started at 100 s and never
+    # restarted (tests override fields). The pulse comes from APP_PULSE or the
+    # app-pulse file the pulse-sleep stub advances. After APP_REPLACED_AFTER
+    # samples the app reports another invocation, as after a restart.
     if [[ "$1" == show ]]; then
       case "$2" in
         ceralive-mark-good.service)
-          printf 'ActiveState=%s\nActiveEnterTimestampMonotonic=%s\n' \
-            "${MARK_GOOD_STATE:-active}" "${MARK_GOOD_ENTER:-200000000}" ;;
+          printf 'ActiveState=%s\n' "${MARK_GOOD_STATE:-active}" ;;
         ceralive.service)
+          samples=$(( $(cat "${FIXTURE}/app-samples" 2>/dev/null || echo 0) + 1 ))
+          printf '%s\n' "${samples}" >"${FIXTURE}/app-samples"
+          invocation="${APP_INVOCATION:-0123456789abcdef0123456789abcdef}"
+          [[ -n "${APP_REPLACED_AFTER:-}" ]] && (( samples > APP_REPLACED_AFTER )) &&
+            invocation=fedcba9876543210fedcba9876543210
           printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\nActiveEnterTimestampMonotonic=%s\n' \
             "${APP_STATE:-active}" "${APP_SUB:-running}" "${APP_RESTARTS:-0}" "${APP_ENTER:-100000000}"
           printf 'InvocationID=%s\nWatchdogUSec=%s\nWatchdogTimestampMonotonic=%s\n' \
-            "${APP_INVOCATION:-0123456789abcdef0123456789abcdef}" "${APP_WATCHDOG:-0}" "${APP_PULSE:-0}" ;;
+            "${invocation}" "${APP_WATCHDOG:-0}" \
+            "${APP_PULSE:-$(cat "${FIXTURE}/app-pulse" 2>/dev/null || echo 0)}" ;;
         *) exit 1 ;;
       esac
       exit 0

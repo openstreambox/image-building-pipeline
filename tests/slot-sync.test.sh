@@ -87,11 +87,11 @@ if [[ "$1" == "is-active" ]]; then
   [[ "${HAWKBIT_ACTIVE_FIXTURE:-0}" == 1 ]] && exit 0
   exit 3
 fi
-# The boot stability gate: confirmed at 200 s, app up since 100 s, no restart.
+# The boot stability gate: confirmed, running the invocation the marker names, no restart.
 if [[ "$1" == show ]]; then
   case "$2" in
     ceralive-mark-good.service)
-      printf 'ActiveState=active\nActiveEnterTimestampMonotonic=200000000\n' ;;
+      printf 'ActiveState=active\n' ;;
     ceralive.service)
       printf 'ActiveState=active\nSubState=running\nNRestarts=%s\nActiveEnterTimestampMonotonic=100000000\n' \
         "${APP_RESTARTS_FIXTURE:-0}"
@@ -201,6 +201,9 @@ export RAUC_BIN="${WORK}/bin/rauc"
 export SYSTEMCTL_BIN="${WORK}/bin/systemctl"
 export CERALIVE_SLOT_SYNC_UPTIME_FILE="${WORK}/uptime"
 printf '700.00 1400.00\n' >"${CERALIVE_SLOT_SYNC_UPTIME_FILE}"
+export CERALIVE_HEALTHCHECK_MARKER="${WORK}/slot-marked-good"
+printf 'marked-good 2026-10-01T00:00:00Z\nboot-id fixture-boot\ninvocation 0123456789abcdef0123456789abcdef\n' \
+  >"${CERALIVE_HEALTHCHECK_MARKER}"
 export CERALIVE_BUSCTL="${WORK}/bin/busctl"
 export DPKG_BIN="${WORK}/bin/dpkg"
 export RSYNC_BIN="${WORK}/bin/rsync"
@@ -987,6 +990,7 @@ if real_slot_sync_available; then
       CERALIVE_PRUNE_PATHS_LIST="${WORK}/prune-paths.list.absent" \
       CERALIVE_HEALTHCHECK_BOOT_ID_FILE="${WORK}/boot-id" \
       CERALIVE_SLOT_SYNC_UPTIME_FILE="${CERALIVE_SLOT_SYNC_UPTIME_FILE}" \
+      CERALIVE_HEALTHCHECK_MARKER="${CERALIVE_HEALTHCHECK_MARKER}" \
       CERALIVE_DPKG_STATUS_FILE="${WORK}/dpkg-status" \
       CERALIVE_HAWKBIT_SERVICE="rauc-hawkbit-updater.service" \
       CERALIVE_OS_RELEASE_FILE="${WORK}/os-release" \

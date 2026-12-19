@@ -9,6 +9,9 @@ stage_fixture_init() {
     ln -s "${REPO}/tests/fixtures/kernel-stage-tool.sh" "${FIXTURE}/bin/${tool}"
   done
   export PATH="${FIXTURE}/bin:${PATH}"
+  # The stability gate's pulse wait: records each pause, may deliver the next pulse.
+  ln -s "${REPO}/tests/fixtures/kernel-stage-tool.sh" "${FIXTURE}/bin/pulse-sleep"
+  export SLEEP_BIN="${FIXTURE}/bin/pulse-sleep"
   export CERALIVE_STAGE_SCRIPT="${STAGE_SCRIPT_OVERRIDE:-${REPO}/mkosi/runtime/ceralive-kernel-stage.sh}"
   export CERALIVE_SLOT_SYNC_LIB="${REPO}/mkosi/runtime/ceralive-slot-sync.sh"
   export CERALIVE_KERNEL_STATE_LIB="${REPO}/mkosi/runtime/ceralive-kernel-state-lib.sh"
@@ -30,6 +33,7 @@ stage_fixture_init() {
   export CERALIVE_RAUC_DATA_DIR="${FIXTURE}/rauc-data"
   export CERALIVE_HEALTHCHECK_BOOT_ID_FILE="${FIXTURE}/boot-id"
   export CERALIVE_SLOT_SYNC_UPTIME_FILE="${FIXTURE}/uptime"
+  export CERALIVE_HEALTHCHECK_MARKER="${FIXTURE}/slot-marked-good"
   export CERALIVE_DPKG_STATUS_FILE="${FIXTURE}/booted/var/lib/dpkg/status"
   export CERALIVE_OS_RELEASE_FILE="${FIXTURE}/booted/etc/os-release"
   export CERALIVE_IMAGE_VERSION_FILE="${FIXTURE}/absent-image"
@@ -70,9 +74,10 @@ stage_fixture_reset() {
     TEST_RAUC_OPERATION HAWKBIT_ACTIVE AUDIT_OUTPUT PRIMARY_SLOT UID_FIXTURE VERIFY_MISMATCH \
     MOUNT_TABLE_ERROR FINAL_MOUNT_LEAK FAIL_SYNC BIND_SAME_DEVICE HANG_TOOL \
     CERALIVE_KERNEL_STAGE_COMMAND_TIMEOUT TAMPER_CACHED_DEB \
-    MARK_GOOD_STATE MARK_GOOD_ENTER APP_STATE APP_SUB APP_RESTARTS APP_ENTER APP_INVOCATION APP_WATCHDOG APP_PULSE
+    MARK_GOOD_STATE APP_STATE APP_SUB APP_RESTARTS APP_ENTER APP_INVOCATION APP_WATCHDOG APP_PULSE APP_REPLACED_AFTER
   rm -rf "${FIXTURE:?}/state" "${FIXTURE:?}/mnt" "${FIXTURE:?}/booted" "${FIXTURE:?}/rauc-data" "${FIXTURE:?}/by-partlabel"
-  rm -f "${CERALIVE_PARTLABEL_FAILURE}" "${FIXTURE}/events" "${FIXTURE}/mounts" "${FIXTURE}/installed"
+  rm -f "${CERALIVE_PARTLABEL_FAILURE}" "${FIXTURE}/events" "${FIXTURE}/mounts" "${FIXTURE}/installed" \
+    "${FIXTURE}/sleeps" "${FIXTURE}/app-pulse" "${FIXTURE}/next-pulse" "${FIXTURE}/app-samples"
   mkdir -p "${FIXTURE}/state" "${FIXTURE}/mnt/source" "${FIXTURE}/mnt/target" \
     "${FIXTURE}/booted/etc/apt/preferences.d" "${FIXTURE}/booted/var/lib/dpkg" \
     "${FIXTURE}/booted/usr/lib/ceralive" "${FIXTURE}/by-partlabel" \
@@ -87,6 +92,9 @@ stage_fixture_reset() {
   printf 'fixture-boot\n' >"${CERALIVE_HEALTHCHECK_BOOT_ID_FILE}"
   # Past the ten-minute stable-uptime gate (gate_boot_stable).
   printf '700.00 1400.00\n' >"${CERALIVE_SLOT_SYNC_UPTIME_FILE}"
+  # The healthcheck confirmed the app invocation the systemctl stub reports.
+  printf 'marked-good 2026-10-01T00:00:00Z\nboot-id fixture-boot\ninvocation 0123456789abcdef0123456789abcdef\n' \
+    >"${CERALIVE_HEALTHCHECK_MARKER}"
   printf '{"features":["kernel-apt-stage"]}\n' >"${CERALIVE_UPDATE_CAPABILITIES}"
   cat >"${CERALIVE_BOARD_BOOT}" <<'EOF'
 {

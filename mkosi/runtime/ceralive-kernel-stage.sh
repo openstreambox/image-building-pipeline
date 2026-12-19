@@ -329,6 +329,8 @@ stage_main() {
   # Staging overwrites the other slot: only from a boot that proved stable.
   gate_boot_stable || die "${REFUSE_REASON}"
   gate_fallback_hold run || die "${REFUSE_REASON}"
+  # Recheck before the first destructive step; nothing is staged yet to unwind.
+  gate_boot_stable || die "${REFUSE_REASON}"
 
   mkdir -p "${UPDATE_STATE_DIR}" || die state_directory_failed
   STATE_TIMESTAMPS=()

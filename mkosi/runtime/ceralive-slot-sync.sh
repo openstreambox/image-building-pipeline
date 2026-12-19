@@ -194,6 +194,8 @@ OS_RELEASE_VERSION_FILE="${CERALIVE_OS_RELEASE_VERSION_FILE:-/etc/ceralive/os-re
 UPTIME_FILE="${CERALIVE_SLOT_SYNC_UPTIME_FILE:-/proc/uptime}"
 CERALIVE_SERVICE="${CERALIVE_SERVICE:-ceralive.service}"
 MARK_GOOD_SERVICE="${CERALIVE_MARK_GOOD_SERVICE:-ceralive-mark-good.service}"
+# Written by the healthcheck on confirmation; names the app invocation it confirmed.
+HEALTHCHECK_MARKER="${CERALIVE_HEALTHCHECK_MARKER:-/data/ceralive/.slot-marked-good}"
 
 # Test seams: stubbed in the offline proof harness; the real tools on device.
 RAUC_BIN="${RAUC_BIN:-rauc}"
@@ -207,15 +209,16 @@ E2FSCK_BIN="${E2FSCK_BIN:-e2fsck}"
 FINDMNT_BIN="${FINDMNT_BIN:-findmnt}"
 SYNC_BIN="${SYNC_BIN:-sync}"
 SHA256SUM_BIN="${SHA256SUM_BIN:-sha256sum}"
+SLEEP_BIN="${SLEEP_BIN:-sleep}"
 
 readonly EX_REFUSE=75
 # A boot counts toward the fallback hold, and may overwrite the other slot, only
 # after it has stayed up this long (ceralive-slot-sync-observe.timer fires then).
 readonly STABLE_UPTIME_SEC=600
-# The healthcheck's confirmation window (HEALTHCHECK_CONFIRM_ACTIVE_SEC floor) and
-# its missed-pulse margin (MAX_PULSE_AGE_SEC beyond WatchdogSec/2).
-readonly CONFIRM_ACTIVE_SEC=60
-readonly PULSE_MARGIN_SEC=10
+# As in the healthcheck: a pulse at most MAX_PULSE_AGE_SEC old shows a progressing
+# main loop; one older than WatchdogSec/2 + MAX_PULSE_AGE_SEC is a missed pulse.
+readonly MAX_PULSE_AGE_SEC=10
+readonly PULSE_POLL_SEC=2
 
 ts()   { date -u +%H:%M:%SZ; }
 log()  { printf '%s %s: %s\n' "$(ts)" "${PROG}" "$*"; }
@@ -645,71 +648,95 @@ unit_properties() {
   "${SYSTEMCTL_BIN}" show "${unit}" "${@/#/--property=}" 2>/dev/null
 }
 
-# A boot counts as good only after it stayed up STABLE_UPTIME_SEC and the app
-# invocation the healthcheck confirmed is still the one running: confirmed
-# (mark-good active), active/running, no restart since (it entered at least
-# CONFIRM_ACTIVE_SEC before the confirmation and NRestarts is 0), and, with a
-# watchdog, a pulse within WatchdogSec/2 + PULSE_MARGIN_SEC. A crash or restart
-# after confirmation, or a reboot before the uptime gate, never counts.
-# Uptime (/proc/uptime) and systemd's monotonic stamps share a clock here, as in
-# the healthcheck. Sets BOOT_STABLE; the fallback hold counts only when it is 1.
-gate_boot_stable() {
-  local up _ now_us out key val
-  local mg_state="" confirmed="" active="" sub="" restarts="" enter="" invocation=""
-  local wd_usec="" wd_stamp="" wd_us
-  BOOT_STABLE=0
-  REFUSE_REASON="boot-stability-unreadable"
+# Boot uptime in microseconds, the clock systemd's monotonic stamps use here.
+read_uptime_us() {
+  local up _
   read -r up _ <"${UPTIME_FILE}" 2>/dev/null || return 1
   [[ "${up}" =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 1
-  now_us=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 10000 ))
-  if (( now_us < STABLE_UPTIME_SEC * 1000000 )); then
-    REFUSE_REASON="boot-stability-pending"
-    return 1
-  fi
+  UPTIME_US=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 10000 ))
+}
 
-  out="$(unit_properties "${MARK_GOOD_SERVICE}" ActiveState ActiveEnterTimestampMonotonic)" || return 1
-  while IFS='=' read -r key val; do
-    case "${key}" in
-      ActiveState) mg_state="${val}" ;;
-      ActiveEnterTimestampMonotonic) confirmed="${val}" ;;
-    esac
-  done <<<"${out}"
-  [[ "${confirmed}" =~ ^[0-9]+$ ]] || return 1
+# Samples ceralive.service into SVC_*; fails when systemd cannot answer.
+read_app_sample() {
+  local out key val
+  SVC_ACTIVE="" SVC_SUB="" SVC_RESTARTS="" SVC_ENTER="" SVC_INVOCATION=""
+  SVC_WD_USEC="" SVC_WD_STAMP=""
   out="$(unit_properties "${CERALIVE_SERVICE}" ActiveState SubState NRestarts \
     ActiveEnterTimestampMonotonic InvocationID WatchdogUSec WatchdogTimestampMonotonic)" || return 1
   while IFS='=' read -r key val; do
     case "${key}" in
-      ActiveState) active="${val}" ;;
-      SubState) sub="${val}" ;;
-      NRestarts) restarts="${val}" ;;
-      ActiveEnterTimestampMonotonic) enter="${val}" ;;
-      InvocationID) invocation="${val}" ;;
-      WatchdogUSec) wd_usec="${val}" ;;
-      WatchdogTimestampMonotonic) wd_stamp="${val}" ;;
+      ActiveState) SVC_ACTIVE="${val}" ;;
+      SubState) SVC_SUB="${val}" ;;
+      NRestarts) SVC_RESTARTS="${val}" ;;
+      ActiveEnterTimestampMonotonic) SVC_ENTER="${val}" ;;
+      InvocationID) SVC_INVOCATION="${val}" ;;
+      WatchdogUSec) SVC_WD_USEC="${val}" ;;
+      WatchdogTimestampMonotonic) SVC_WD_STAMP="${val}" ;;
     esac
   done <<<"${out}"
-  [[ "${restarts}" =~ ^[0-9]+$ && "${enter}" =~ ^[0-9]+$ ]] || return 1
+  [[ "${SVC_RESTARTS}" =~ ^[0-9]+$ && "${SVC_ENTER}" =~ ^[0-9]+$ ]]
+}
+
+# A boot counts as good, and may overwrite the other slot, only after it stayed
+# up STABLE_UPTIME_SEC and the app invocation the healthcheck confirmed (named in
+# its marker) still runs: mark-good active, ceralive.service active/running with
+# that InvocationID and NRestarts 0, and, with a watchdog, a pulse at most
+# MAX_PULSE_AGE_SEC old. Like the healthcheck's final sample, a stale pulse is
+# re-sampled PULSE_POLL_SEC apart until the next one arrives, and refused once it
+# is older than WatchdogSec/2 + MAX_PULSE_AGE_SEC: a frozen main loop never
+# passes. InvocationIDs are random per start, so a stale marker never matches.
+# check samples once, logs nothing and does not wait. Sets BOOT_STABLE.
+gate_boot_stable() {
+  local mode="${1:-run}" out key val mg_state="" confirmed wd_us age_us limit_us polls=0
+  BOOT_STABLE=0
+  REFUSE_REASON="boot-stability-unreadable"
+  read_uptime_us || return 1
+  if (( UPTIME_US < STABLE_UPTIME_SEC * 1000000 )); then
+    REFUSE_REASON="boot-stability-pending"
+    return 1
+  fi
+  out="$(unit_properties "${MARK_GOOD_SERVICE}" ActiveState)" || return 1
+  while IFS='=' read -r key val; do
+    [[ "${key}" == ActiveState ]] && mg_state="${val}"
+  done <<<"${out}"
+  confirmed="$(sed -n 's/^invocation //p' "${HEALTHCHECK_MARKER}" 2>/dev/null | head -n1)"
 
   REFUSE_REASON="boot-unstable"
-  if [[ "${mg_state}" != active ]] || (( confirmed == 0 || confirmed > now_us )); then
-    log "boot not stable: ${MARK_GOOD_SERVICE} is ${mg_state:-unknown}, this boot is not confirmed"
+  if [[ "${mg_state}" != active || ! "${confirmed}" =~ ^[0-9a-f]{32}$ ]]; then
+    [[ "${mode}" == check ]] ||
+      log "boot not stable: ${MARK_GOOD_SERVICE} is ${mg_state:-unknown} and the healthcheck marker names ${confirmed:-no} confirmed invocation"
     return 1
   fi
-  if [[ "${active}" != active || "${sub}" != running || ! "${invocation}" =~ ^[0-9a-f]{32}$ ]] ||
-    (( restarts != 0 || enter == 0 || enter + CONFIRM_ACTIVE_SEC * 1000000 > confirmed )); then
-    log "boot not stable: ${CERALIVE_SERVICE} is ${active:-unknown}/${sub:-unknown}, NRestarts=${restarts}, not the invocation the healthcheck confirmed"
-    return 1
-  fi
-  if [[ -n "${wd_usec}" && "${wd_usec}" != 0 && "${wd_usec}" != infinity ]]; then
+  while :; do
     REFUSE_REASON="boot-stability-unreadable"
-    wd_us="$(timespan_us "${wd_usec}")" || return 1
+    read_app_sample || return 1
     REFUSE_REASON="boot-unstable"
-    if ! [[ "${wd_stamp}" =~ ^[0-9]+$ ]] || (( wd_stamp < enter ||
-      now_us - wd_stamp > wd_us / 2 + PULSE_MARGIN_SEC * 1000000 )); then
-      log "boot not stable: ${CERALIVE_SERVICE} missed its watchdog pulse"
+    if [[ "${SVC_ACTIVE}" != active || "${SVC_SUB}" != running ||
+          "${SVC_INVOCATION}" != "${confirmed}" ]] || (( SVC_RESTARTS != 0 )); then
+      [[ "${mode}" == check ]] ||
+        log "boot not stable: ${CERALIVE_SERVICE} is ${SVC_ACTIVE:-unknown}/${SVC_SUB:-unknown}, NRestarts=${SVC_RESTARTS}, invocation ${SVC_INVOCATION:-none}, not ${confirmed} the healthcheck confirmed"
       return 1
     fi
-  fi
+    [[ -z "${SVC_WD_USEC}" || "${SVC_WD_USEC}" == 0 || "${SVC_WD_USEC}" == infinity ]] && break
+    REFUSE_REASON="boot-stability-unreadable"
+    wd_us="$(timespan_us "${SVC_WD_USEC}")" || return 1
+    [[ "${SVC_WD_STAMP}" =~ ^[0-9]+$ ]] || return 1
+    REFUSE_REASON="boot-unstable"
+    age_us=$(( UPTIME_US - SVC_WD_STAMP ))
+    limit_us=$(( wd_us / 2 + MAX_PULSE_AGE_SEC * 1000000 ))
+    if (( SVC_WD_STAMP < SVC_ENTER || age_us > limit_us || polls > limit_us / (PULSE_POLL_SEC * 1000000) + 1 )); then
+      [[ "${mode}" == check ]] ||
+        log "boot not stable: ${CERALIVE_SERVICE} missed its watchdog pulse (last $(( age_us / 1000000 ))s ago, due every $(( wd_us / 2000000 ))s)"
+      return 1
+    fi
+    (( age_us <= MAX_PULSE_AGE_SEC * 1000000 )) && break
+    # check reports a pulse inside the missed-pulse limit without waiting for it.
+    [[ "${mode}" == check ]] && break
+    polls=$(( polls + 1 ))
+    "${SLEEP_BIN}" "${PULSE_POLL_SEC}"
+    REFUSE_REASON="boot-stability-unreadable"
+    read_uptime_us || return 1
+  done
   BOOT_STABLE=1
   REFUSE_REASON=""
   return 0
@@ -858,7 +885,7 @@ cmd_check() {
 
   gate_hawkbit_idle || { hawkbit_bad=1; [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
   gate_healthy_state || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
-  gate_boot_stable || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
+  gate_boot_stable check || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
 
   if [[ -z "${first_reason}" && "${OTHER_SLOT_DISPOSITION}" != failed-install && "${OTHER_SLOT_DISPOSITION}" != invalidated-install ]]; then
     gate_fallback_hold check || first_reason="${REFUSE_REASON}"
@@ -947,6 +974,9 @@ cmd_run() {
   fi
 
   [[ -n "${OTHER_SLOT_DEVICE}" ]] || die "other slot device could not be resolved from rauc status"
+  # Recheck right before the first destructive step: recording the boot synced
+  # to disk, and the app may have changed meanwhile.
+  gate_boot_stable || refuse_exit
   log "all gates passed — mirroring booted slot onto ${OTHER_SLOT_NAME} (${OTHER_SLOT_DEVICE})"
 
   "${RAUC_BIN}" status mark-bad other >/dev/null || die "rauc status mark-bad other failed"

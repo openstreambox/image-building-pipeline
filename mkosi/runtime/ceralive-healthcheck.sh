@@ -802,11 +802,14 @@ mark_good() {
     return 1
   fi
   final_sample "${confirmed}" || return 1
+  # The marker names the invocation confirmed here; slot-sync and kernel staging
+  # count or overwrite only while that same invocation still runs. A no-op rerun
+  # keeps it, so a later app start is never confirmed by restarting this unit.
   log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
   if "${RAUC_BIN}" status mark-good; then
     local temporary="${MARKER}.tmp.$$"
     if ! { mkdir -p "$(dirname "${MARKER}")" &&
-      printf 'marked-good %s\nboot-id %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" >"${temporary}" &&
+      printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${confirmed}" >"${temporary}" &&
       mv -f "${temporary}" "${MARKER}"; }; then
       rm -f "${temporary}"
       fail "slot marked good but boot marker could not be written"

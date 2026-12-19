@@ -150,7 +150,11 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   grep -Fxq 'OnBootSec=10min' "${unit}.timer"
   grep -Fxq 'WantedBy=timers.target' "${unit}.timer"
   grep -Fxq 'ExecStart=/usr/libexec/ceralive/ceralive-slot-sync observe' "${unit}.service"
-  grep -Fxq 'ExecCondition=/usr/bin/systemctl is-active --quiet ceralive-mark-good.service' "${unit}.service"
+  # Late confirmation, a busy lock or a gate refusing for now: retried until counted.
+  [ -z "$(grep '^ExecCondition=' "${unit}.service")" ]
+  grep -Fxq 'Restart=on-failure' "${unit}.service"
+  grep -Fxq 'RestartSec=5min' "${unit}.service"
+  grep -Fxq 'StartLimitIntervalSec=0' "${unit}.service"
   [ -z "$(grep '^\[Install\]' "${unit}.service")" ]
   grep -Fq 'enable_service ceralive-slot-sync-observe.timer' "${REPO}/mkosi/customize/postinst.d/persistence.sh"
   grep -Fxq 'readonly STABLE_UPTIME_SEC=600' "${CERALIVE_SLOT_SYNC_LIB}"
@@ -168,10 +172,17 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   run env APP_RESTARTS=1 APP_ENTER=400000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-unstable* ]]
-  # A restart by hand resets NRestarts but not the invocation the healthcheck confirmed.
-  run env APP_ENTER=400000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  # A restart by hand resets NRestarts but starts an invocation the healthcheck never
+  # confirmed; restarting mark-good afterwards is a no-op that keeps the marker.
+  run env APP_INVOCATION=ffffffffffffffffffffffffffffffff RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* && "$output" == *"not 0123456789abcdef0123456789abcdef"* ]]
+  # A marker from before this field existed names no invocation.
+  printf 'marked-good 2026-10-01T00:00:00Z\nboot-id aaaaaaaa-aaaa-4aaa-8aaa-000000000001\n' >"${CERALIVE_HEALTHCHECK_MARKER}"
+  run mirror observe
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-unstable* ]]
+  printf 'invocation 0123456789abcdef0123456789abcdef\n' >>"${CERALIVE_HEALTHCHECK_MARKER}"
   local state
   for state in failed activating; do
     run env APP_STATE="${state}" RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
@@ -179,15 +190,24 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
     [[ "$output" == *boot-unstable* ]]
   done
   # The healthcheck never confirmed this boot.
-  run env MARK_GOOD_STATE=inactive MARK_GOOD_ENTER=0 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  run env MARK_GOOD_STATE=inactive RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-unstable* ]]
   # A hung main loop: last pulse 100 s ago with WatchdogSec=20s (limit 10 s + 10 s).
   run env APP_WATCHDOG=20s APP_PULSE=600000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-unstable* ]]
+  [ ! -e "${FIXTURE}/sleeps" ]
+  # A frozen main loop whose last pulse (15 s ago) is still inside the 90 s watchdog's
+  # missed-pulse limit (45 s + 10 s): re-sampled until the limit, never counted.
+  printf '685000000\n' >"${FIXTURE}/app-pulse"
+  run env APP_WATCHDOG="1min 30s" RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* && "$output" == *"missed its watchdog pulse"* ]]
+  [ "$(wc -l <"${FIXTURE}/sleeps")" -gt 1 ]
+  rm -f "${FIXTURE}/app-pulse" "${FIXTURE}/sleeps"
   # systemd cannot answer.
-  run env MARK_GOOD_ENTER=unknown RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  run env APP_ENTER=unknown RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-stability-unreadable* ]]
   [ "$(counted)" -eq 0 ]
@@ -196,6 +216,12 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   run mirror check
   [ "$status" -eq 0 ]
   jq -e '(.boot_stable | not) and .would_refuse and .refuse_reason == "boot-stability-pending"' <<<"$output"
+  # check stays one JSON object on an unstable boot: the gate logs nothing there.
+  uptime_at 700
+  APP_RESTARTS=1 run mirror check
+  [ "$status" -eq 0 ]
+  [ "$(jq -s length <<<"$output")" -eq 1 ]
+  jq -e '(.boot_stable | not) and .would_refuse and .refuse_reason == "boot-unstable"' <<<"$output"
 }
 
 @test "a stable boot is counted once; crashed boots in between do not count toward three" {
@@ -206,6 +232,7 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   run mirror observe
   [ "$status" -eq 0 ]
   [ "$(counted)" -eq 1 ]
+  [ ! -e "${FIXTURE}/sleeps" ]
   healthy_boot 2
   run env APP_RESTARTS=2 APP_ENTER=500000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" run
   [ "$status" -eq 75 ]
@@ -217,6 +244,15 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   [[ "$output" == *boot-stability-pending* ]]
   [ "$(counted)" -eq 1 ]
   uptime_at 700
+  # A pulse 15 s old is waited out, like the healthcheck's final sample: the next
+  # one arrives after a single pause and the boot counts.
+  printf '685000000\n' >"${FIXTURE}/app-pulse"
+  printf '699000000\n' >"${FIXTURE}/next-pulse"
+  run env APP_WATCHDOG=20s RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *fallback-hold* && "$output" == *"2/3 healthy boots"* ]]
+  [ "$(cat "${FIXTURE}/sleeps")" = 2 ]
+  rm -f "${FIXTURE}/app-pulse" "${FIXTURE}/sleeps"
   held 2
   healthy_boot 4
   run mirror check
@@ -240,10 +276,30 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   [ ! -e "${FIXTURE}/state/kernel-state.json" ]
   [ -z "$(grep 'mark-bad' "${FIXTURE}/events")" ]
   uptime_at 700
-  APP_ENTER=500000000 run stage_run
+  APP_INVOCATION=ffffffffffffffffffffffffffffffff run stage_run
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-unstable* ]]
   [ ! -e "${FIXTURE}/state/kernel-state.json" ]
+  run stage_run
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .state "${FIXTURE}/state/kernel-state.json")" = staged ]
+}
+
+@test "stability is rechecked right before the other slot is marked bad" {
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  # The app is replaced after the first sample, between the gates and mark-bad.
+  APP_REPLACED_AFTER=1 run mirror run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  [ ! -e "${FIXTURE}/mirror-writes" ]
+  rm -f "${FIXTURE}/app-samples"
+  APP_REPLACED_AFTER=1 run stage_run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  [ ! -e "${FIXTURE}/state/kernel-state.json" ]
+  [ -z "$(grep 'mark-bad' "${FIXTURE}/events" 2>/dev/null)" ]
+  rm -f "${FIXTURE}/app-samples"
   run stage_run
   [ "$status" -eq 0 ]
   [ "$(jq -r .state "${FIXTURE}/state/kernel-state.json")" = staged ]
