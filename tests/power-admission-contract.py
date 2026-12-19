@@ -1173,6 +1173,30 @@ class DrainBound(Drain):
     def test_a_lock_the_drain_cant_open_for_writing_is_still_probed(self):
         self.race_dpkg_during_the_last_readings(eio=True)
 
+    def test_the_drain_never_lets_go_without_dpkgs_lock_while_dpkg_could_run(self):
+        # Nobody holds the lock, but the drain can't open it for writing until
+        # 1500 s: a package install could take it at any moment, so no cut.
+        lock = self.scratch_path()
+        Path(lock).write_text('')
+        self.system.installing = True
+        self.io('rauc.service', 1)
+        real_open = os.open
+        def open_(path, flags, *args):
+            if path == lock and flags & os.O_RDWR and self.clock[0] < 1500:
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_open(path, flags, *args)
+        with patch.object(broker, 'DPKG_LOCK', lock), patch.object(broker.os, 'open', open_):
+            done = self.run_drain(lambda t: None)
+        self.assertEqual(done, 1500)
+        self.assertIn('os-install', self.walls()[-1])
+
+    def test_without_a_dpkg_database_the_drain_still_lets_go(self):
+        self.system.installing = True
+        self.io('rauc.service', 1)
+        missing = os.path.join(self.scratch_dir(), 'no-dpkg', 'lock-frontend')
+        with patch.object(broker, 'DPKG_LOCK', missing):
+            self.assertEqual(self.run_drain(lambda t: None), broker.STALL_S)
+
     def test_a_writer_that_first_shows_up_in_the_last_check_gets_its_window(self):
         fences = os.path.join(self.scratch_dir(), 'fence.d')
         Path(fences).write_text('not a directory')
@@ -1216,7 +1240,7 @@ class DrainBound(Drain):
             self.assertLess(self.clock[0], 4000, 'the drain still waits')
         parent, real_open = os.getpid(), os.open
         def open_(path, flags, *args):
-            if eio and path == lock and flags & os.O_RDWR and os.getpid() == parent:
+            if eio and path == lock and flags & os.O_RDWR and os.getpid() == parent and self.clock[0] < 1000:
                 raise OSError(errno.EIO, 'Input/output error')  # only the drain's write open fails
             return real_open(path, flags, *args)
         try:

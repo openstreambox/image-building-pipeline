@@ -660,13 +660,17 @@ class Progress:
 def hold_dpkg_lock():
     """Take dpkg's frontend lock for the moment the drain lets go, so no package
     install starts between its last check and its return. Returns the open fd
-    (close it to release), None when the lock file can't be opened for
-    writing (the caller then probes it read-only), or False when a package
-    install holds it."""
+    (close it to release), None when there is no dpkg database to lock (the
+    caller then probes it read-only), or False when a package install holds it
+    or the lock can't be taken for another reason: the drain then waits and
+    tries again, so it never lets go without the lock while dpkg could run."""
     try:
         fd = os.open(DPKG_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as error:
+        log(f"Can't take dpkg's lock ({error.strerror or error}); the drain waits and tries again.")
+        return False
     try:
         fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fd
@@ -732,7 +736,7 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             # The checks above and the progress readings take time; a package
             # install that started meanwhile must not be let go. Hold dpkg's lock
             # and look again. Only while the lock is held is the dpkg probe left
-            # out (it would drop that lock); a lock that can't be opened is
+            # out (it would drop that lock); without a dpkg database it is
             # probed read-only like on every other pass. A writer that first
             # shows up now has had no window of its own yet.
             held = hold_dpkg_lock()
@@ -748,7 +752,7 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
                 return 0
             if holding:
                 os.close(held)
-            log('A write started while the drain was about to let go; it waits for it.')
+            log('A write started, or dpkg\'s lock could not be taken, while the drain was about to let go; it waits.')
         if waited >= ESCALATE_S and not escalated:
             escalated = True
             wall(runner, 'Power-off is still waiting for a system write (' + ', '.join(busy) + '). '
