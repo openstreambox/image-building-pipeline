@@ -6,6 +6,9 @@ never cuts a running system write. Every other shutdown waits for running writes
 too, through `ceralive-write-drain.service`. That wait is bounded: a write to the
 inactive slot that makes no progress for 10 minutes is let go, and 2 hours after
 a shutdown starts the power target forces it ("How long a shutdown waits").
+The broker holds a deliberate request for 15 minutes at most; then it goes on to
+logind and the shutdown's own wait takes over ("How long a deliberate request
+waits").
 
 ## Who may ask
 
@@ -69,7 +72,9 @@ or a terminal prompt.
    handler in its install worker after mounting the bundle and before writing
    any slot, whoever started the install: the CLI, a direct D-Bus call or the
    hawkBit updater. An install either became visible to the checks below or is
-   refused before writing.
+   refused before writing. If the fence can't be written (a full or read-only
+   `/run`), the broker takes no lock, waits on `install fence (<error>)` like a
+   writer and tries again each second.
 2. The broker takes `/run/lock/ceralive-update.lock`. The update units take it
    with `flock -n`, so a new RAUC staging, apt update, kernel stage or slot sync is
    refused. Only then does it take dpkg's frontend lock (`fcntl`, like apt). It
@@ -77,7 +82,8 @@ or a terminal prompt.
    because closing any descriptor on that file would drop the lock. It doesn't
    take dpkg while an update holds the update lock, so it never wedges an update
    between its apt phases.
-3. It waits until no RAUC install runs and no writer is executing:
+3. It waits, for 15 minutes at most (below), until no RAUC install runs and no
+   writer is executing:
    - RAUC's `Installer.Operation` is `idle`, and nothing is mounted below RAUC's
      mount prefix in RAUC's own mount namespace. The packaged unit runs
      `rauc --mount=/run/rauc/mnt service` with `MountFlags=slave`, so its bundle
@@ -102,7 +108,8 @@ or a terminal prompt.
      `ceralive-kernel-stage-*` and `ceralive-rauc-arm@*`. A unit kept active after
      it finished (`RemainAfterExit=yes`, sub-state `exited`) is a receipt, not work.
    - No slot activation holds its lock.
-4. It records `submitting` first; if that can't be written, nothing is sent.
+4. Once the writers have settled, or once the request has waited 15 minutes, it
+   records `submitting` first; if that can't be written, nothing is sent.
    Then it calls logind directly with `dbus-send`: `PowerOffWithFlags` or
    `RebootWithFlags` with `SD_LOGIND_SKIP_INHIBITORS`. There is no `systemctl` and
    no fallback to a direct target start. The D-Bus error name decides: a typed
@@ -140,9 +147,12 @@ agree:
   anything else is never dropped. A reader that tracks an id, like CeraUI, reads
   `requests[<id>]`, so newer requests can't hide its result.
 
-States: `admitted`, `waiting` (with what it waits for), `stuck` after 15 minutes
-(still waiting: the broker cuts nothing, and the box is still up), `submitting`,
-`submitted`, `failed`, `uncertain`.
+States: `admitted`, `waiting` (with what it waits for), `submitting`,
+`submitted`, `failed`, `uncertain`. A request that went ahead at the bound
+carries `went_ahead` (what it still waited for), `waited` (seconds) and a
+`detail` that says so in its `submitting` and `submitted` records. Brokers
+before the bound wrote `stuck` after 15 minutes and kept waiting; a restarted
+broker still reads a `stuck` record of the same boot as waiting.
 
 **Broker restart.** A restarted broker reads that file and keeps its
 `requests`. A request that wasn't submitted yet keeps waiting. One that may
@@ -324,6 +334,47 @@ Only a system state that says the box is up (`running`, `degraded`, `starting`, 
 makes a manual `systemctl stop ceralive-write-drain` return at once. An empty or
 unreadable state waits like a shutdown.
 
+### How long a deliberate request waits
+
+The broker waits for writers before logind so that the box stays fully up
+meanwhile: CeraUI keeps showing why it hasn't shut down yet, and remote access
+still works. That wait is bounded too. A request still waiting 15 minutes
+(`ADMISSION_BOUND_S`, 900 s) after its admission goes on to logind anyway. The
+shutdown then waits for the same writers through the drain, with the rules of
+the previous section: the broker never cuts a write, and going ahead hands the
+writers to the one place that decides which of them may be cut. So a deliberate
+request powers the box off at the latest 15 minutes plus 10 minutes without
+progress after the button press or the click, when only an inactive-slot write
+still runs, and 15 minutes plus the 2 h backstop when a package install on the
+booted slot never ends.
+
+Why 15 minutes: it is the mark the broker already reported (`stuck`) and the
+one CeraUI names ("Still waiting for the running update after 15 minutes"), and
+the drain warns at the same mark. Most waits end long before it. A longer
+write that keeps making progress, such as a streamed RAUC install on a slow
+link, still finishes after the bound: the drain waits for it with networking up.
+A shorter bound would only move those waits into the shutdown, where CeraUI and
+the network are already gone and nobody can see what the box waits for. A longer
+one leaves a box the user believes is off running in the field.
+
+The bound belongs to the one committed request, whatever its origin: the
+button, CeraUI and operators share it, and a request that joins later (a second
+press, another tab) doesn't restart it. It counts from the admission in
+`CLOCK_BOOTTIME`, recorded as `admitted` with the boot id, so a broker that
+restarts (the unit restarts it within a second) keeps counting from the original
+admission. An admission time from another boot or one that isn't a finite number
+starts the count again at the restart. An unwritable broker fence is waited for
+like a writer and goes ahead at the bound as well; the drain writes its own
+fence at shutdown. A request that has reached `submitting` is never submitted
+again, so the bound never resends an `uncertain` request.
+
+When a request goes ahead, the broker says why in its record (`went_ahead`,
+`waited`, `detail`), in the journal, in the operator client's `SUBMITTING` and
+`SUBMITTED` lines, and in one wall message naming the request, what it still
+waited for and what the shutdown does with it. CeraUI shows "Shutting down." as
+for any submitted request; it stops a few seconds later, when the shutdown
+stops its unit.
+
 ## Outside the guarantee
 
 - Root commands that bypass logind (`systemctl poweroff --force`, starting
@@ -334,6 +385,11 @@ unreadable state waits like a shutdown.
 - `systemctl stop ceralive` followed by plain `poweroff` remains a break-glass way
   to stop a stream; the drain still waits for writes.
 - CeraUI's own configuration writes are atomic renames and aren't drained.
+- dpkg run by hand in a login session, and boot-time dpkg recovery
+  (`ceralive-dpkg-recover`), aren't ordered before the drain. A deliberate
+  request waits for them for 15 minutes at most; after that, as with a plain
+  `poweroff`, the shutdown stops the session or the oneshot beside the drain.
+  dpkg journals its state, and boot-time recovery re-runs on the next boot.
 
 ## Tests
 
@@ -351,7 +407,14 @@ unreadable state waits like a shutdown.
   lock for writing), a lock that can't be taken (no cut until it can), no dpkg
   database (cut as usual), a writer that first shows up in that last check, a
   missed reading, a writer whose detail text changes, and a writer that leaves
-  and comes back.
+  and comes back. The admission bound runs on the same fake clock
+  (`AdmissionBound`): a button power-off and a CeraUI reboot still waiting at
+  899 s and sent to logind at 900 s (record, wall and client lines say why), a
+  joined request sharing the first one's bound, an unwritable broker fence
+  (no lock taken, sent at the bound), a broker restart keeping the count from the
+  admission, an admission time from another boot or of the wrong type restarting
+  it, an `uncertain` request never resent, and a normal request unchanged (sent
+  at once, or when its write ends before the bound, with no wall).
 - `CERALIVE_POWER_TEST_CONTAINER=<name> tests/real-power-admission.sh [--shutdown]`
   runs against real systemd 257, logind, polkit, OpenSSH and RAUC in a disposable
   container. It covers every origin, the raw `-i` refusal, a missing logind or

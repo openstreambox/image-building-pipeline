@@ -28,9 +28,10 @@ Admitted intent is held here, upstream of logind, until the writers settle:
 Only then the broker asks logind over D-Bus (PowerOffWithFlags /
 RebootWithFlags with SKIP_INHIBITORS). There is no systemctl and no direct
 target start. A typed D-Bus refusal is a failure; no reply, a timeout or a lost
-connection is uncertain and is never retried. A waiting request is reported as
-stuck after ESCALATE_S and keeps waiting: cutting a write is not this broker's
-decision.
+connection is uncertain and is never retried. The wait is bounded: a request
+still waiting ADMISSION_BOUND_S after its admission goes on to logind anyway,
+and says why. The shutdown drain below then waits for the same writers and
+decides which of them may be cut; this broker never cuts a write itself.
 
 Its state lives in one record, state.json, which only Broker.publish writes,
 whole and atomically: the latest request at the top level, every request of
@@ -52,6 +53,7 @@ import errno
 import fcntl
 import grp
 import json
+import math
 import os
 import pwd
 import queue
@@ -85,6 +87,8 @@ BOOT_ID_FILE = '/proc/sys/kernel/random/boot_id'
 # Retry delay bounds for restoring the install fence and the update lock of a
 # request whose outcome is unknown.
 RETRY_MIN_S, RETRY_MAX_S = 1, 30
+# `stuck` is no longer written (ADMISSION_BOUND_S replaced it); a record written
+# by an earlier broker of this boot is still read as a waiting request.
 KNOWN_STATES = ('idle', 'failed', 'admitted', 'waiting', 'stuck', 'submitting', 'submitted', 'uncertain')
 SHUTDOWN_TARGETS = ('poweroff.target', 'reboot.target', 'halt.target', 'kexec.target',
                     'shutdown.target', 'final.target')
@@ -102,7 +106,20 @@ WRITER_UNITS = ('ceralive-software-update.service', 'ceralive-os-stage-guard.ser
                 'ceralive-slot-sync.service', 'ceralive-boot-script-sync.service')
 WRITER_UNIT_PATTERNS = ('ceralive-kernel-stage-*.service', 'ceralive-rauc-arm@*.service',
                         'ceralive-support-deb-*.service')
+# The shutdown drain warns once after this long (a wall message naming what it
+# waits for).
 ESCALATE_S = 900
+# A deliberate request still waiting this long after its admission goes on to
+# logind anyway (docs/power-admission.md, "How long a deliberate request
+# waits"). Its writers are then the shutdown drain's: ceralive-write-drain.service
+# waits for the same ones, cuts only an inactive-slot write that stalled for
+# STALL_S, and the power targets force the action 2 h later at the latest. The
+# bound is the broker's former escalation mark: CeraUI already tells the user
+# "after 15 minutes", and the drain warns at the same mark. While the broker
+# waits, CeraUI and remote access stay up and show what it waits for; a normal
+# wait (a slot sync, a package install, an install nearly done) ends well
+# before it.
+ADMISSION_BOUND_S = 900
 # The shutdown drain's bound (docs/power-admission.md, "How long a shutdown
 # waits"). Writers whose cut costs at most a rewrite of the inactive slot are
 # let go after STALL_S without progress: a RAUC install (a cut slot is never
@@ -758,8 +775,8 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             wall(runner, 'Power-off is still waiting for a system write (' + ', '.join(busy) + '). '
                  'It continues when the write finishes. An OS install or slot sync that stops making '
                  'progress is stopped after 10 minutes; a package install on the running system is '
-                 'never stopped early. At the latest 2 hours after the request the box powers off or '
-                 'restarts by force. Holding the power button for about 10 s cuts power and may damage '
+                 'never stopped early. At the latest 2 hours after the shutdown started the box powers '
+                 'off or restarts by force. Holding the power button for about 10 s cuts power and may damage '
                  'the update.')
         sleep(1)
 
@@ -1067,38 +1084,52 @@ class Committer(threading.Thread):
                 return False
         if c['stage'] in ('recovered', 'uncertain'):
             return self.hold_unknown(c)
-        if c['stage'] == 'fence':
-            put_fence('broker', c['id'])  # raises: retried on the next step
-            with broker.lock:
-                if broker.committed is c:
-                    c['stage'] = 'drain'
         waiting = []
-        if not self.take_update() and not self.update_lock_freed():
+        if c['stage'] == 'fence':
+            try:
+                put_fence('broker', c['id'])
+            except OSError as error:
+                # Waited for like a writer (retried every step), so the bound
+                # below applies: the drain writes its own fence at shutdown.
+                waiting.append(f'install fence ({error.strerror or error})')
+            else:
+                with broker.lock:
+                    if broker.committed is c:
+                        c['stage'] = 'drain'
+        if waiting:
+            pass  # no locks are taken before the fence is in place
+        elif not self.take_update() and not self.update_lock_freed():
             waiting.append(self.update_lock_holder)
         elif not self.take_dpkg():
             waiting.append('package-install (dpkg)')
-        if not waiting:
+        else:
             # The broker holds dpkg's lock, so dpkg isn't probed (probing would
             # open the lock file and drop that lock).
             waiting = busy_writers(runner=self.runner, check_dpkg=False)
+        went_ahead = {}
         with broker.lock:
             if broker.committed is not c:
                 return False
             if waiting:
                 waited = self.clock() - c['since']
                 detail = ', '.join(waiting)
-                if waited >= ESCALATE_S and not c['escalated']:
-                    c['escalated'] = True
-                    broker.publish('stuck', detail=detail, waited=int(waited))
-                elif c.get('detail') != detail:
-                    broker.publish('stuck' if c['escalated'] else 'waiting', detail=detail, waited=int(waited))
-                c['detail'] = detail
-                return False
+                if waited < ADMISSION_BOUND_S:
+                    if c.get('detail') != detail:
+                        broker.publish('waiting', detail=detail, waited=int(waited))
+                    c['detail'] = detail
+                    return False
+                # The bound: go on to logind anyway. The shutdown drain waits
+                # for these writers and cuts only a stalled inactive-slot write.
+                went_ahead = {'went_ahead': detail, 'waited': int(waited),
+                              'detail': f'went ahead after {int(waited)} s waiting for {detail}; the shutdown '
+                                        'still waits for running writes (an OS install or slot sync with no '
+                                        'progress for 10 minutes is stopped, a package install only by the '
+                                        'forced action 2 hours after the shutdown starts)'}
             # Durable before logind is asked: a restart after the call must find
             # "submitting" (reported uncertain, never resubmitted).
-            c['stage'] = 'submitting'
-            if not broker.publish('submitting'):
-                c['stage'] = 'drain'
+            before, c['stage'] = c['stage'], 'submitting'
+            if not broker.publish('submitting', **went_ahead):
+                c['stage'] = before
                 log('could not record the submission; not submitting yet')
                 return False
         outcome, detail = submit_to_logind(c['action'], self.runner)
@@ -1108,7 +1139,7 @@ class Committer(threading.Thread):
                 # The shutdown transaction is queued; new units can no longer
                 # start. dpkg's lock goes so the shutdown drain doesn't wait on us.
                 self.release('dpkg')
-                broker.publish('submitted')
+                broker.publish('submitted', **went_ahead)
             elif outcome == 'uncertain':
                 c['stage'] = 'uncertain'
                 broker.publish('uncertain', detail=detail + '; not retried')
@@ -1116,6 +1147,11 @@ class Committer(threading.Thread):
                 self.release()
                 drop_fence('broker')
                 broker.fail(detail)
+        if went_ahead and outcome == 'submitted':
+            wall(self.runner, f'The {c["action"]} request {c["id"]} waited {went_ahead["waited"] // 60} minutes for '
+                 f'{went_ahead["went_ahead"]} and went ahead. The shutdown still waits for running writes: an OS '
+                 'install or slot sync that makes no progress for 10 minutes is stopped, and a package install on '
+                 'the running system only by the forced action 2 hours after the shutdown starts.')
         return True
 
     def hold_unknown(self, c):
@@ -1225,7 +1261,7 @@ class Broker:
         boot, uptime = boot_id(), boot_clock()
         record = {'state': state, 'time': int(time.time()), 'boot_id': boot, 'boottime': int(uptime)}
         if request:
-            record.update({k: request[k] for k in ('id', 'action', 'origin')})
+            record.update({k: request[k] for k in ('id', 'action', 'origin', 'admitted') if k in request})
         record.update(extra)
         records = dict(self.records)
         if record.get('id'):
@@ -1273,7 +1309,14 @@ class Broker:
             return self.recover_unknown(record['id'], record.get('why') or "an earlier request's outcome is unknown")
         if state in ACTIVE_STATES and not record.get('cleared'):
             self.committed = {'id': record['id'], 'action': record['action'], 'origin': record.get('origin', 'unknown'),
-                              'since': self.clock(), 'escalated': False}
+                              'since': self.clock()}
+            admitted = record.get('admitted')
+            if record.get('boot_id') == boot_id() and isinstance(admitted, (int, float)) and \
+                    not isinstance(admitted, bool) and math.isfinite(admitted):
+                # The bound counts from the admission, not from this restart:
+                # a broker that keeps restarting must not wait forever.
+                self.committed['admitted'] = admitted
+                self.committed['since'] -= max(0.0, boot_clock() - admitted)
             if state in ('admitted', 'waiting', 'stuck'):
                 self.committed['stage'] = 'fence'
                 self.publish('waiting', detail='resumed after a broker restart')
@@ -1299,7 +1342,7 @@ class Broker:
         them), report uncertain where the record can be written, and admit
         nothing until a reboot or an operator's typed recovery."""
         self.committed = {'id': request_id, 'action': 'unknown', 'origin': 'unknown', 'since': self.clock(),
-                          'escalated': False, 'stage': 'recovered', 'why': why, 'missing': [], 'retry_at': 0}
+                          'stage': 'recovered', 'why': why, 'missing': [], 'retry_at': 0}
         self.publish('uncertain', why=why, detail=f'{why}; held until the box restarts or an operator recovers it')
         self.committer.hold_unknown(self.committed)
 
@@ -1589,8 +1632,9 @@ class Broker:
         with self.lock:
             if self.committed:
                 return self.join_committed(request)
+            # `admitted` (boot time) lets a restarted broker keep the bound.
             c = {'id': uuid.uuid4().hex[:12], 'action': request.action, 'origin': request.origin,
-                 'since': self.clock(), 'stage': 'fence', 'escalated': False}
+                 'since': self.clock(), 'admitted': round(boot_clock(), 3), 'stage': 'fence'}
             # Recorded (one atomic write) before it exists here or is acknowledged.
             if not self.publish('admitted', request=c, detail=f'{request.action} {c["id"]}'):
                 return self.refuse(request, 'could not record the request')

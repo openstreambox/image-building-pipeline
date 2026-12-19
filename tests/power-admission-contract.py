@@ -577,13 +577,15 @@ class Draining(Harness):
             os.waitpid(pid, 0)
         self.assertTrue(self.pump(lambda: self.system.submissions()))
 
-    def test_escalation_reports_stuck_and_keeps_waiting(self):
+    def test_a_request_still_waiting_at_the_bound_goes_on_to_logind(self):
+        # Formerly reported `stuck` and waited on; the shutdown drain now owns
+        # the writers once the bound has passed (AdmissionBound below).
         self.system.installing = True
         self.admit_button()
-        self.clock[0] += broker.ESCALATE_S + 1
-        self.pump(lambda: False, rounds=5)
-        self.assertIn('"stuck"', self.state_json())
-        self.assertEqual(self.system.submissions(), [], 'the bound never cuts a write')
+        self.clock[0] += broker.ADMISSION_BOUND_S + 1
+        self.assertTrue(self.pump(lambda: self.system.submissions()))
+        self.assertNotIn('"stuck"', self.state_json())
+        self.assertIn('"went_ahead"', self.state_json())
 
     def test_logind_refusal_fails_closed_and_releases_the_fence(self):
         self.system.logind = 'refuse'
@@ -600,6 +602,157 @@ class Draining(Harness):
         self.assertEqual(len(self.system.submissions()), 1)
         self.assertEqual(self.broker.committed['stage'], 'uncertain')
         self.assertIn('update', self.broker.locks)
+
+
+class AdmissionBound(Draining):
+    """A deliberate request waits ADMISSION_BOUND_S at most before logind, on the
+    fake clock; the shutdown drain then waits for the writers (DrainBound)."""
+
+    BOUND = broker.ADMISSION_BOUND_S
+
+    def setUp(self):
+        super().setUp()
+        self.boot = patch.object(broker, 'boot_clock', lambda: self.clock[0] + 50000.0)
+        self.boot.start()
+        self.addCleanup(self.boot.stop)
+
+    def admit(self, unit, action=b'POWEROFF\n'):
+        with patch.object(broker, 'system_unit', lambda pidfd: unit), \
+             patch.object(broker, 'peer_identity', lambda c, real=broker.peer_identity: (lambda r: (r[0], 0, r[2], r[3]))(real(c))):
+            conn = self.connect(action)
+            got = []
+            self.pump(lambda: got.extend(self.lines(conn)) or any(l.split()[0] in ('ADMITTED', 'PENDING') for l in got))
+        self.assertTrue(any(l.split()[0] in ('ADMITTED', 'PENDING') for l in got), got)
+        return conn, got
+
+    def walls(self):
+        return [argv[1] for argv in self.system.calls if argv[0] == 'wall']
+
+    def wait_until_just_before_the_bound(self):
+        self.pump(lambda: False, rounds=5)
+        self.clock[0] += self.BOUND - 1
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [], 'went ahead before the bound')
+        self.assertEqual(json.loads(self.state_json())['state'], 'waiting')
+
+    def assert_went_ahead(self, request_id, writer, method, conn=None, got=()):
+        self.clock[0] += 1  # exactly at the bound
+        self.assertTrue(self.pump(lambda: self.system.submissions()), 'still waiting at the bound')
+        self.assertEqual(len(self.system.submissions()), 1)
+        self.assertEqual(self.system.submissions()[0][-2], method)
+        record = self.persisted(request_id)
+        self.assertEqual(record['state'], 'submitted')
+        self.assertIn(writer, record['went_ahead'])
+        self.assertEqual(record['waited'], self.BOUND)
+        self.assertIn('went ahead after 900 s waiting for', record['detail'])
+        self.assertIn('the shutdown still waits for running writes', record['detail'])
+        walls = self.walls()
+        self.assertEqual(len(walls), 1, walls)
+        self.assertIn(request_id, walls[0])
+        self.assertIn(writer, walls[0])
+        if conn is not None:
+            lines = list(got)
+            self.pump(lambda: lines.extend(self.lines(conn)) or any(l.startswith('SUBMITTED') for l in lines))
+            self.assertTrue(any(l.startswith('SUBMITTING went ahead after 900 s') for l in lines), lines)
+
+    def test_button_poweroff_goes_ahead_at_the_bound(self):
+        self.system.installing = True  # a RAUC install that never ends
+        conn, got = self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        self.assert_went_ahead(request_id, 'os-install', 'org.freedesktop.login1.Manager.PowerOffWithFlags', conn, got)
+
+    def test_ceraui_reboot_goes_ahead_at_the_bound(self):
+        holder = os.open(self.paths['update.lock'], os.O_RDWR)  # an update that never lets go
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        conn, got = self.admit('ceralive.service', b'REBOOT\n')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        self.assert_went_ahead(request_id, 'update lock', 'org.freedesktop.login1.Manager.RebootWithFlags', conn, got)
+
+    def test_a_request_that_joins_later_shares_the_first_ones_bound(self):
+        self.system.installing = True
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.clock[0] += self.BOUND - 10
+        conn, got = self.admit('ceralive.service')
+        self.assertTrue(any(l.startswith(f'PENDING poweroff {request_id}') for l in got), got)
+        self.clock[0] += 9
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [])
+        self.assert_went_ahead(request_id, 'os-install', 'org.freedesktop.login1.Manager.PowerOffWithFlags', conn, got)
+
+    def test_an_unwritable_fence_goes_ahead_at_the_bound(self):
+        real = broker.put_fence
+        def put_fence(owner, content):
+            if owner == 'broker':
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            return real(owner, content)
+        with patch.object(broker, 'put_fence', put_fence):
+            self.admit('ceralive-button.service')
+            request_id = self.broker.committed['id']
+            self.wait_until_just_before_the_bound()
+            self.assertIn('install fence (No space left on device)', self.persisted(request_id)['detail'])
+            self.assertEqual(self.broker.locks, {}, 'locks taken before the fence was in place')
+            self.assert_went_ahead(request_id, 'install fence', 'org.freedesktop.login1.Manager.PowerOffWithFlags')
+
+    def test_a_broker_restart_keeps_the_bound_from_the_admission(self):
+        self.system.installing = True
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.clock[0] += self.BOUND - 60
+        self.pump(lambda: False, rounds=5)
+        self.broker.release()
+        self.broker = self.new_broker()  # Restart=always: back a second later
+        self.assertEqual(self.broker.committed['id'], request_id)
+        self.clock[0] += 59
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [])
+        self.assert_went_ahead(request_id, 'os-install', 'org.freedesktop.login1.Manager.PowerOffWithFlags')
+
+    def test_an_admission_time_from_another_boot_or_unusable_restarts_the_bound(self):
+        for admitted, boot in ((49000.0, 'other-boot'), ('49000', None), (True, None), (float('-inf'), None)):
+            with self.subTest(admitted=admitted, boot=boot):
+                record = {'state': 'waiting', 'id': 'abcabcabcabc', 'action': 'poweroff', 'origin': 'button',
+                          'boot_id': boot or broker.boot_id(), 'admitted': admitted}
+                Path(self.state).write_text(json.dumps(dict(record, requests={'abcabcabcabc': record})))
+                self.broker.release()
+                self.broker = self.new_broker()
+                self.assertEqual(self.broker.committed['since'], self.clock[0])
+
+    def test_a_normal_admission_is_unchanged(self):
+        self.admit('ceralive-button.service')  # nothing runs: submitted at once
+        first = self.broker.committed['id'] if self.broker.committed else None
+        self.assertTrue(self.pump(lambda: self.system.submissions()))
+        self.assertEqual(self.system.submissions()[0][-2], 'org.freedesktop.login1.Manager.PowerOffWithFlags')
+        record = self.persisted(first)
+        self.assertEqual(record['state'], 'submitted')
+        self.assertNotIn('went_ahead', record)
+        self.assertNotIn('went ahead', json.dumps(record))
+        self.assertEqual(self.walls(), [])
+
+    def test_a_write_that_ends_before_the_bound_is_waited_for_as_before(self):
+        self.system.installing = True
+        self.admit('ceralive.service', b'REBOOT\n')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        self.assertEqual(self.persisted(request_id)['state'], 'waiting')
+        self.system.installing = False
+        self.assertTrue(self.pump(lambda: self.system.submissions()))
+        record = self.persisted(request_id)
+        self.assertEqual(record['state'], 'submitted')
+        self.assertNotIn('went_ahead', record)
+        self.assertEqual(self.walls(), [])
+
+    def test_the_bound_never_resubmits_an_uncertain_request(self):
+        self.system.logind = 'hang'
+        self.admit('ceralive-button.service')
+        self.pump(lambda: self.broker.committed['stage'] == 'uncertain')
+        self.clock[0] += 3 * self.BOUND
+        self.pump(lambda: False, rounds=10)
+        self.assertEqual(len(self.system.submissions()), 1)
+        self.assertEqual(self.broker.committed['stage'], 'uncertain')
 
 
 class ReviewFindings(Harness):
