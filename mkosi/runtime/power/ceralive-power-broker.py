@@ -103,6 +103,25 @@ WRITER_UNITS = ('ceralive-software-update.service', 'ceralive-os-stage-guard.ser
 WRITER_UNIT_PATTERNS = ('ceralive-kernel-stage-*.service', 'ceralive-rauc-arm@*.service',
                         'ceralive-support-deb-*.service')
 ESCALATE_S = 900
+# The shutdown drain's bound (docs/power-admission.md, "How long a shutdown
+# waits"). Writers whose cut costs at most a rewrite of the inactive slot are
+# let go after STALL_S without progress: a RAUC install (a cut slot is never
+# activated and the next install rewrites it), the slot sync (the script leaves
+# the target slot bad), the boot.scr sync (a .new file and a rename), CeraUI's
+# OS-stage lease (it writes nothing itself) and an install fence that can't be
+# written. Every other writer (dpkg and apt on the booted slot, support
+# packages, kernel staging, slot arming and activation, and anything whose
+# state can't be read) is never let go by the drain; only the power targets'
+# JobTimeoutSec backstop (60-ceralive-wait-for-writes.conf) ends that wait.
+STALL_S = 600
+RAUC_UNIT = 'rauc.service'
+STALL_CUT_UNITS = ('ceralive-slot-sync.service', 'ceralive-boot-script-sync.service',
+                   'ceralive-os-stage-guard.service')
+STALL_CUT_PREFIXES = ('os-install', 'install fence')
+# Units whose own I/O is progress, and the cgroup tree it is read from. Their
+# unit files (a drop-in for rauc.service) turn on IOAccounting so io.stat exists.
+MEASURED_UNITS = ('ceralive-slot-sync.service', 'ceralive-boot-script-sync.service')
+CGROUP_ROOT = os.environ.get('CERALIVE_CGROUP_ROOT', '/sys/fs/cgroup')
 # CeraUI's OS-stage guard (deployment/ceralive-os-stage-guard in CeraUI): it runs
 # as `flock -x <update lock> ceralive-os-stage-guard <token>` in this transient
 # unit and exits once <dir>/release holds its token.
@@ -527,10 +546,116 @@ class StageLease:
         return outcome
 
 
+# --- the shutdown drain's progress bound --------------------------------------
+
+def stall_cuttable(item):
+    """A busy item the drain may let go after STALL_S without progress."""
+    return item.startswith(STALL_CUT_PREFIXES) or item in STALL_CUT_UNITS
+
+
+def measured_unit(item):
+    """The unit whose cgroup I/O is the item's progress, or None."""
+    if item.startswith('os-install'):
+        return RAUC_UNIT
+    return item if item in MEASURED_UNITS else None
+
+
+def io_bytes(io_stat):
+    """rbytes + wbytes over every device line of a cgroup's io.stat."""
+    total = 0
+    for line in io_stat.splitlines():
+        for field in line.split()[1:]:
+            key, _, value = field.partition('=')
+            if key in ('rbytes', 'wbytes') and value.isdigit():
+                total += int(value)
+    return total
+
+
+def rauc_progress(runner=run):
+    """RAUC's Installer.Progress as it prints, or None when unreadable."""
+    try:
+        out = runner(['busctl', '--system', '--timeout=5', 'get-property', 'de.pengutronix.rauc',
+                      '/', 'de.pengutronix.rauc.Installer', 'Progress'], 10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = out.stdout.strip()
+    return text if out.returncode == 0 and text.startswith('(isi) ') else None
+
+
+class Progress:
+    """How long the cuttable writers have gone without progress. Progress is a
+    new cuttable writer, a change in the summed rbytes + wbytes of a measured
+    unit's cgroup (io.stat), or a change in RAUC's progress. A reading that
+    can't be taken is no progress: the cut costs only a rewrite of the inactive
+    slot, and a slow writer that does move keeps its window."""
+
+    def __init__(self, runner, now):
+        self.runner, self.now = runner, now
+        self.members, self.samples, self.cgroups = set(), {}, {}
+        self.moved_at = now()
+        self.unreadable = set()
+
+    def cgroup(self, unit):
+        if unit not in self.cgroups:
+            try:
+                out = self.runner(['systemctl', 'show', '--property=ControlGroup', '--value', unit], 10)
+                path = out.stdout.strip() if out.returncode == 0 else ''
+            except (OSError, subprocess.SubprocessError):
+                path = ''
+            if not path.startswith('/'):
+                return None
+            self.cgroups[unit] = path
+        return self.cgroups[unit]
+
+    def unit_bytes(self, unit):
+        path = self.cgroup(unit)
+        try:
+            if path is None:
+                raise OSError('no control group')
+            with open(os.path.join(CGROUP_ROOT, path.lstrip('/'), 'io.stat')) as source:
+                return io_bytes(source.read())
+        except OSError as error:
+            if unit not in self.unreadable:
+                self.unreadable.add(unit)
+                log(f'No I/O reading for {unit} ({error.strerror or error}); its progress is not seen.')
+            return None
+
+    def observe(self, cuttable):
+        """Seconds since the cuttable writers last made progress."""
+        t = self.now()
+        members = set(cuttable)
+        samples = {}
+        for unit in sorted({measured_unit(item) for item in members} - {None}):
+            samples[unit] = self.unit_bytes(unit)
+        if any(item.startswith('os-install') for item in members):
+            samples['rauc progress'] = rauc_progress(self.runner)
+        moved = bool(members - self.members) or any(
+            value is not None and self.samples.get(key) is not None and value != self.samples[key]
+            for key, value in samples.items())
+        if moved or not members:
+            self.moved_at = t
+        self.members, self.samples = members, samples
+        return t - self.moved_at
+
+
+def wall(runner, message):
+    log(message)
+    try:
+        runner(['wall', message], 10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def drain(sleep=time.sleep, now=time.monotonic, runner=run):
     """ExecStop of ceralive-write-drain.service: wait for running writes while
     the system is shutting down. Only a state that says the system is up counts
-    as a manual stop; an empty or unreadable answer waits like a shutdown."""
+    as a manual stop; an empty or unreadable answer waits like a shutdown.
+
+    The wait is bounded by progress, not by a timer: once only cuttable writers
+    are left (stall_cuttable) and none has made progress for STALL_S, the drain
+    names them and returns, and systemd stops them like any other unit. A
+    writer that isn't cuttable keeps the drain waiting as long as it runs; the
+    power targets' JobTimeoutSec backstop is the only bound on that."""
     try:
         state = runner(['systemctl', 'is-system-running'], 10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
@@ -539,16 +664,19 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
         return 0
     started, last, escalated, fenced = now(), None, False, False
     lease = StageLease(runner, now, shutdown=True)
+    progress = Progress(runner, now)
     while True:
+        unfenced = []
         if not fenced:
             # No install that hasn't started writing may begin now. Without the
-            # fence the shutdown doesn't go ahead: it keeps trying.
+            # fence the shutdown doesn't go ahead: it keeps trying, and counts
+            # as a cuttable writer that never progresses.
             try:
                 put_fence('shutdown', 'shutdown')
                 fenced = True
             except OSError as error:
-                busy = [f'install fence ({error.strerror or error})']
-        busy = busy_writers(runner=runner) if fenced else busy
+                unfenced = [f'install fence ({error.strerror or error})']
+        busy = unfenced + busy_writers(runner=runner)
         if fenced and OS_STAGE_GUARD_UNIT in busy and \
                 lease.due(not any(item.startswith('os-install') for item in busy)):
             lease.let_go(sleep)
@@ -561,16 +689,21 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
         if busy != last or int(waited) % 30 == 0:
             log(f'Shutdown waits for: {", ".join(busy)} ({int(waited)} s)')
             last = busy
+        cuttable = [item for item in busy if stall_cuttable(item)]
+        stalled = progress.observe(cuttable)
+        if len(cuttable) == len(busy) and stalled >= STALL_S:
+            wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
+                 'These writes are stopped now; an interrupted OS install or slot sync leaves the other '
+                 'slot marked bad, and the next update writes it again.')
+            return 0
         if waited >= ESCALATE_S and not escalated:
             escalated = True
-            message = ('Power-off is still waiting for a system write ('
-                       + ', '.join(busy) + '). It will continue when the write finishes. '
-                       'Holding the power button for about 10 s cuts power and may damage the update.')
-            log(message)
-            try:
-                runner(['wall', message], 10)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            wall(runner, 'Power-off is still waiting for a system write (' + ', '.join(busy) + '). '
+                 'It continues when the write finishes. An OS install or slot sync that stops making '
+                 'progress is stopped after 10 minutes; a package install on the running system is '
+                 'never stopped early. At the latest 2 hours after the request the box powers off or '
+                 'restarts by force. Holding the power button for about 10 s cuts power and may damage '
+                 'the update.')
         sleep(1)
 
 

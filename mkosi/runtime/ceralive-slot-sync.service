@@ -21,6 +21,8 @@ ExecStart=/usr/libexec/ceralive/ceralive-slot-sync run
 # streams (local-only)").
 Nice=19
 IOSchedulingClass=idle
+# The shutdown drain reads io.stat as this unit's progress (docs/power-admission.md).
+IOAccounting=yes
 # The script itself owns the SIGTERM contract (unmount, leave the target slot
 # bad, exit 143) — do not shorten this below the time a real ext4 rsync +
 # dpkg --verify + e2fsck pass can legitimately take on a full slot.

@@ -35,7 +35,9 @@ put "$p/60-ceralive-power-broker.rules" /etc/polkit-1/rules.d/60-ceralive-power-
 put "$p/ceralive-power.sysusers.conf" /usr/lib/sysusers.d/ceralive-power.conf 0644
 for t in poweroff reboot halt; do
   put "$p/60-ceralive-wait-for-writes.conf" "/etc/systemd/system/$t.target.d/60-ceralive-wait-for-writes.conf" 0644
+  dc_exec sh -c "printf 'JobTimeoutAction=%s-force\\n' $t >> /etc/systemd/system/$t.target.d/60-ceralive-wait-for-writes.conf"
 done
+put "$p/60-ceralive-io-accounting.conf" /etc/systemd/system/rauc.service.d/60-ceralive-io-accounting.conf 0644
 put "$root/mkosi/runtime/rauc/ceralive-pre-install" /usr/lib/rauc/ceralive-pre-install 0755
 put "$root/mkosi/runtime/ceralive-rauc-arm@.service" "/etc/systemd/system/ceralive-rauc-arm@.service" 0644
 dc_exec sh -c 'command -v dbus-send >/dev/null'
@@ -484,9 +486,10 @@ if [[ "${1:-}" == --shutdown ]]; then
     echo "not ok control: a 10 s forced deadline did not cut the install ($stopped s, $order)"; exit 1
   fi
   echo "ok control: with a 10 s forced target deadline the install is cut (container gone after $stopped s, no success logged)"
-  # The image's drop-ins: no forced deadline; the drain holds until the write is done.
+  # The image's drop-ins: only the 2 h backstop; the drain holds while the
+  # install progresses (well inside its 10 min stall window).
   shutdown_round image none
-  [[ "$(dc_exec cat /var/tmp/power-test-jobtimeout)" == infinity ]] || { echo "not ok target deadline"; exit 1; }
+  [[ "$(dc_exec cat /var/tmp/power-test-jobtimeout)" == 2h ]] || { echo "not ok target deadline"; exit 1; }
   [[ "$order" == Shutdown\ waits*Installation*succeeded*Stopped*rauc* ]] || { echo "not ok shutdown order: $order"; exit 1; }
   echo "ok shutdown waited for the detached RAUC install before stopping rauc.service: $order"
   if [[ -n "${CERALIVE_OS_STAGE_GUARD:-}" ]]; then

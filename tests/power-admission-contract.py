@@ -49,6 +49,7 @@ class FakeSystem:
         self.ceraui = 'inactive'  # ceralive.service ActiveState
         self.guard = None  # CeraUI's OS-stage guard: {'dir', 'token', 'holder' fd or None}
         self.guard_exits = True  # the guard reads its release token (the packaged loop does)
+        self.progress = None  # RAUC's Installer.Progress percentage, None when unreadable
         self.calls = []
 
     def hold_stage_lease(self, directory, token, holder=None):
@@ -82,6 +83,10 @@ class FakeSystem:
         out = lambda code=0, stdout='', stderr='': subprocess.CompletedProcess(argv, code, stdout, stderr)
         if argv[:1] == ['busctl'] and 'PreparingForShutdown' in argv:
             return out(0, 'b true\n' if self.preparing else 'b false\n')
+        if argv[:1] == ['busctl'] and 'Progress' in argv:
+            if self.progress is None:
+                return out(1, '', 'Failed to get property Progress: Connection timed out\n')
+            return out(0, f'(isi) {self.progress} "Copying image to rootfs.1" 1\n')
         if argv[:1] == ['busctl'] and 'get-property' in argv:
             return out(0, 's "installing"\n' if self.installing else 's "idle"\n')
         if argv[:2] == ['systemctl', 'list-jobs']:
@@ -113,6 +118,8 @@ class FakeSystem:
                 rows.append('ceralive-os-stage-guard.service loaded active running x')
             rows += [f'{unit} loaded active exited x' for unit in self.receipts]
             return out(0, ''.join(row + '\n' for row in rows))
+        if argv[:2] == ['systemctl', 'show'] and '--property=ControlGroup' in argv:
+            return out(0, f'/system.slice/{argv[-1]}\n')
         if argv[:2] == ['systemctl', 'show'] and 'rauc.service' in argv:
             return out(0, self.rauc_unit + '\n')
         if argv[:2] == ['systemctl', 'show'] and 'ceralive.service' in argv:
@@ -873,19 +880,22 @@ class Drain(unittest.TestCase):
             self.assertEqual(broker.drain(sleep=sleep, now=lambda: len(ticks), runner=system), 0)
         self.assertEqual(len(ticks), 5)
 
-    def test_drain_has_no_deadline_and_warns_once(self):
+    def test_a_package_install_has_no_drain_deadline_and_warns_once(self):
         system = self.fake()
         system.system_state = 'stopping'
-        system.installing = True
+        system.units = ['ceralive-software-update.service']
         clock = [0]
         def sleep(_):
             clock[0] += 300
             if clock[0] > 3000:
-                system.installing = False
-        with patch.object(broker, 'DPKG_LOCK', '/nonexistent/lock-frontend'):
+                system.units = []
+        with patch.object(broker, 'DPKG_LOCK', '/nonexistent/lock-frontend'), \
+             patch.object(broker, 'FENCE_DIR', self.scratch_dir()), \
+             patch.object(broker, 'ACTIVATION_LOCK', self.scratch_path()):
             broker.drain(sleep=sleep, now=lambda: clock[0], runner=system)
         walls = [argv for argv in system.calls if argv[0] == 'wall']
         self.assertEqual(len(walls), 1)
+        self.assertIn('still waiting', walls[0][1])
 
     def test_a_retained_finished_unit_is_not_work(self):
         system = self.fake()
@@ -1002,6 +1012,166 @@ class Drain(unittest.TestCase):
         broken = lambda argv, t: subprocess.CompletedProcess(argv, 1, '', 'Failed to connect to bus\n')
         self.assertFalse(broker.rauc_installing(absent))
         self.assertTrue(broker.rauc_installing(broken))
+
+
+class DrainBound(Drain):
+    """The drain's progress bound: cuttable writers (RAUC, slot sync, boot.scr
+    sync, the OS-stage lease, an unwritable fence) are let go after STALL_S
+    without progress; dpkg and the other writers on the booted slot never are.
+    A fake clock and fake io.stat files; nothing sleeps."""
+
+    def setUp(self):
+        super().setUp()
+        self.cgroups = self.scratch_dir()
+        self.fences = self.scratch_dir()
+        for p in (patch.object(broker, 'CGROUP_ROOT', self.cgroups),
+                  patch.object(broker, 'DPKG_LOCK', '/nonexistent/lock-frontend'),
+                  patch.object(broker, 'FENCE_DIR', self.fences),
+                  patch.object(broker, 'ACTIVATION_LOCK', self.scratch_path())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.clock = [0.0]
+        self.system = self.fake()
+        self.system.system_state = 'stopping'
+
+    def io(self, unit, written, read=0):
+        """The unit's io.stat: two devices, so the sum is what counts."""
+        path = Path(self.cgroups, 'system.slice', unit)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'io.stat').write_text(
+            f'179:0 rbytes={read} wbytes={written // 2} rios=1 wios=1 dbytes=0 dios=0\n'
+            f'43:0 rbytes=0 wbytes={written - written // 2} rios=0 wios=1 dbytes=0 dios=0\n')
+
+    def run_drain(self, tick, limit=4 * 3600):
+        """Run the drain on the fake clock; tick(t) changes the system each
+        second. Returns the time the drain returned at."""
+        def sleep(s):
+            self.clock[0] += s
+            if self.clock[0] > limit:
+                raise AssertionError(f'the drain still waits at {self.clock[0]} s')
+            tick(self.clock[0])
+        self.assertEqual(broker.drain(sleep=sleep, now=lambda: self.clock[0], runner=self.system), 0)
+        return self.clock[0]
+
+    def walls(self):
+        return [argv[1] for argv in self.system.calls if argv[0] == 'wall']
+
+    def test_a_stalled_os_install_is_let_go_after_the_stall_window(self):
+        self.system.installing = True
+        self.system.progress = 40
+        self.io('rauc.service', 10 << 20)
+        done = self.run_drain(lambda t: None)
+        self.assertEqual(done, broker.STALL_S)
+        self.assertIn('Shutdown stops waiting for os-install (rauc.service)', self.walls()[-1])
+        self.assertTrue(os.path.exists(os.path.join(self.fences, 'shutdown')), 'the fence stays')
+
+    def test_an_os_install_that_writes_keeps_the_shutdown_waiting(self):
+        self.system.installing = True
+        self.io('rauc.service', 0)
+        def tick(t):
+            if t <= 3000 and int(t) % 300 == 0:  # a slow uplink: a write every 5 min
+                self.io('rauc.service', int(t) << 20)
+        done = self.run_drain(tick)
+        self.assertEqual(done, 3000 + broker.STALL_S)
+        self.assertIn('still waiting', self.walls()[0], 'warned at ESCALATE_S while it progressed')
+
+    def test_reads_count_as_progress_too(self):
+        self.system.units = ['ceralive-slot-sync.service']
+        self.io('ceralive-slot-sync.service', 5 << 20)
+        def tick(t):
+            if t <= 1200 and int(t) % 500 == 0:  # e2fsck and dpkg --verify read
+                self.io('ceralive-slot-sync.service', 5 << 20, read=int(t) << 20)
+        self.assertEqual(self.run_drain(tick), 1000 + broker.STALL_S)
+
+    def test_rauc_progress_counts_when_its_io_is_unreadable(self):
+        self.system.installing = True
+        self.system.progress = 0
+        def tick(t):
+            if t <= 2000 and int(t) % 400 == 0:
+                self.system.progress += 1
+        self.assertEqual(self.run_drain(tick), 2000 + broker.STALL_S)
+
+    def test_an_unchanged_reading_or_a_new_reading_is_not_progress(self):
+        self.system.units = ['ceralive-boot-script-sync.service']
+        def tick(t):
+            if t == 100:  # io.stat appears late: a first reading, not a change
+                self.io('ceralive-boot-script-sync.service', 1 << 20)
+        self.assertEqual(self.run_drain(tick), broker.STALL_S)
+
+    def test_a_new_cuttable_writer_gets_its_own_window(self):
+        self.system.installing = True
+        self.io('rauc.service', 1)
+        self.io('ceralive-slot-sync.service', 1)
+        def tick(t):
+            if t == 500:
+                self.system.units = ['ceralive-slot-sync.service']
+        self.assertEqual(self.run_drain(tick), 500 + broker.STALL_S)
+
+    def test_a_package_install_is_never_cut_by_the_stall_timer(self):
+        holder = [4321]
+        def tick(t):
+            if t >= 3 * 3600:
+                holder[0] = None  # dpkg finished after three hours of no progress
+        with patch.object(broker, 'dpkg_lock_holder', lambda path=None: holder[0]):
+            done = self.run_drain(tick)
+        self.assertEqual(done, 3 * 3600)
+        self.assertFalse([w for w in self.walls() if 'stops waiting' in w])
+
+    def test_support_packages_and_other_booted_slot_writers_are_never_cut(self):
+        for unit in ('ceralive-support-deb-install.service', 'ceralive-software-update.service',
+                     'ceralive-kernel-stage-7.service', 'ceralive-rauc-arm@B.service'):
+            with self.subTest(unit=unit):
+                self.clock[0] = 0.0
+                self.system.units = [unit]
+                def tick(t):
+                    if t >= 2 * broker.STALL_S + 1:
+                        self.system.units = []
+                self.assertEqual(self.run_drain(tick), 2 * broker.STALL_S + 1)
+        self.assertFalse(broker.stall_cuttable('slot activation'))
+        self.assertFalse(broker.stall_cuttable('(unit state unreadable)'))
+        self.assertFalse(broker.stall_cuttable('package-install (dpkg, pid 4321)'))
+
+    def test_a_stalled_install_beside_a_package_install_waits_for_the_package_install(self):
+        self.system.installing = True
+        self.io('rauc.service', 1)
+        holder = [4321]
+        def tick(t):
+            if t >= 1800:
+                holder[0] = None
+        with patch.object(broker, 'dpkg_lock_holder', lambda path=None: holder[0]):
+            done = self.run_drain(tick)
+        # RAUC has been quiet since 0, so it goes as soon as dpkg has finished.
+        self.assertEqual(done, 1800)
+        self.assertIn('os-install', self.walls()[-1])
+        self.assertNotIn('package-install', self.walls()[-1])
+
+    def test_an_unwritable_fence_stops_holding_the_shutdown_after_the_window(self):
+        fences = os.path.join(self.scratch_dir(), 'fence.d')
+        Path(fences).write_text('not a directory')  # a /run that refuses the write
+        with patch.object(broker, 'FENCE_DIR', fences):
+            done = self.run_drain(lambda t: None)
+        self.assertEqual(done, broker.STALL_S)
+        self.assertIn('install fence', self.walls()[-1])
+
+    def test_an_unwritable_fence_still_waits_for_a_package_install(self):
+        fences = os.path.join(self.scratch_dir(), 'fence.d')
+        Path(fences).write_text('not a directory')
+        self.system.units = ['ceralive-software-update.service']
+        def tick(t):
+            if t >= 5000:
+                self.system.units = []
+        with patch.object(broker, 'FENCE_DIR', fences):
+            done = self.run_drain(tick)
+        # The fence has made no progress since 0, so it goes as soon as the package install has finished.
+        self.assertEqual(done, 5000)
+        self.assertIn('install fence', self.walls()[-1])
+
+    def test_the_bound_is_the_documented_one(self):
+        self.assertEqual(broker.STALL_S, 600)
+        self.assertEqual(broker.io_bytes('8:0 rbytes=5 wbytes=7 rios=1\n8:16 rbytes=1 wbytes=2 dbytes=99\n'), 15)
+        for item in ('os-install (rauc.service)', 'os-install (RAUC unreadable: x)', 'install fence (Read-only file system)',
+                     'ceralive-slot-sync.service', 'ceralive-boot-script-sync.service', 'ceralive-os-stage-guard.service'):
+            self.assertTrue(broker.stall_cuttable(item), item)
 
 
 class StageLease(Harness):

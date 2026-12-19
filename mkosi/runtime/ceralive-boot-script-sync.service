@@ -14,6 +14,8 @@ Type=oneshot
 ExecStart=/usr/libexec/ceralive/ceralive-boot-script-sync
 Nice=19
 IOSchedulingClass=idle
+# The shutdown drain reads io.stat as this unit's progress (docs/power-admission.md).
+IOAccounting=yes
 
 [Install]
 WantedBy=multi-user.target

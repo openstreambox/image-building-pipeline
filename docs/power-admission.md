@@ -3,7 +3,9 @@
 A deliberate power-off or reboot goes through one admission path,
 `ceralive-power`, and then through logind. It may end a stream on purpose, but it
 never cuts a running system write. Every other shutdown waits for running writes
-too, through `ceralive-write-drain.service`.
+too, through `ceralive-write-drain.service`. That wait is bounded: a write to the
+inactive slot that makes no progress for 10 minutes is let go, and 2 hours after
+a shutdown starts the power target forces it ("How long a shutdown waits").
 
 ## Who may ask
 
@@ -139,7 +141,8 @@ agree:
   `requests[<id>]`, so newer requests can't hide its result.
 
 States: `admitted`, `waiting` (with what it waits for), `stuck` after 15 minutes
-(still waiting, never cut), `submitting`, `submitted`, `failed`, `uncertain`.
+(still waiting: the broker cuts nothing, and the box is still up), `submitting`,
+`submitted`, `failed`, `uncertain`.
 
 **Broker restart.** A restarted broker reads that file and keeps its
 `requests`. A request that wasn't submitted yet keeps waiting. One that may
@@ -221,13 +224,59 @@ covers paths that don't use the broker: logind's own power-key handling (the
 daemon-down fallback, where a short tap powers off) and a plain root `poweroff` on
 an idle box. Networking stays up meanwhile, which a streamed RAUC install needs.
 
-The drain has no timeout. After 15 minutes it writes a wall message saying what it
-waits for. systemd's stock `poweroff`, `reboot` and `halt` targets would force the
-action after 30 minutes (`JobTimeoutSec=30min`, `JobTimeoutAction=*-force`), so
-`60-ceralive-wait-for-writes.conf` removes that deadline on all three. Every other
-unit keeps its own stop timeout, so only a running write can hold a shutdown this
-long. Cutting a stuck write is a separate decision: holding the power button until
-the PMIC cuts power, about 10 s.
+### How long a shutdown waits
+
+A box that never powers off is a worse failure in the field than a cut install,
+but a cut package install on the running slot can leave it unbootable. So the
+wait is bounded by progress for writes whose cut costs only a rewrite of the
+inactive slot, and by a long backstop for everything else.
+
+| Writer | Cut by the drain? | Why |
+| --- | --- | --- |
+| RAUC install (`os-install`) | after 10 min without progress | RAUC marks the target slot bad before it writes; a cut slot is never activated and the next install rewrites it |
+| slot sync (`ceralive-slot-sync.service`) | after 10 min without progress | the target slot stays marked bad until a sync completes |
+| boot.scr sync (`ceralive-boot-script-sync.service`) | after 10 min without progress | it writes a `.new` file and renames it |
+| CeraUI's OS-stage lease (`ceralive-os-stage-guard.service`) | after 10 min without progress | it writes nothing itself (it is also let go earlier, above) |
+| an install fence that can't be written (`install fence (...)`) | after 10 min | a shutdown that waits on a full or read-only `/run` would never end |
+| dpkg/apt (`package-install`), `ceralive-software-update`, support packages (`ceralive-support-deb-*`), kernel staging, slot arming (`ceralive-rauc-arm@*`), slot activation, an unreadable unit state | never; only the 2 h backstop | they write the booted slot or its boot selection |
+
+**Progress.** The drain samples once per second. Progress is a writer of the
+first five kinds that wasn't there before, a change in the summed `rbytes` and
+`wbytes` of its cgroup's `io.stat` (rauc.service, the slot sync, the boot.scr sync),
+or a change in RAUC's `Installer.Progress`. Reads count too: a streamed install
+or an `e2fsck` reads for long stretches. The image turns on `IOAccounting=` for
+those three units (a `rauc.service.d/60-ceralive-io-accounting.conf` drop-in and
+the two unit files), so `io.stat` exists. A reading that can't be taken, or
+one that appears for the first time, is not progress; the drain logs once per
+unit that it can't see its I/O. Without readings, a RAUC install is still seen
+through its progress text, and the others are cut 10 minutes after they
+appeared. That is the trade: a cut costs one more install or sync.
+
+**The rule.** The drain returns when nothing runs. It also returns when every
+remaining item is cuttable and none has made progress for 600 s (`STALL_S`). It
+then writes a wall message naming them, and systemd stops them like any other
+unit. The stall clock keeps running while a protected writer is busy, so a RAUC
+install that stalled during a package install is let go as soon as dpkg is done,
+not 10 minutes later. A protected writer is never cut by the drain, however long
+it is silent. The broker's fence stays in place, so no new install starts. After
+15 minutes the drain writes one wall message saying what it waits for and what
+happens next.
+
+**The backstop.** systemd's stock `poweroff`, `reboot` and `halt` targets force
+the action after 30 minutes (`JobTimeoutSec=30min`, `JobTimeoutAction=*-force`).
+`60-ceralive-wait-for-writes.conf` raises that to `JobTimeoutSec=2h`; the
+installer appends the matching `JobTimeoutAction=poweroff-force`,
+`reboot-force` or `halt-force` to each target's copy. Two hours covers a 1 GB
+package download at 2 Mbit/s (about 70 minutes) with room to spare. A forced
+action still kills processes and unmounts file systems; only the remaining unit
+stop jobs are skipped. It is the only bound on a package install, and it also
+covers a drain or another unit that hangs.
+
+The drain itself has no stop timeout (`TimeoutStopSec=infinity`). It enforces
+the stall rule itself, so there is nothing for systemd's timer to add. A
+systemd timer extended through `sd_notify` would cut dpkg if a notification
+were lost, which this rule forbids. Every other unit keeps its own stop timeout.
+Holding the power button until the PMIC cuts power (about 10 s) cuts at once.
 
 **When the broker refuses.** While a failure can't be recorded, or while a
 request's outcome is unknown (above), the broker refuses new requests, the
@@ -240,7 +289,8 @@ then:
 - logind's own key handling (the short tap) only applies once the button
   daemon is down and has handed the key back to logind. The shutdown then goes
   through the drain, which must first write its own fence (`fence.d/shutdown`).
-  If storage also refuses that write, the drain keeps waiting on purpose;
+  If storage also refuses that write, the drain keeps trying for 10 minutes
+  (longer while a protected writer runs) and then lets the shutdown go on;
 - root on the box (`systemctl poweroff`), which also goes through the drain;
 - holding the power button until the PMIC cuts power, the last resort.
 
@@ -252,6 +302,9 @@ unreadable state waits like a shutdown.
 
 - Root commands that bypass logind (`systemctl poweroff --force`, starting
   `poweroff.target` directly) and the PMIC hold cut whatever runs.
+- The drain lets a stalled inactive-slot write go after 10 minutes, and the power
+  targets force the action 2 hours after a shutdown starts, whatever still runs
+  ("How long a shutdown waits").
 - `systemctl stop ceralive` followed by plain `poweroff` remains a break-glass way
   to stop a stream; the drain still waits for writes.
 - CeraUI's own configuration writes are atomic renames and aren't drained.
@@ -261,14 +314,20 @@ unreadable state waits like a shutdown.
 - `tests/power-admission.bats` runs the hardware-free contracts
   (`tests/power-admission-contract.py`: real sockets and peer pidfds, a real
   pseudo-terminal, real locks) and checks the units, the rule, the target
-  drop-ins, the RAUC handler and the installer.
+  drop-ins (2 h, with each target's own `*-force` action), the IO accounting
+  drop-in, the RAUC handler and the installer. The drain's bound runs on a fake
+  clock with fake `io.stat` files (`DrainBound`): a stalled install let go at
+  600 s, writes and reads that keep it waiting, RAUC's progress text as the only
+  signal, a new writer getting its own window, dpkg and the other protected
+  writers never cut (three hours of silence), a stalled install beside dpkg let
+  go when dpkg ends, and an unwritable fence.
 - `CERALIVE_POWER_TEST_CONTAINER=<name> tests/real-power-admission.sh [--shutdown]`
   runs against real systemd 257, logind, polkit, OpenSSH and RAUC in a disposable
   container. It covers every origin, the raw `-i` refusal, a missing logind or
   polkit, a finished unit kept active, a direct D-Bus install while the broker
   waits, and a RAUC install whose client was killed. With `--shutdown` it runs one
   real power-off with a 10 s forced target deadline (the install is cut), then one
-  with the image's drop-ins (the drain waits for the install).
+  with the image's drop-ins (a 2 h deadline; the drain waits for the install).
 - `CERALIVE_RAUC_TEST_CONTAINER=<name> tests/real-rauc-admission.sh` checks the
   RAUC side against the RAUC a container ships, started through its packaged unit
   (`--mount=/run/rauc/mnt`, `MountFlags=slave`). It uses the broker's own witness:

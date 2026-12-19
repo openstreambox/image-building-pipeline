@@ -62,7 +62,7 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; P="$ROOT/mkosi/runtime/po
   ! grep -Eq 'isInGroup|subject\.(local|active|session)' "$rule"
 }
 
-@test "power admission: the shutdown drain stops before writers and networking, with no deadline" {
+@test "power admission: the shutdown drain stops before writers and networking, with no stop timeout of its own" {
   local u="$P/ceralive-write-drain.service"
   for writer in rauc.service ceralive-slot-sync.service \
       NetworkManager.service ModemManager.service; do
@@ -161,10 +161,11 @@ PY
   done
 }
 
-@test "power admission: no power target forces the shutdown while a write runs" {
+@test "power admission: the power targets force the action only after a 2 h backstop" {
   local conf="$P/60-ceralive-wait-for-writes.conf"
-  grep -qx 'JobTimeoutSec=infinity' "$conf"
-  grep -qx 'JobTimeoutAction=none' "$conf"
+  grep -qx 'JobTimeoutSec=2h' "$conf"
+  # The installer appends each target's own forced action; the shared file names none.
+  [ -z "$(grep -E '^JobTimeoutAction=' "$conf")" ]
   run bash -euc '
     source "$1/mkosi/customize/postinst.d/services.sh"
     CERALIVE_RUNTIME_SRC="$1/mkosi/runtime"; CERALIVE_POWER_ROOT="$2"
@@ -173,7 +174,17 @@ PY
   ' _ "$ROOT" "$BATS_TEST_TMPDIR"
   [ "$status" -eq 0 ]
   for t in poweroff reboot halt; do
-    cmp "$conf" "$BATS_TEST_TMPDIR/etc/systemd/system/$t.target.d/60-ceralive-wait-for-writes.conf"
+    local got="$BATS_TEST_TMPDIR/etc/systemd/system/$t.target.d/60-ceralive-wait-for-writes.conf"
+    [ "$(head -n "$(wc -l < "$conf")" "$got")" = "$(cat "$conf")" ]
+    [ "$(tail -n 1 "$got")" = "JobTimeoutAction=$t-force" ]
+    [ "$(grep -c '^JobTimeout' "$got")" -eq 2 ]
+  done
+  # The drain reads the writers' io.stat as progress: the units it measures
+  # carry IO accounting, rauc.service through a drop-in.
+  cmp "$P/60-ceralive-io-accounting.conf" "$BATS_TEST_TMPDIR/etc/systemd/system/rauc.service.d/60-ceralive-io-accounting.conf"
+  grep -qx 'IOAccounting=yes' "$P/60-ceralive-io-accounting.conf"
+  for unit in ceralive-slot-sync.service ceralive-boot-script-sync.service; do
+    grep -qx 'IOAccounting=yes' "$ROOT/mkosi/runtime/$unit"
   done
 }
 
