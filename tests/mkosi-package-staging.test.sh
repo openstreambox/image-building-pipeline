@@ -257,6 +257,7 @@ MKOSI_INSTALL_CALLS="${RUN_DIR}/mkosi-install.calls" \
 	RM_CALLS="${RUN_DIR}/rm.calls" \
 	PATH="${RUN_DIR}/bin:${PATH}" \
 	BUILDROOT="${RUN_DIR}/buildroot" \
+	SRCDIR="${PIPELINE_DIR}/mkosi" \
 	CHROOT_SRCDIR=/fixture/mkosi \
 	ARCH=arm64 \
 	INSTALL_BOOT_BSP=1 \
@@ -275,6 +276,16 @@ MKOSI_INSTALL_CALLS="${RUN_DIR}/mkosi-install.calls" \
 		printf 'FAIL platform BSP installer did not use the mkosi wrapper\n' >&2
 		exit 1
 	}
+
+# mkosi gives every postinstall script SRCDIR (the mounted mkosi tree) next to
+# CHROOT_SRCDIR, and the platform layer reads its own files from it. The fixture
+# passes both, so a layer step that needs SRCDIR runs here as it does in a build.
+_watchdog_dropin=60-ceralive-hardware-watchdog.conf
+cmp -s "${PIPELINE_DIR}/mkosi/platform/rk3588/${_watchdog_dropin}" \
+	"${RUN_DIR}/buildroot/etc/systemd/system.conf.d/${_watchdog_dropin}" || {
+	printf 'FAIL platform postinst did not install the hardware watchdog drop-in from SRCDIR\n' >&2
+	exit 1
+}
 
 [[ "$(<"${RUN_DIR}/mkosi-chroot.calls")" == *'runtime/packages-lock-capture.sh platform gstreamer-bsp gstreamer-runtime linux-image-demo linux-dtb-demo linux-u-boot-demo firmware-demo'* ]] || {
 	printf 'FAIL platform package-lock capture was not called after installing the BSP\n' >&2
