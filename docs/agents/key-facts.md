@@ -3186,9 +3186,12 @@ RAUC rollback to an older image also restores that image's script. A power cut d
 FAT rename is the residual risk; a board with a damaged `boot.scr` needs Maskrom recovery
 (`recovery.scr` is manual). Because nothing boots `boot.scr.prev` automatically, the shipped
 copy is the FIELD selector: `boot-payload` strips the selector's `flashed-images-only`
-regions (today the ROCK 5B+ B-key slot power hold) and adds `boot.scr.keep`, the body hash
-of the flashed selector, which the sync leaves in place on a freshly flashed card. A change
-in boot behaviour goes to the field only once a boot-tested fallback exists.
+regions (today the ROCK 5B+ B-key slot power hold) and adds `boot.scr.keep`, the body hashes
+of the current flashed selector and of every earlier one in
+`mkosi/platform/boot/flashed-selector-bodies.txt`, which the sync leaves in place: a flashed
+card keeps the selector it was flashed with across later selector changes. Every change to
+`boot.scr.cmd` appends its flashed body there. A change in boot behaviour goes to the field
+only once a boot-tested fallback exists.
 Guard: `tests/boot-script-sync.test.sh`.
 
 **The A/B selector must define its OWN scratch address — an inherited `loadaddr`

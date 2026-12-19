@@ -49,10 +49,13 @@ released. The kernel command line gets `cera_slot_power=held`, or `failed` if th
   every boot. Reason: the sync keeps `boot.scr.prev`, but nothing boots it when a
   replaced selector fails, so a change in boot behaviour does not go to the field
   until a tested fallback exists. The payload also carries `boot.scr.keep`, the body
-  hash of the flashed selector; the sync leaves a `boot.scr` with that body in place,
-  so it never downgrades a flashed card. Limit: after a later image changes the
-  selector again, an updated flashed card gets that image's field selector and falls
-  back to fix 2.
+  hashes of the current flashed selector and of every earlier one recorded in
+  `mkosi/platform/boot/flashed-selector-bodies.txt`; the sync leaves a `boot.scr`
+  with any of those bodies in place, so it never downgrades a flashed card, also
+  after a later image changes the selector. The price: such a card keeps the selector
+  it was flashed with and does not get later selector changes until it is reflashed.
+  A change to `boot.scr.cmd` must append its flashed body to that file (the test
+  fails until it does).
 - The check keys on `board_id` in the script, the one board specific it reads from
   `cera_board.env`.
 - The onboard Wi-Fi shares EKEY_EN and is unpowered for the same few seconds before
