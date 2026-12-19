@@ -49,6 +49,7 @@ SH
   cat > "$CERALIVE_HEALTHCHECK_SLEEP_BIN" <<'SH'
 #!/bin/bash
 printf 'sleep %s\n' "$1" >> "$TEST_CALLS"
+[[ -z ${TEST_ON_SLEEP:-} ]] || bash -c "$TEST_ON_SLEEP"
 read -r up idle < "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
 printf '%s.47 %s\n' "$(( ${up%%.*} + $1 ))" "$idle" > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
 SH
@@ -56,6 +57,27 @@ SH
 #!/bin/bash
 up="$(cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE")"
 enter="${TEST_SVC_ENTER:-12}"
+enter_us=$(( enter * 1000000 + 250000 ))
+[[ -z ${TEST_SVC_ENTER_US:-} ]] || enter_us="$TEST_SVC_ENTER_US"
+restarts="${TEST_SVC_RESTARTS:-0}"
+invocation="${TEST_SVC_INVOCATION:-0f2d3c4b5a69788796a5b4c3d2e1f001}"
+# The app crashes at TEST_SVC_CRASH_AT and systemd restarts it 2 s later.
+if [[ -n ${TEST_SVC_CRASH_AT:-} ]] && (( up >= TEST_SVC_CRASH_AT )); then
+  restarts=$(( restarts + 1 ))
+  invocation=c0ffee00c0ffee00c0ffee00c0ffee00
+  enter=$(( TEST_SVC_CRASH_AT + 2 ))
+  enter_us=$(( enter * 1000000 ))
+fi
+# Watchdog: TEST_SVC_WATCHDOG (formatted WatchdogUSec, unset = no property);
+# pulses every TEST_SVC_PULSE_EVERY s from the start until TEST_SVC_PULSE_STOP.
+wd_stamp=0
+if [[ -n ${TEST_SVC_WATCHDOG:-} ]]; then
+  last=$(( up < ${TEST_SVC_PULSE_STOP:-999999} ? up : ${TEST_SVC_PULSE_STOP:-999999} ))
+  every="${TEST_SVC_PULSE_EVERY:-1}"
+  if (( last >= enter )); then
+    wd_stamp=$(( (enter + (last - enter) / every * every) * 1000000 + 300000 ))
+  fi
+fi
 if [[ ${TEST_SERVICE_FAIL:-0} != 0 ]]; then active=failed sub=failed
 elif (( up < enter )); then active=activating sub=start
 else active="${TEST_SVC_ACTIVE:-active}" sub="${TEST_SVC_SUB:-running}"
@@ -67,13 +89,16 @@ case "$*" in
   'show ceralive.service '*)
     printf 'check-service\n' >> "$TEST_CALLS"
     [[ ${TEST_SVC_SHOW_FAIL:-0} == 0 ]] || exit 1
-    printf 'NRestarts=%s\n' "${TEST_SVC_RESTARTS:-0}"
-    printf 'InvocationID=%s\n' "${TEST_SVC_INVOCATION:-0f2d3c4b5a69788796a5b4c3d2e1f001}"
+    printf 'NRestarts=%s\n' "$restarts"
+    printf 'InvocationID=%s\n' "$invocation"
     printf 'ActiveState=%s\nSubState=%s\n' "$active" "$sub"
     if [[ $active == active ]]; then
-      printf 'ActiveEnterTimestampMonotonic=%s\n' "$(( enter * 1000000 + 250000 ))"
+      printf 'ActiveEnterTimestampMonotonic=%s\n' "$enter_us"
     else
       printf 'ActiveEnterTimestampMonotonic=0\n'
+    fi
+    if [[ -n ${TEST_SVC_WATCHDOG:-} ]]; then
+      printf 'WatchdogUSec=%s\nWatchdogTimestampMonotonic=%s\n' "$TEST_SVC_WATCHDOG" "$wd_stamp"
     fi ;;
   *) exit 90 ;;
 esac
@@ -615,8 +640,8 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   [ "$status" -ne 0 ]
   [[ "$output" == *'restarted 2 time(s) this boot'* ]]
   [ "$(grep -cx check-service "$TEST_CALLS")" = 1 ]
-  ! grep -q '^sleep ' "$TEST_CALLS"
-  ! grep -q mark-good "$TEST_CALLS"
+  run ! grep -q '^sleep ' "$TEST_CALLS"
+  run ! grep -q mark-good "$TEST_CALLS"
 }
 
 @test "an app between restarts or reloading is not active/running" {
@@ -647,11 +672,11 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   export TEST_SVC_SHOW_FAIL=1
   run assess_boot
   [ "$status" -ne 0 ]
-  ! grep -q mark-good "$TEST_CALLS"
+  run ! grep -q mark-good "$TEST_CALLS"
   printf 'garbage\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
   TEST_SVC_SHOW_FAIL=0 run assess_boot
   [ "$status" -ne 0 ]
-  ! grep -q mark-good "$TEST_CALLS"
+  run ! grep -q mark-good "$TEST_CALLS"
 }
 
 @test "update.conf cannot shorten the 30 s window or the 60 s confirmation floor" {
@@ -669,12 +694,12 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   [ "$status" -eq 0 ]
   TEST_SVC_RESTARTS=1 run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
   [ "$status" -ne 0 ]
-  ! grep -q mark-good "$TEST_CALLS"
+  run ! grep -q mark-good "$TEST_CALLS"
   [ "$(cat "$CERALIVE_HEALTHCHECK_MARKER")" = 'marked-good 2026-07-19T17:06:10Z' ]
   [ ! -e "$CERALIVE_HEALTHY_STATE_FILE" ]
 }
 
-@test "a new app invocation after the assessment must serve its own 30 s before confirmation" {
+@test "a new app invocation after the assessment must serve its own 60 s before confirmation" {
   run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
   [ "$status" -eq 0 ]
   : > "$TEST_CALLS"
@@ -683,7 +708,7 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   [ "$status" -eq 0 ]
   [[ "$output" == *'invocation changed since the assessment'* ]]
   grep -q '^sleep ' "$TEST_CALLS"
-  (( $(uptime_now) >= 148 ))
+  (( $(uptime_now) >= 178 ))
   grep -Fxq 'mark-good B' "$TEST_CALLS"
 }
 
@@ -692,7 +717,7 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   export TEST_SVC_ENTER=10
   run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
   [ "$status" -eq 0 ]
-  ! grep -q '^sleep ' "$TEST_CALLS"
+  run ! grep -q '^sleep ' "$TEST_CALLS"
   run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
   [ "$status" -eq 0 ]
   grep -q '^sleep ' "$TEST_CALLS"
@@ -731,4 +756,138 @@ SH
   [ "$status" -eq 0 ]
   [[ "$output" == *'WARN: SRT port NOT reachable'* ]]
   grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "an app that dies 45 s after READY is never confirmed (A9 bench case)" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_CRASH_AT=65
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'restarted 1 time(s) this boot'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  [ ! -e "$CERALIVE_HEALTHY_STATE_FILE" ]
+}
+
+@test "confirmation waits for 60 s of the app, not only 60 s of uptime" {
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  (( $(uptime_now) >= 80 ))
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "a frozen main loop is not confirmed while it still looks active/running" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  # The main loop stops at 26 s, before READY+60; the boot assessment (stream
+  # decision) does not look at pulses and passes.
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s' TEST_SVC_PULSE_STOP=26
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'last watchdog pulse'*'main loop not progressing'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  # Same freeze, and the 90 s watchdog kills it at 116 s: the restart is final.
+  : > "$TEST_CALLS"
+  export TEST_SVC_CRASH_AT=116
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'restarted 1 time(s) this boot'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "a restart while the guards run is caught by the last sample before RAUC" {
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=15 TEST_SVC_CRASH_AT=200
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  # Second call is the re-check after the wait: the app crashes while it runs.
+  cat > "$BATS_TEST_TMPDIR/bin/data-ready" <<SH
+#!/bin/sh
+if [ -e "$BATS_TEST_TMPDIR/data-ready.seen" ]; then
+  printf '201.00 300.00\\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+fi
+touch "$BATS_TEST_TMPDIR/data-ready.seen"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/bin/data-ready"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  CERALIVE_DATA_READY_BIN="$BATS_TEST_TMPDIR/bin/data-ready" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  grep -Fxq '201.00 300.00' "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  [[ "$output" == *'changed after the confirmation wait'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "a watchdog app is confirmed once a fresh pulse is seen, at either pulse cadence" {
+  local every
+  for every in 1 45; do
+    : > "$TEST_CALLS"
+    rm -f "$CERALIVE_HEALTHCHECK_MARKER" "$CERALIVE_HEALTHY_STATE_FILE"
+    printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+    TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s' TEST_SVC_PULSE_EVERY="$every" run assess_boot
+    [ "$status" -eq 0 ]
+    grep -Fxq 'mark-good B' "$TEST_CALLS"
+  done
+  # A unit without a watchdog has no progress signal and is not held back.
+  : > "$TEST_CALLS"
+  rm -f "$CERALIVE_HEALTHCHECK_MARKER" "$CERALIVE_HEALTHY_STATE_FILE"
+  TEST_SVC_WATCHDOG=0 run assess_boot
+  [ "$status" -eq 0 ]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "storage or dpkg state that changes during the confirmation wait still refuses" {
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=15
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  TEST_ON_SLEEP="printf 'pending\\n' > '$CERALIVE_DPKG_UPDATES_DIR/0000'" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  grep -q '^sleep ' "$TEST_CALLS"
+  run ! grep -q mark-good "$TEST_CALLS"
+  rm -f "$CERALIVE_DPKG_UPDATES_DIR/0000"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\nexit 0\n' > "$BATS_TEST_TMPDIR/bin/data-ready"
+  chmod +x "$BATS_TEST_TMPDIR/bin/data-ready"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  CERALIVE_DATA_READY_BIN="$BATS_TEST_TMPDIR/bin/data-ready" \
+  TEST_ON_SLEEP="printf '#!/bin/sh\\nexit 1\\n' > '$BATS_TEST_TMPDIR/bin/data-ready'" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'persistent data is not ready'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "a raised uptime floor still leaves a healthy box its full confirmation budget" {
+  printf 'HEALTHCHECK_TIMEOUT=90\nHEALTHCHECK_MIN_UPTIME_SEC=180\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '45.00 90.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=15
+  run assess_boot
+  [ "$status" -eq 0 ]
+  (( $(uptime_now) >= 180 ))
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "the stable window is measured in microseconds, not truncated seconds" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '60.00 90.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=30 TEST_SVC_ENTER_US=30990000
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'active for 29s, needs 30s'* ]]
+  grep -q '^sleep ' "$TEST_CALLS"
 }

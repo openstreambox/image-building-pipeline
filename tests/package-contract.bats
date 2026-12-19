@@ -2433,7 +2433,7 @@ ROWS
   local tuning="$PIPELINE_DIR/mkosi/customize/sysctl-tuning.sh"
   grep -Eq '^setup_panic_reboot\(\) \{' "$hw"
   grep -Eq '^[[:space:]]+setup_panic_reboot([[:space:]]|$)' "$entry"
-  ! grep -Eq '^setup_panic_reboot\(\) \{' "$entry" "$tuning"
+  run ! grep -Eq '^setup_panic_reboot\(\) \{' "$entry" "$tuning"
   grep -Eq '^source .*postinst-lib\.sh"$' "$tuning"
   grep -Eq '^[[:space:]]+setup_panic_reboot([[:space:]]|$)' "$tuning"
   grep -Eq '^  .*[[:space:]]setup_panic_reboot([[:space:]]|$)' "$PIPELINE_DIR/ci/postinst-drift-check.sh"

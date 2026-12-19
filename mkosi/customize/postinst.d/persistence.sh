@@ -568,6 +568,7 @@ CHANNEL=stable
 # HEALTHCHECK_RETRY_INTERVAL : seconds between health attempts.
 # HEALTHCHECK_MIN_ACTIVE_SEC : seconds the app must run without a restart (min 30).
 # HEALTHCHECK_MIN_UPTIME_SEC : boot uptime before mark-good (min 60).
+# HEALTHCHECK_CONFIRM_ACTIVE_SEC : seconds the app must run before mark-good (min 60).
 IRL_SERVER_HOST=
 IRL_SERVER_SRT_PORT=9000
 HEALTHCHECK_TIMEOUT=90

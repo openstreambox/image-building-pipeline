@@ -58,6 +58,8 @@ LIB="${MKOSI}/customize/postinst-lib.sh"
 POSTINST_D="${MKOSI}/customize/postinst.d"
 SERVICES="${MKOSI}/customize/services.sh"
 DATAPERSIST="${MKOSI}/customize/data-persistence.sh"
+# Calls setup_panic_reboot, so it sources the lib too.
+SYSCTLTUNING="${MKOSI}/customize/sysctl-tuning.sh"
 
 # postinst.chroot ceiling. Post-consolidation it is ~841 lines; the consolidated
 # dual-track was ~744 lines. Raised 950 -> 975 for two small, non-duplicative
@@ -167,7 +169,7 @@ main() {
 
   # --- CHECK 1b: both tracks actually source the lib ------------------------
   note "CHECK 1b — runtime executor + customize modules source postinst-lib.sh"
-  for f in "${POSTINST}" "${SERVICES}" "${DATAPERSIST}"; do
+  for f in "${POSTINST}" "${SERVICES}" "${DATAPERSIST}" "${SYSCTLTUNING}"; do
     if grep -qE 'source[[:space:]]+.*postinst-lib\.sh' "${f}"; then
       ok "  $(basename "${f}") sources postinst-lib.sh"
     else
