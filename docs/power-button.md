@@ -6,7 +6,7 @@ KEY_POWER (116) without grabbing the input device. It offers:
 | Gesture | Result |
 | --- | --- |
 | Tap under 500 ms | Status hook only |
-| Two taps, releases at most 400 ms apart | One confirmation, only for an active request |
+| Two taps, the second pressed 130 to 350 ms after the first release | One confirmation, only for an active request |
 | Continuous hold for 3 s | Power-off through the power admission broker (`power-admission.md`): passes CeraUI's stream lock, waits for a running update; release before the deadline cancels. A refused or unanswered request is logged and shown as `failed`; the daemon keeps running and the next hold asks again |
 | Hardware hold around 10 s | Existing PMIC behaviour; no registers or firmware changed |
 
@@ -23,6 +23,16 @@ requires release before rearming. A delayed press starts its hold countdown at
 observation time, never in the past. Immediately before shutdown the service
 drains all pending batches (bounded to 256 reads), requires a complete decoder
 and a positive EVIOCGKEY KEY_POWER state. Read/ioctl uncertainty denies the hold.
+
+The double-tap window is measured from the first release to the second press.
+Its lower bound is there because a switch contact can open for longer than the
+PMIC's 20 ms debounce in the middle of one press. One such press arrived as
+70 ms down, 115 ms up and 125 ms down, which a window starting at zero would
+accept as a confirmation. Deliberate fast double taps on the same hardware
+measured 139 to 181 ms from release to press; separate single clicks were 385 ms
+or more apart. The margins are small, so timing alone does not prove intent:
+treat the double tap as presence on the box, not as the only check on a handover.
+`test_recorded_traces` replays these recorded edges.
 The final check is a userspace decision, not an atomic guarantee against a key
 release or scheduler pause after that decision.
 
@@ -120,7 +130,7 @@ name, `/proc/bus/input/devices` entry, stable udev path and measured timings:
   drop-in order a short tap cleanly powers off (`60-ceralive-power-key.conf`).
 - [ ] With service running, verify the inhibitor is present; tap shows status
   after the light hook is wired and never shuts down. No duplicate logind action.
-- [ ] Measure double-tap acceptance either side of 400 ms, with no client,
+- [ ] Measure double-tap acceptance either side of 130 and 350 ms, with no client,
   pending client, expired request, disconnect and concurrent clients. Only the
   current owner gets one confirmation; no pairing/reset occurs by itself.
 - [ ] Measure release at 0.5, 1, 2.9 s and continuous hold beyond 3 s, idle and

@@ -13,6 +13,12 @@ import time
 
 EVENT = struct.Struct('@llHHi')  # native Linux input_event (arm64 and amd64)
 BROKER = '/run/ceralive-power/request.sock'
+# A confirming double tap: the second press starts 0.13 to 0.35 s after the
+# first release. The lower bound keeps one press whose contact opens briefly
+# (seen once as 70 ms down, 115 ms up, 125 ms down on a ROCK 5B+) from reading
+# as two taps; deliberate fast double taps measured 139 to 181 ms apart. The
+# upper bound refuses two separate clicks (385 ms and more apart).
+TAP_GAP = (0.13, 0.35)
 
 
 class PowerRequestRefused(OSError):
@@ -110,7 +116,7 @@ class Gestures:
                 return
             self.light('status', 0)
             if self.request and self.request[2] <= pressed <= now < self.request[0]:
-                if self.tap is not None and 0 <= now - self.tap <= 0.4:
+                if self.tap is not None and TAP_GAP[0] <= pressed - self.tap <= TAP_GAP[1]:
                     self.expire(current_time())  # final decision after callbacks
                     if not self.request:
                         return

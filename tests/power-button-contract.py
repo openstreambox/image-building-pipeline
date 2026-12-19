@@ -193,8 +193,8 @@ class Gestures(unittest.TestCase):
         tap(11)
         tap(12)  # same read time, physically too far apart
         self.assertEqual(self.replies, [])
-        decoder.feed(b.EVENT.pack(12, 100000, 1, 116, 1), 15)
-        decoder.feed(b.EVENT.pack(12, 150000, 1, 116, 0), 15)
+        decoder.feed(b.EVENT.pack(12, 200000, 1, 116, 1), 15)
+        decoder.feed(b.EVENT.pack(12, 250000, 1, 116, 0), 15)
         self.assertEqual(self.replies, ['CONFIRMED'])
 
     def test_pre_admission_press(self):
@@ -210,22 +210,60 @@ class Gestures(unittest.TestCase):
         decoder = b.Input(self.g, event_clock=True)
         self.g.request_confirm(10, 1, self.replies.append)
         for at, usec, value in ((10, 100000, 1), (10, 150000, 0),
-                                (10, 200000, 1), (10, 250000, 0)):
+                                (10, 300000, 1), (10, 350000, 0)):
             decoder.feed(b.EVENT.pack(at, usec, 1, 116, value), 20)
         self.assertEqual(self.replies, ['TIMEOUT'])
 
     def test_final_confirmation_deadline(self):
         self.g.request_confirm(10, 1, self.replies.append)
         self.tap(10.1)
-        self.g.key(1, 10.2)
+        self.g.key(1, 10.3)
         # Delivery starts on time but the final status callback crosses expiry.
         self.g.light = lambda *args: None
         with patch.object(b.time, 'monotonic', side_effect=[10.9, 11]):
             kwargs = {}
             if 'current_time' in inspect.signature(self.g.key).parameters:
                 kwargs['current_time'] = b.time.monotonic
-            self.g.key(0, 10.25, **kwargs)
+            self.g.key(0, 10.35, **kwargs)
         self.assertEqual(self.replies, ['TIMEOUT'])
+
+    def replay(self, presses, start=10):
+        """Press and release times in seconds after start, under one open request."""
+        self.setUp()
+        self.g.request_confirm(start - .5, 60, self.replies.append)
+        for down, up in presses:
+            self.g.key(1, start + down)
+            self.g.key(0, start + up)
+        return self.replies
+
+    def test_double_tap_gap(self):
+        for gap, confirmed in ((.1, False), (.129, False), (.13, True), (.25, True),
+                               (.35, True), (.351, False), (.4, False)):
+            self.assertEqual(self.replay(((0, .1), (.1 + gap, .2 + gap))),
+                             ['CONFIRMED'] if confirmed else [], gap)
+        # A refused second press can still start a pair with the next one.
+        self.assertEqual(self.replay(((0, .1), (.15, .25), (.4, .5))), ['CONFIRMED'])
+        self.assertEqual(self.replay(((0, .1), (.5, .6), (.75, .85))), ['CONFIRMED'])
+
+    def test_recorded_traces(self):
+        """Power key edges recorded from the evdev node of two ROCK 5B+ boards."""
+        # Deliberate fast double taps: second press 139 to 181 ms after the release.
+        pairs = (((0, .125), (.306, .483)), ((0, .136), (.287, .451)),
+                 ((0, .162), (.323, .518)), ((0, .154), (.293, .448)),
+                 ((0, .105), (.269, .411)), ((0, .146), (.299, .387)),
+                 ((0, .080), (.230, .310)))
+        for pair in pairs:
+            self.assertEqual(self.replay(pair), ['CONFIRMED'], pair)
+        # One held press whose contact opened for 115 ms between two pieces,
+        # inside a round of separate single presses.
+        held_round = ((0, .028), (2.723, 2.793), (2.907, 3.032), (5.555, 5.909))
+        self.assertEqual(self.replay(held_round), [])
+        # Separate quick clicks, holds of about half a second, slow pairs.
+        clicks = ((0, .236), (.622, .922), (1.409, 1.685), (2.102, 2.442), (2.857, 3.228))
+        holds = ((0, .481), (.834, 1.349), (1.884, 2.451), (3.44, 3.795), (5.046, 5.349))
+        slow = ((0, .080), (1.080, 1.160))
+        for trace in (clicks, holds, slow):
+            self.assertEqual(self.replay(trace), [], trace)
 
 
 class Socket(unittest.TestCase):
@@ -397,7 +435,7 @@ class Socket(unittest.TestCase):
                 self.assertEqual(c.recv(100), b'READY\n')
                 self.assertEqual(connect(b'CONFIRM 1\n').recv(100), b'BUSY\n')
                 tap()
-                time.sleep(.06)
+                time.sleep(.2)
                 tap()
                 self.assertEqual(c.recv(100), b'CONFIRMED\n')
                 self.assertEqual(c.recv(100), b'')
