@@ -43,7 +43,30 @@ Two overlays exist, and both build from pinned source:
 
 ## 1. The variant model
 
-### Current pin — rtw89 flush_sta drop and mt76 USB transmit fixes on the Rock sink-first series
+### Current pin — revision 17+osb1 on the FUSB302 receive series (kernel-patches #35)
+
+`manifests/families/rk3588.yaml` pins `patches_commit`
+`e2393cb5c755c5ddd223e2a496a38e036c94f63d` from
+[openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches),
+package version `7.2.0-ceralive17+osb1`. The series is upstream kernel-patches
+#35 (`60101cd`: FUSB302 sink detection and receive backports, RK3588 Type-C
+lane refresh through idle suspend, 0052 to 0058) with the three fork patches of
+revision 16 on top, renumbered 0059 to 0061 with unchanged payloads: the mt76
+padding prerequisite, the mt76 USB transmit leak fix and the rtw89 flush_sta
+drop. The config is revision 16's with the family's excluded GPU, datacenter
+NIC and Intel IPU drivers off (see below).
+
+The `+osb1` suffix keeps fork revisions out of CeraLive's own revision
+numbers: dpkg orders `7.2.0-ceralive17 < 7.2.0-ceralive17+osb1 <
+7.2.0-ceralive18`, so a later upstream revision 17 cannot collide with these
+bytes, and the next upstream revision still upgrades it. The release, floor,
+receipt and on-device stage validators accept an optional `+osbN`.
+
+This revision is built and pinned
+(`manifests/kernel/pins/7.2.0-ceralive17+osb1.json`, written from a cold
+build and verified by a second cold build). It has not been booted on a board.
+
+### Previous pin — rtw89 flush_sta drop and mt76 USB transmit fixes on the Rock sink-first series
 
 `manifests/families/rk3588.yaml` pins `patches_commit`
 `2e321ba8e5f8e0c281296ae866da73d71e590039` from
@@ -496,8 +519,8 @@ The kernel epoch comes from the pinned kernel commit's **committer** time in
 the verified clone, before patches are applied, for image and kernel-only
 builds alike. It does not use image-repository HEAD or an ambient epoch override.
 Debian packaging timestamps, including its changelog, use that same pinned epoch.
-The fork candidate source pin is `7.2.0-ceralive17`, not built yet. It is revision 16
-with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
+The fork source pin is `7.2.0-ceralive17+osb1`, built and pinned. It is revision 16
+on the kernel-patches #35 series, with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
 and Intel IPU drivers disabled, as in CERALIVE revision 9. Every symbol from
 `HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment and independently
 forbidden by the production config gate. Revision 16 added the rtw89 flush_sta drop,
@@ -506,8 +529,8 @@ to revision 11, which added explicit rfkill requirements to the fork's revision 
 ramoops reservation) on top of revision 8, which added nftables reject for
 NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
 the kernel-patches PR #28 pin. Revision 10 was an unpublished candidate and is retired.
-Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 16 must never
-be reissued with changed bytes.
+Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 16 and
+`17+osb1` must never be reissued with changed bytes.
 
 The family fingerprint excludes DTB paths and local container image IDs, but
 includes Dockerfile bytes, base digest, sorted package/version/architecture
@@ -535,9 +558,9 @@ all-module compatibility allowlist.
 
 `tests/fixtures/kernel-firmware-v7.2.json` records real module metadata,
 built-in dependencies, and the pinned archive's file/link names and
-targets, not payload blobs. It is the archive of CERALIVE revision 9; recapture it
-from the first build of revision 17, which adds the fork's patches and drivers. The
-regression binds that provenance and the current source and patch pins. It also rejects
+targets, not payload blobs. It is captured from the pinned cold build of
+`7.2.0-ceralive17+osb1`. The regression binds that provenance to the current
+source, patch and version pins, so every new pin needs a new capture. It also rejects
 excluded module paths and any remaining `nvidia/` consumer. It reconstructs
 the namespace, checks the image-equivalent closure and removes required
 Bluetooth payloads to prove the gate still rejects them.
@@ -1028,8 +1051,8 @@ consume artifacts; they do not authorize publication or add a kernel workflow.
 See the [kernel release runbook](kernel-release.md) for the production source
 pin and signed APT availability requirements. Publication remains owner-gated.
 
-The fork candidate source pin is `7.2.0-ceralive17`, not built yet. It is revision 16
-with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
+The fork source pin is `7.2.0-ceralive17+osb1`, built and pinned. It is revision 16
+on the kernel-patches #35 series, with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
 and Intel IPU drivers disabled, as in CERALIVE revision 9. Every symbol from
 `HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment and independently
 forbidden by the production config gate. Revision 16 added the rtw89 flush_sta drop,

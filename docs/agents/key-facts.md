@@ -46,8 +46,8 @@ the shared non-cancelling `ceralive-kernel-floor` job group. Strict channel JSON
 is unchanged.
 See [kernel reuse](../kernel-build-from-source.md#released-kernel-reuse-exists)
 and [release admission](../RELEASE-PROCESS.md#signed-channel-publishing-ceraui-os-agent).
-The fork candidate source revision is `7.2.0-ceralive17`, not built yet: revision 16
-with the RK3588 family's excluded GPU, datacenter NIC and Intel IPU drivers disabled.
+The fork source revision is `7.2.0-ceralive17+osb1`, built and pinned: revision 16
+on the kernel-patches #35 Type-C series (fork patches renumbered 0059 to 0061), with the RK3588 family's excluded GPU, datacenter NIC and Intel IPU drivers disabled.
 Revision 16 added the rtw89 flush_sta drop, the mt76 USB transmit fixes, the MediaTek
 USB Wi-Fi drivers and the dummy driver to revision 11, which added explicit rfkill
 requirements to revision 9 (the ramoops reservation) on top of revision 8 (nftables

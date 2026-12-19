@@ -381,7 +381,18 @@
     "date": "2026-12-19T05:41:59Z",
     "pipeline_commit": "cc260a02eca9a56fe58b079bb607e51f6ea357ac"
   },
-  "reproduced": [],
+  "reproduced": [
+    {
+      "builder_image_id": "sha256:a99b12beb3f509a7cc110725f892a20510cb2dc505b9927cae96eef7127c7bac",
+      "cold": true,
+      "compiled": true,
+      "date": "2026-12-19T07:07:58Z",
+      "deb_sha256": "49d56d6f078b50a515432c5851d6dc0ae166d59aa6b4aa8226bd0422bd987f5f",
+      "pipeline_commit": "c99bd147fc920c11029bc749a21c5118f43f0e2a",
+      "result": "reproduced",
+      "tree": "clean"
+    }
+  ],
   "sha256": {
     "built-modules.txt": "36e5bca9bdadd72824c5f9105fb4c6b3963ede41984fd0c68d4f01cad665558d",
     "linux-image-7.2.0-ceralive-rk3588_7.2.0-ceralive17+osb1_arm64.deb": "49d56d6f078b50a515432c5851d6dc0ae166d59aa6b4aa8226bd0422bd987f5f",
