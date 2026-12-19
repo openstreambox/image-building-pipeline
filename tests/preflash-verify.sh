@@ -622,9 +622,13 @@ check_rootfs_populated() {
     artifacts_ok=0
   fi
   debugfs_dump_resolved "${tmp}" /etc/rauc/ceralive-keyring.pem "${embedded_keyring}" || artifacts_ok=0
-  kernel_magic="$(dd if="${kernel}" bs=1 skip=56 count=4 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
-  dtb_magic="$(dd if="${dtb}" bs=1 count=4 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
-  initrd_magic="$(dd if="${initrd}" bs=1 count=6 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
+  # A missing artifact leaves its magic empty and fails the checks below. Without
+  # `|| true` the failed dd ends the whole gate: lib/rauc-bundle-inspect.sh turns on
+  # errexit, so the gate would stop before reporting this FAIL and before the
+  # cleanup further down.
+  kernel_magic="$(dd if="${kernel}" bs=1 skip=56 count=4 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || true
+  dtb_magic="$(dd if="${dtb}" bs=1 count=4 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || true
+  initrd_magic="$(dd if="${initrd}" bs=1 count=6 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || true
   [[ -f "${kernel}" && "$(stat -c %s "${kernel}" 2>/dev/null || echo 0)" -ge 8388608 && "${kernel_magic}" == 41524d64 ]] || artifacts_ok=0
   [[ -f "${dtb}" && "$(stat -c %s "${dtb}" 2>/dev/null || echo 0)" -ge 4096 && "${dtb_magic}" == d00dfeed ]] \
     && fdtdump "${dtb}" >/dev/null 2>&1 || artifacts_ok=0
