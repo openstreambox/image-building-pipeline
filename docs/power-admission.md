@@ -167,7 +167,8 @@ agree:
   anything else is never dropped. A reader that tracks an id, like CeraUI, reads
   `requests[<id>]`, so newer requests can't hide its result.
 
-States: `admitted`, `waiting` (with what it waits for), `submitting`,
+States: `admitted`, `waiting` (with what it waits for and `waited`, the
+seconds since admission, written again every 5 s), `submitting`,
 `submitted`, `failed`, `uncertain`. A request that went ahead at the bound
 carries `went_ahead` (what it still waited for), `waited` (seconds) and a
 `detail` that says so in its `submitting` and `submitted` records. Brokers
@@ -318,7 +319,15 @@ minutes later. A protected writer is never cut by the drain, however long it is
 silent. Once the drain's fence is written it stays in place, so no new install
 starts; while it can't be written, a new install that starts anyway is a new
 writer with its own window. After 15 minutes the drain writes one wall message
-saying what it waits for and what happens next.
+naming the queued action (restart, power-off or halt, from systemd's job queue),
+what it waits for and what happens next.
+
+The broker and the drain read D-Bus properties (RAUC's `Operation` and
+`Progress`, logind's `PreparingForShutdown`) as `busctl --timeout=5 call …
+org.freedesktop.DBus.Properties Get`, not `busctl get-property`: on systemd 257
+get-property ignores `--timeout` and waits the 25 s D-Bus default, so a hung
+RAUC would stretch every drain round to about 50 s. A read of a hung daemon
+costs 5 s and counts as unreadable.
 
 **The backstop.** systemd's stock `poweroff`, `reboot` and `halt` targets force
 the action after 30 minutes (`JobTimeoutSec=30min`, `JobTimeoutAction=*-force`).

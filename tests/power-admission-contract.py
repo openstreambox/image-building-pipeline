@@ -33,6 +33,15 @@ broker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(broker)
 
 
+def property_get(argv):
+    """The property a `busctl call … Properties Get` with a 5 s timeout reads,
+    else None."""
+    head = ['busctl', '--system', '--timeout=5', 'call']
+    if argv[:4] == head and argv[6:9] == ['org.freedesktop.DBus.Properties', 'Get', 'ss'] and len(argv) == 11:
+        return argv[10]
+    return None
+
+
 class FakeSystem:
     """Answers the commands the broker and drain run."""
 
@@ -83,14 +92,19 @@ class FakeSystem:
     def __call__(self, argv, timeout):
         self.calls.append(argv)
         out = lambda code=0, stdout='', stderr='': subprocess.CompletedProcess(argv, code, stdout, stderr)
-        if argv[:1] == ['busctl'] and 'PreparingForShutdown' in argv:
-            return out(0, 'b true\n' if self.preparing else 'b false\n')
-        if argv[:1] == ['busctl'] and 'Progress' in argv:
-            if self.progress is None:
-                return out(1, '', 'Failed to get property Progress: Connection timed out\n')
-            return out(0, f'(isi) {self.progress} "Copying image to rootfs.1" 1\n')
         if argv[:1] == ['busctl'] and 'get-property' in argv:
-            return out(0, 's "installing"\n' if self.installing else 's "idle"\n')
+            # systemd 257's get-property ignores --timeout (a 25 s wait on a
+            # hung daemon): property reads are Properties.Get calls.
+            raise subprocess.TimeoutExpired(argv, timeout)
+        prop = property_get(argv)
+        if prop == 'PreparingForShutdown':
+            return out(0, 'v b true\n' if self.preparing else 'v b false\n')
+        if prop == 'Progress':
+            if self.progress is None:
+                return out(1, '', 'Call failed: Connection timed out\n')
+            return out(0, f'v (isi) {self.progress} "Copying image to rootfs.1" 1\n')
+        if prop == 'Operation':
+            return out(0, 'v s "installing"\n' if self.installing else 'v s "idle"\n')
         if argv[:2] == ['systemctl', 'list-jobs']:
             return out(0, ''.join(f'{i} {unit} start waiting\n' for i, unit in enumerate(self.jobs, 1)))
         if argv[:1] == ['busctl'] and 'GetConnectionUnixProcessID' in argv:
@@ -673,6 +687,25 @@ class AdmissionBound(Draining):
         request_id = self.broker.committed['id']
         self.wait_until_just_before_the_bound()
         self.assert_went_ahead(request_id, 'update lock', 'org.freedesktop.login1.Manager.RebootWithFlags', conn, got)
+
+    def test_waited_stays_current_while_waiting(self):
+        self.system.installing = True
+        conn, got = self.admit('ceralive-button.service')
+        self.addCleanup(conn.close)
+        request_id = self.broker.committed['id']
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.persisted(request_id)['waited'], 0)
+        start = self.clock[0]
+        for elapsed in (60, 300, self.BOUND - 1):
+            self.clock[0] = start + elapsed
+            self.pump(lambda: False, rounds=5)
+            record = self.persisted(request_id)
+            self.assertEqual((record['state'], record['waited']), ('waiting', elapsed))
+            self.assertEqual(json.loads(self.state_json())['waited'], elapsed)
+        lines = list(got)
+        self.pump(lambda: lines.extend(self.lines(conn)) or False, rounds=5)
+        self.assertEqual(sum(l.startswith('WAITING') for l in lines), 1, lines)
+        self.assertEqual(self.system.submissions(), [])
 
     def test_a_request_that_joins_later_shares_the_first_ones_bound(self):
         self.system.installing = True
@@ -1380,6 +1413,32 @@ class Drain(unittest.TestCase):
         walls = [argv for argv in system.calls if argv[0] == 'wall']
         self.assertEqual(len(walls), 1)
         self.assertIn('still waiting', walls[0][1])
+
+    def test_the_escalation_message_names_the_queued_action(self):
+        cases = {
+            'reboot.target': ('Restart is still waiting', 'the box restarts by force'),
+            'poweroff.target': ('Power-off is still waiting', 'the box powers off by force'),
+            'halt.target': ('Halt is still waiting', 'the box halts by force'),
+            None: ('Shutdown is still waiting', 'the box powers off or restarts by force'),
+        }
+        for target, (start, forced) in cases.items():
+            system = self.fake()
+            system.system_state = 'stopping'
+            system.units = ['ceralive-software-update.service']
+            system.jobs = ['shutdown.target'] + ([target] if target else [])
+            clock = [0]
+            def sleep(_):
+                clock[0] += 300
+                if clock[0] > 1200:
+                    system.units = []
+            with patch.object(broker, 'DPKG_LOCK', '/nonexistent/lock-frontend'), \
+                 patch.object(broker, 'FENCE_DIR', self.scratch_dir()), \
+                 patch.object(broker, 'ACTIVATION_LOCK', self.scratch_path()):
+                broker.drain(sleep=sleep, now=lambda: clock[0], runner=system)
+            walls = [argv[1] for argv in system.calls if argv[0] == 'wall']
+            self.assertEqual(len(walls), 1, (target, walls))
+            self.assertTrue(walls[0].startswith(start), (target, walls[0]))
+            self.assertIn(forced, walls[0], target)
 
     def test_a_retained_finished_unit_is_not_work(self):
         system = self.fake()
@@ -2284,8 +2343,8 @@ class RecheckFive(Harness):
     def test_an_unreadable_manager_state_is_not_quiet(self):
         def system(answer, code):
             def runner(argv, timeout):
-                if argv[:1] == ['busctl']:
-                    return subprocess.CompletedProcess(argv, 0, 'b false\n', '')
+                if property_get(argv) == 'PreparingForShutdown':
+                    return subprocess.CompletedProcess(argv, 0, 'v b false\n', '')
                 if argv[:2] == ['systemctl', 'list-jobs']:
                     return subprocess.CompletedProcess(argv, 0, '', '')
                 return subprocess.CompletedProcess(argv, code, answer, 'Failed to connect to bus\n' if not answer else '')

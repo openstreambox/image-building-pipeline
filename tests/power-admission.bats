@@ -118,14 +118,17 @@ PY
 
 @test "power admission: the broker never runs systemctl power verbs or starts a target" {
   local b="$P/ceralive-power-broker.py"
-  ! grep -Eq "'(poweroff|reboot|halt)\.target'|'systemctl', *'(poweroff|reboot|halt)'|replace-irreversibly" "$b"
+  # Target names may be read (the job queue); none is started or isolated.
+  run grep -Eq "'(start|isolate)',[^]]*\.target'|'systemctl', *'(poweroff|reboot|halt|kexec)'|replace-irreversibly" "$b"
+  [ "$status" -eq 1 ]
   grep -Fq "'PowerOffWithFlags'" "$b"
   grep -Fq "'RebootWithFlags'" "$b"
 }
 
 @test "power admission: operators are a group; the remote layer adds its user without creating accounts elsewhere" {
   grep -qx 'g ceralive-power -' "$P/ceralive-power.sysusers.conf"
-  ! grep -q '^m ' "$P/ceralive-power.sysusers.conf"
+  run grep -q '^m ' "$P/ceralive-power.sysusers.conf"
+  [ "$status" -eq 1 ]
   grep -qx 'm ceralive-tailscale ceralive-power' "$ROOT/mkosi/runtime/remote-access/ceralive-tailscale.sysusers.conf"
   grep -q 'usermod -aG ceralive-power ceralive' "$ROOT/mkosi/customize/postinst.d/services.sh"
 }
@@ -214,4 +217,43 @@ PY
   for f in $installers; do
     grep -Eq 'install .*ceralive-pre-install' "$f" || { echo "pre-install handler not installed by $f"; return 1; }
   done
+}
+
+@test "power admission: a hung D-Bus daemon costs a property read 5 s, not get-property's 25 s" {
+  # systemd 257's `busctl get-property` ignores --timeout and waits the 25 s
+  # D-Bus default; `busctl call` ends at its --timeout. This busctl behaves so
+  # for RAUC and logind both hung, and logs every call.
+  bin="$BATS_TEST_TMPDIR/bin"; mkdir -p "$bin"
+  cat >"$bin/busctl" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"${BUSCTL_LOG:?}"
+for arg; do [ "$arg" = get-property ] && exec sleep 25; done
+for arg; do case "$arg" in --timeout=*) timeout="${arg#--timeout=}" ;; esac; done
+sleep "${timeout:-25}"
+echo 'Call failed: Connection timed out' >&2
+exit 1
+SH
+  printf '#!/bin/sh\necho running\n' >"$bin/systemctl"
+  chmod +x "$bin/busctl" "$bin/systemctl"
+  run env PATH="$bin:$PATH" BUSCTL_LOG="$BATS_TEST_TMPDIR/calls" CERALIVE_POWER_RUN_DIR="$BATS_TEST_TMPDIR/run" \
+    python3 -I - "$P/ceralive-power-broker.py" <<'PY'
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location('broker', sys.argv[1])
+broker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(broker)
+for name, read, unreadable in (('operation', broker.rauc_operation_busy, True),
+                               ('progress', broker.rauc_progress, None),
+                               ('logind', broker.shutdown_in_flight, ['(logind state unreadable)'])):
+    started = time.monotonic()
+    value = read()
+    took = time.monotonic() - started
+    print(f'{name} {took:.1f} s {value!r}')
+    assert value == unreadable, (name, value)
+    assert took < 8, (name, took)
+PY
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- ' call de.pengutronix.rauc / org.freedesktop.DBus.Properties Get ss de.pengutronix.rauc.Installer ' "$BATS_TEST_TMPDIR/calls")" -eq 2 ]
+  grep -q -- '--timeout=5 call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.DBus.Properties Get ss org.freedesktop.login1.Manager PreparingForShutdown$' "$BATS_TEST_TMPDIR/calls"
+  ! grep -q get-property "$BATS_TEST_TMPDIR/calls"
 }

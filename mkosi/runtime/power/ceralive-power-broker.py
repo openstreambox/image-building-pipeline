@@ -112,6 +112,9 @@ WRITER_UNIT_PATTERNS = ('ceralive-kernel-stage-*.service', 'ceralive-rauc-arm@*.
 # The shutdown drain warns once after this long (a wall message naming what it
 # waits for).
 ESCALATE_S = 900
+# A waiting request's record is written again this often, so its `waited`
+# (seconds since admission) stays current for a reader of state.json.
+WAITED_REFRESH_S = 5
 # A deliberate request still waiting this long after its admission goes on to
 # logind anyway (docs/power-admission.md, "How long a deliberate request
 # waits"). Its writers are then the shutdown drain's: ceralive-write-drain.service
@@ -197,12 +200,24 @@ def run(argv, timeout):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 
 
+def dbus_property(service, path, interface, name, runner=run):
+    """One D-Bus property, read as a Properties.Get call: systemd 257's
+    `busctl get-property` ignores --timeout and waits the 25 s D-Bus default,
+    a `busctl call` ends at it. The call prints the variant (`v s "idle"`); the
+    result's stdout is the value as get-property prints it (`s "idle"`), and
+    empty when the answer isn't a variant."""
+    out = runner(['busctl', '--system', '--timeout=5', 'call', service, path,
+                  'org.freedesktop.DBus.Properties', 'Get', 'ss', interface, name], 10)
+    fields = out.stdout.split(None, 1)
+    value = fields[1] if out.returncode == 0 and len(fields) == 2 and fields[0] == 'v' else ''
+    return subprocess.CompletedProcess(out.args, out.returncode, value, out.stderr)
+
+
 def rauc_operation_busy(runner=run):
     """RAUC's own answer. An unreadable answer counts as busy; only a missing
     service counts as idle."""
     try:
-        out = runner(['busctl', '--system', '--timeout=5', 'get-property', 'de.pengutronix.rauc',
-                      '/', 'de.pengutronix.rauc.Installer', 'Operation'], 10)
+        out = dbus_property('de.pengutronix.rauc', '/', 'de.pengutronix.rauc.Installer', 'Operation', runner)
     except (OSError, subprocess.SubprocessError):
         return True
     if out.returncode == 0:
@@ -455,8 +470,8 @@ def shutdown_in_flight(runner=run):
     explicit recovery, never clears anything by itself."""
     seen = []
     try:
-        out = runner(['busctl', '--system', '--timeout=5', 'get-property', 'org.freedesktop.login1',
-                      '/org/freedesktop/login1', 'org.freedesktop.login1.Manager', 'PreparingForShutdown'], 10)
+        out = dbus_property('org.freedesktop.login1', '/org/freedesktop/login1',
+                            'org.freedesktop.login1.Manager', 'PreparingForShutdown', runner)
         if out.returncode != 0 or out.stdout.split() != ['b', 'false']:
             seen.append('logind preparing for shutdown' if out.stdout.split() == ['b', 'true']
                         else '(logind state unreadable)')
@@ -679,8 +694,7 @@ def io_bytes(io_stat):
 def rauc_progress(runner=run):
     """RAUC's Installer.Progress as it prints, or None when unreadable."""
     try:
-        out = runner(['busctl', '--system', '--timeout=5', 'get-property', 'de.pengutronix.rauc',
-                      '/', 'de.pengutronix.rauc.Installer', 'Progress'], 10)
+        out = dbus_property('de.pengutronix.rauc', '/', 'de.pengutronix.rauc.Installer', 'Progress', runner)
     except (OSError, subprocess.SubprocessError):
         return None
     text = out.stdout.strip()
@@ -785,6 +799,23 @@ def wall(runner, message):
         pass
 
 
+def shutdown_action(runner=run):
+    """What the queued shutdown does, from systemd's job queue, as the drain's
+    messages name it: ('Restart', 'restarts'), ('Power-off', 'powers off'),
+    ('Halt', 'halts'), or a neutral pair when no target job can be read."""
+    try:
+        out = runner(['systemctl', 'list-jobs', '--no-legend', '--plain'], 10)
+        queued = {fields[1] for fields in (line.split() for line in out.stdout.splitlines()) if len(fields) > 1}
+    except (OSError, subprocess.SubprocessError):
+        queued = set()
+    for targets, action in ((('reboot.target', 'kexec.target', 'soft-reboot.target'), ('Restart', 'restarts')),
+                            (('poweroff.target',), ('Power-off', 'powers off')),
+                            (('halt.target',), ('Halt', 'halts'))):
+        if queued.intersection(targets):
+            return action
+    return ('Shutdown', 'powers off or restarts')
+
+
 def drain(sleep=time.sleep, now=time.monotonic, runner=run):
     """ExecStop of ceralive-write-drain.service: wait for running writes while
     the system is shutting down. Only a state that says the system is up counts
@@ -853,12 +884,12 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             log('A write started, or dpkg\'s lock could not be taken, while the drain was about to let go; it waits.')
         if waited >= ESCALATE_S and not escalated:
             escalated = True
-            wall(runner, 'Power-off is still waiting for a system write (' + ', '.join(busy) + '). '
+            action, forced = shutdown_action(runner)
+            wall(runner, f'{action} is still waiting for a system write ({", ".join(busy)}). '
                  'It continues when the write finishes. An OS install or slot sync that stops making '
                  'progress is stopped after 10 minutes; a package install on the running system is '
-                 'never stopped early. At the latest 2 hours after the shutdown started the box powers '
-                 'off or restarts by force. Holding the power button for about 10 s cuts power and may damage '
-                 'the update.')
+                 f'never stopped early. At the latest 2 hours after the shutdown started the box {forced} '
+                 'by force. Holding the power button for about 10 s cuts power and may damage the update.')
         sleep(1)
 
 
@@ -1233,6 +1264,12 @@ class Committer(threading.Thread):
                 if waited < bound:
                     if c.get('detail') != detail:
                         broker.publish('waiting', detail=detail, waited=int(waited))
+                        c['refreshed'] = waited
+                    elif waited - c.get('refreshed', waited) >= WAITED_REFRESH_S:
+                        # The same wait, recorded again so `waited` stays current
+                        # for a reader; clients were told WAITING already.
+                        broker.publish('waiting', notify=False, quiet=True, detail=detail, waited=int(waited))
+                        c['refreshed'] = waited
                     c['detail'] = detail
                     return False
                 # The bound: go on to logind anyway. The shutdown drain waits
@@ -1370,7 +1407,7 @@ class Broker:
         self.committer.release()
 
     # state published for CeraUI, the button light and operators
-    def publish(self, state, request=None, notify=True, replace_unreadable=False, **extra):
+    def publish(self, state, request=None, notify=True, replace_unreadable=False, quiet=False, **extra):
         """The one writer of the broker's record (call with the lock held): the
         new state of `request` (default: the committed one) becomes the latest
         and its entry under "requests", in one atomic replacement of
@@ -1398,7 +1435,8 @@ class Broker:
         self.records = records
         if notify:
             self.notify(state, extra.get('detail'))
-        log(f'state {record}')
+        if not quiet:
+            log(f'state {record}')
         return True
 
     def notify(self, state, detail=None):
