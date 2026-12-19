@@ -55,7 +55,7 @@ regs() {
   [[ "$output" == *'on_source=0x22 cause=unknown off_source=0x05 sys_cfg3=0x9f rst_fun=2:reset-notify'* ]]
   regs spi2.0 C0 1A 00
   run bash "$WITNESS"
-  [[ "$output" == *'on_source=0x1a cause=unknown'*'sys_cfg3=0xc0 rst_fun=3:reserved'* ]]
+  [[ "$output" == *'on_source=0x1a cause=unknown'*'sys_cfg3=0xc0 rst_fun=3:reset-notify'* ]]
   [ "$(wc -l < "$LOG")" = 3 ]
 }
 
@@ -85,8 +85,20 @@ regs() {
   mkdir -p "$T/regmap/spi2.0"
   printf '72: 00\n74: XX\n75: 00\n' > "$T/regmap/spi2.0/registers"
   run bash "$WITNESS"
-  [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0xXX cause=unknown'* ]]
+  [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0xXX cause=unknown off_source=0x00 sys_cfg3=0x00 rst_fun=0:restart-pmu'* ]]
   [ "$(wc -l < "$LOG")" = 2 ]
+}
+
+@test "a failed OFF_SOURCE or SYS_CFG3 read marks the sample unreadable and keeps the rest" {
+  pmic spi2.0 master
+  mkdir -p "$T/regmap/spi2.0"
+  printf '72: 00\n74: 10\n75: XX\n' > "$T/regmap/spi2.0/registers"
+  run bash "$WITNESS"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0x10 cause=warm-reset off_source=0xXX sys_cfg3=0x00 rst_fun=0:restart-pmu'* ]]
+  printf '72: XX\n74: 40\n75: 00\n' > "$T/regmap/spi2.0/registers"
+  run bash "$WITNESS"
+  [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0x40 cause=power-on off_source=0x00 sys_cfg3=0xXX rst_fun=unknown'* ]]
 }
 
 @test "nothing is written when /data is not mounted" {
@@ -110,6 +122,21 @@ regs() {
   [ "$output" = 0 ]
   [ "$(head -n 1 "$LOG" | grep -o 'boot_id=[^ ]*')" = boot_id=boot-006 ]
   [ "$(tail -n 1 "$LOG" | grep -o 'boot_id=[^ ]*')" = boot_id=boot-105 ]
+  [ ! -e "$LOG.tmp" ]
+}
+
+@test "a failed copy of the history keeps the old log" {
+  pmic spi2.0 master
+  regs spi2.0 00 10 00
+  mkdir -p "${LOG%/*}"
+  printf 'earlier boot 1\nearlier boot 2\n' > "$LOG"
+  cp "$LOG" "$T/before"
+  printf '#!/bin/sh\nexit 1\n' > "$T/bin/tail"
+  chmod +x "$T/bin/tail"
+  run bash "$WITNESS"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'on_source=0x10'* && "$output" == *'cannot write'* ]]
+  cmp "$T/before" "$LOG"
   [ ! -e "$LOG.tmp" ]
 }
 

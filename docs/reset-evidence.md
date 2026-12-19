@@ -106,12 +106,17 @@ today. If it changes, qualify the warm-reset value again before relying on it.
 
 ## Qualification still required
 
-Nothing in the shipped kernel, U-Boot or TF-A sets the RK806 reset function, so
-it is most likely the chip default, 0 (still to be read on a board). Then a warm
-reset makes the PMIC cycle all rails, so DRAM, and the ramoops region with it,
-is lost whatever its address. The device tree property
-`rockchip,reset-mode` on the RK806 node selects a mode that keeps the rails up;
-it needs its own kernel package revision and bench qualification.
+No writer of the RK806 reset function was found in the shipped kernel, U-Boot
+or TF-A sources, so the leading hypothesis is the chip default, 0. `SYS_CFG3`
+has not been read on a board yet, and the closed DDR loader and rail continuity
+across a warm reset are unverified. `ON_SOURCE` 0x10 records a restart through
+the PMIC reset input. With mode 0 the PMIC cycles all rails, so DRAM, and the
+ramoops region with it, is lost whatever its address. The device tree property
+`rockchip,reset-mode` on the RK806 node selects mode 1, which resets the
+power-off registers and keeps the rails up, or mode 2, which adds a 5 ms
+`RESETB` pulse. The kernel writes it at every probe, so a reset that restores
+the default is corrected on the next boot, not before it. It needs its own
+kernel package revision and bench qualification.
 
 The proposed address is below 512 MiB, but it needs measured checks of the
 firmware reservations, full loader relocation/load ranges, DT and `/proc/iomem`

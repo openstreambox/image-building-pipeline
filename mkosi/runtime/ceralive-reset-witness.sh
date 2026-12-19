@@ -76,7 +76,7 @@ decode_rst_fun() {
     0) printf '0:restart-pmu\n' ;;
     1) printf '1:reset-registers\n' ;;
     2) printf '2:reset-notify\n' ;;
-    *) printf '3:reserved\n' ;;
+    *) printf '3:reset-notify\n' ;; # the datasheet gives 1x for reset-notify
   esac
 }
 
@@ -103,7 +103,9 @@ if dump="$(cat "$regs" 2>/dev/null)" && [[ -n "$dump" ]]; then
   on="$(reg_value $((0x74)) <<<"$dump")"
   off="$(reg_value $((0x75)) <<<"$dump")"
   cfg3="$(reg_value $((0x72)) <<<"$dump")"
-  [[ "$on" != XX ]] || status=unreadable
+  # regmap reports a failed read per register; any XX makes the sample
+  # incomplete, but the fields that did read are still logged.
+  [[ "$on" != XX && "$off" != XX && "$cfg3" != XX ]] || status=unreadable
 else
   status=unavailable on=XX off=XX cfg3=XX
 fi
@@ -116,9 +118,20 @@ if ! mountpoint -q "$data"; then
   echo "reset witness: $data is not mounted, journal only"
   exit 0
 fi
-if ! mkdir -p "${log%/*}" ||
-  ! { tail -n $((keep - 1)) "$log" 2>/dev/null; printf '%s\n' "$line"; } >"$log.tmp" ||
-  ! mv -f "$log.tmp" "$log"; then
+# Replace the log only once the kept history has been copied in full: a failed
+# read of an existing log must not shrink it to this one boot. A missing log is
+# the first boot and starts empty.
+write_log() {
+  mkdir -p "${log%/*}" || return 1
+  {
+    if [[ -e "$log" ]]; then
+      tail -n $((keep - 1)) -- "$log" || return 1
+    fi
+    printf '%s\n' "$line"
+  } >"$log.tmp" || return 1
+  mv -f "$log.tmp" "$log"
+}
+if ! write_log; then
   rm -f "$log.tmp"
   echo "reset witness: cannot write $log" >&2
 fi
