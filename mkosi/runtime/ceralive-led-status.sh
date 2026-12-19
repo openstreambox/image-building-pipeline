@@ -236,7 +236,8 @@ if [[ ${1:-} == attention ]]; then
     exit 0
   fi
   case "$mode" in info) on=200; off=4800 ;; warn) on=500; off=4500 ;;
-    critical) on=500; off=500 ;; fatal) on=1000; off=3000 ;; *) exit 64 ;; esac
+    critical) on=500; off=500 ;; fatal) on=1000; off=3000 ;;
+    request) on=100; off=100 ;; *) exit 64 ;; esac
   find_candidate_leds || exit 0
   led=${CANDIDATE_LEDS[0]}
   if [[ -r $attention_state ]]; then

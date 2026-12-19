@@ -16,9 +16,23 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_double_tap_gap Gestures.test_gap_bounds_in_event_time Gestures.test_recorded_traces
   [ "$status" -eq 0 ]
 }
-@test "power button: release cancels and only full hold shuts down while live" {
-  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_holds Gestures.test_releasable_inhibitor_child
+@test "power button: a full hold powers off on its release, never while the key is down" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_holds Gestures.test_releasable_inhibitor_child Gestures.test_hold_needs_its_release
   [ "$status" -eq 0 ]
+}
+@test "power button: a lost release cannot power off (recorded traces, PMIC fall counter)" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_hold_refused_after_a_second_pmic_fall Replays.test_lost_release_replay Replays.test_pmic_falls_parser
+  [ "$status" -eq 0 ]
+}
+@test "power button: unconfirmed requests cool down (recorded request loop)" {
+  run python3 "$ROOT/tests/power-button-contract.py" Replays.test_takeover_loop_cooldown
+  [ "$status" -eq 0 ]
+}
+@test "power button: a pending request is an attention condition with its own LED pattern" {
+  run python3 "$ROOT/tests/power-button-contract.py" Replays.test_request_indication
+  [ "$status" -eq 0 ]
+  grep -q 'ReadWritePaths=-/run/ceralive/attention' "$ROOT/mkosi/runtime/power-button/ceralive-button.service"
+  grep -q '^After=.*ceralive-attention.service' "$ROOT/mkosi/runtime/power-button/ceralive-button.service"
 }
 @test "power button: fake evdev handles partial records, repeats and loss" {
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_decoder

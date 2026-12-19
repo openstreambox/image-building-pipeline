@@ -2,6 +2,7 @@
 """Power-key gestures and a root-only, connection-scoped confirmation socket."""
 import fcntl
 import glob
+import json
 import logging
 import os
 import selectors
@@ -13,6 +14,9 @@ import time
 
 EVENT = struct.Struct('@llHHi')  # native Linux input_event (arm64 and amd64)
 BROKER = '/run/ceralive-power/request.sock'
+# A pending request is published as a shared attention condition; its LED hint
+# makes the attention consumer blink the indicator fast until the request ends.
+ATTENTION = '/run/ceralive/attention/power-button-request.json'
 # A confirming double tap: the second press starts 0.13 to 0.35 s after the
 # first release. The lower bound keeps one press whose contact opens briefly
 # (seen once as 70 ms down, 115 ms up, 125 ms down on a ROCK 5B+) from reading
@@ -20,6 +24,22 @@ BROKER = '/run/ceralive-power/request.sock'
 # upper bound refuses two separate clicks (385 ms and more apart). Whole
 # microseconds, as evdev stamps them, so float error cannot move the bounds.
 TAP_GAP_US = (130_000, 350_000)
+# A power-off hold is armed after HOLD_S of continuous key-down and requested
+# when the key is released, at most HOLD_MAX_S after the press. Firing while the
+# key is still down cannot be made safe: evdev and EVIOCGKEY report the input
+# core's state, so a release the PMIC never latched looks exactly like a hold.
+# Waiting for the release, and checking that the PMIC raised no further fall
+# interrupt during the hold, refuses a key left "down" by a lost release.
+HOLD_S = 3
+HOLD_MAX_S = 10
+PMIC_FALL_IRQ = 'rk805_pwrkey_fall'
+# Every request that ends unconfirmed (timeout, disconnect, input failure)
+# closes the slot for twice as long as the last one, starting from the time it
+# was open: a requester that re-asks in a loop keeps a request open at most half
+# of the time, then less, waiting for a stray or split press. A confirmation, or
+# COOLDOWN_MAX_S of quiet after the last cooldown, clears the count.
+COOLDOWN_MIN_S = 5
+COOLDOWN_MAX_S = 300
 
 
 class PowerRequestRefused(OSError):
@@ -48,68 +68,168 @@ def request_poweroff(path=BROKER, timeout=5):
         raise PowerRequestRefused(word or 'no answer from the power broker')
 
 
+def pmic_falls(path='/proc/interrupts', name=PMIC_FALL_IRQ):
+    """Power-key fall interrupts the PMIC raised so far, or None if unknown.
+
+    The input core drops a press that arrives while it still holds the key
+    down, so evdev cannot show it; the interrupt counter still does."""
+    try:
+        with open(path, encoding='ascii', errors='replace') as source:
+            cpus = len(source.readline().split())
+            found = [line.split() for line in source if line.split()[-1:] == [name]]
+    except OSError:
+        return None
+    if len(found) != 1 or cpus < 1:
+        return None
+    try:
+        return sum(int(count) for count in found[0][1:1 + cpus])
+    except ValueError:
+        return None
+
+
+def indicate_request(pending, ttl, path=ATTENTION, clock=time.time):
+    """Show or clear the pending-request condition; never block the daemon."""
+    try:
+        if not pending:
+            os.unlink(path)
+            return
+        condition = {
+            'id': 'power-button-request', 'severity': 'warn', 'led': 'request',
+            'line': 'A device is waiting for approval on the power button.',
+            'detail': ('A device asked for access to this box. Approval needs a double tap '
+                       'on the power button. The request ends by itself if nobody approves it.'),
+            'fix': ('To approve, double-tap the power button. If you did not expect this, '
+                    'leave the button alone and the request expires.'),
+            # Margin for the attention loop; removal clears it first.
+            'expires': int(clock() + ttl + 5),
+        }
+        temp = os.path.join(os.path.dirname(path), '.power-button-request.tmp')
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        try:
+            os.fchmod(fd, 0o644)
+            os.write(fd, json.dumps(condition).encode())
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except FileNotFoundError:
+        pass  # no attention consumer on this image, or nothing to clear
+    except OSError:
+        logging.warning('Could not update the pending-request indicator', exc_info=True)
+
+
 class Gestures:
-    def __init__(self, light, poweroff):
-        self.light, self.poweroff = light, poweroff
+    def __init__(self, light, poweroff, falls=lambda: None, indicate=lambda pending, ttl: None):
+        self.light, self.poweroff, self.falls = light, poweroff, falls
+        self.indicate = indicate
         self.down = self.tap = self.observed_down = None
-        self.fired = False
+        self.spent = self.armed = False  # spent: this press can no longer act
+        self.press_falls = None
         self.request = None
+        self.strikes = 0
+        self.cooldown_until = None
         self.live = False
 
     def cancel(self):
         self.down = self.tap = self.observed_down = None
-        self.fired = False
+        self.spent = self.armed = False
         self.light('cancel', 0)
 
+    def cooling(self, now):
+        if self.cooldown_until is None:
+            return False
+        if now < self.cooldown_until:
+            return True
+        if now >= self.cooldown_until + COOLDOWN_MAX_S:
+            self.strikes, self.cooldown_until = 0, None
+        return False
+
     def request_confirm(self, now, ttl, reply):
-        if self.request:
+        if self.request or self.cooling(now):
             return False
         self.tap = None  # never carry a tap across request ownership
         self.request = (now + ttl, reply, now)
+        self.indicate(True, ttl)
         return True
 
-    def drop_request(self):
+    def end_request(self, now, confirmed=False):
+        if not self.request:
+            return
+        opened = self.request[2]
         self.request = None
         self.tap = None
+        self.indicate(False, 0)
+        if confirmed:
+            self.strikes, self.cooldown_until = 0, None
+            return
+        self.strikes = min(self.strikes + 1, 16)
+        pause = max(now - opened, COOLDOWN_MIN_S) * 2 ** (self.strikes - 1)
+        self.cooldown_until = now + min(COOLDOWN_MAX_S, pause)
 
     def expire(self, now):
         if self.request and now >= self.request[0]:
             reply = self.request[1]
-            self.drop_request()
+            self.end_request(now)
             reply('TIMEOUT')
 
     def tick(self, now, authorize=lambda: True):
         self.expire(now)
-        if self.down is not None and not self.fired:
-            elapsed = now - self.observed_down
-            self.light('countdown', max(0, 3 - elapsed))
-            pressed = self.down
-            if elapsed >= 3 and authorize() and self.down == pressed and self.down is not None:
-                self.fired = True
-                self.tap = None
-                try:
-                    self.poweroff()
-                except (OSError, subprocess.SubprocessError):
-                    # Stay up: a refused or unanswered request is reported, the
-                    # next full hold asks again, and a crash would only leave
-                    # the key without its handler during the restart.
-                    logging.exception('Power-off request failed')
-                    self.light('failed', 0)
-                    return
-                self.light('shutdown', 0)
+        if self.down is None or self.spent:
+            return
+        elapsed = now - self.observed_down
+        if elapsed >= HOLD_MAX_S:
+            # Longer than any hold: most likely a release that never arrived.
+            # This press is finished; its eventual release does nothing.
+            self.spent, self.armed, self.tap = True, False, None
+            logging.warning('Power key down for %d s without a release; hold ignored', HOLD_MAX_S)
+            self.light('cancel', 0)
+            return
+        if self.armed:
+            return
+        self.light('countdown', max(0, HOLD_S - elapsed))
+        pressed = self.down
+        if elapsed >= HOLD_S and authorize() and self.down == pressed and self.down is not None:
+            self.armed = True
+            self.tap = None
+            self.light('release', 0)
+
+    def release_hold(self, duration):
+        falls = self.falls()
+        if (not HOLD_S <= duration < HOLD_MAX_S or falls is None
+                or self.press_falls is None or falls != self.press_falls):
+            # A second fall interrupt means the key was released and pressed
+            # again during this "hold": the release was lost, not held.
+            logging.warning('Power-off hold refused: %.3f s, PMIC falls %s then %s',
+                            duration, self.press_falls, falls)
+            self.light('cancel', 0)
+            return
+        try:
+            self.poweroff()
+        except (OSError, subprocess.SubprocessError):
+            # Stay up: a refused or unanswered request is reported, the next
+            # full hold asks again, and a crash would only leave the key
+            # without its handler during the restart.
+            logging.exception('Power-off request failed')
+            self.light('failed', 0)
+            return
+        self.light('shutdown', 0)
 
     def key(self, value, now, current_time=None):
         current_time = current_time or (lambda: now)
         self.expire(current_time())
         if value == 1 and self.down is None:
-            self.down, self.fired = now, False
+            self.down, self.spent, self.armed = now, False, False
+            self.press_falls = self.falls()
             self.observed_down = max(now, current_time())
-            self.light('countdown', 3)
+            self.light('countdown', HOLD_S)
         elif value == 0 and self.down is not None:
             pressed = self.down
             duration = now - pressed
             self.down = None
-            if self.fired:
+            if self.spent:
+                return
+            if self.armed:
+                self.armed = False
+                self.release_hold(duration)
                 return
             if duration < 0 or duration >= 0.5:
                 self.tap = None
@@ -123,7 +243,7 @@ class Gestures:
                     if not self.request:
                         return
                     reply = self.request[1]
-                    self.drop_request()  # consume before delivering
+                    self.end_request(current_time(), confirmed=True)  # consume first
                     reply('CONFIRMED')
                     return
                 self.tap = now
@@ -178,8 +298,9 @@ def power_key_down(fd):
 
 
 def serve(device, path, light, poweroff, configure_input=monotonic_input,
-          key_state=power_key_down, release_ownership=lambda: None):
-    g = Gestures(light, poweroff)
+          key_state=power_key_down, release_ownership=lambda: None, falls=pmic_falls,
+          indicate=lambda pending, ttl: None):
+    g = Gestures(light, poweroff, falls, indicate)
     decoder = Input(g, event_clock=True)
     sel = selectors.DefaultSelector()
     # No EVIOCGRAB: logind must still receive events for its fallback policy.
@@ -200,7 +321,7 @@ def serve(device, path, light, poweroff, configure_input=monotonic_input,
     def close(client):
         nonlocal owner
         if client is owner:
-            g.drop_request()
+            g.end_request(time.monotonic())
             owner = None
         sel.unregister(client)
         clients.pop(client)
@@ -367,10 +488,12 @@ def main():
     parser.add_argument('--device', help='explicit evdev path; otherwise discover RK80x')
     args = parser.parse_args()
     device = args.device or discover()
+    indicate_request(False, 0)  # a condition left by a crashed daemon
     ownership = PowerKeyOwnership()
     try:
         serve(device, '/run/ceralive-button/control.sock', light_stub,
-              request_poweroff, release_ownership=ownership.release)
+              request_poweroff, release_ownership=ownership.release,
+              indicate=indicate_request)
     finally:
         ownership.release()
 

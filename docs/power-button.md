@@ -7,11 +7,11 @@ KEY_POWER (116) without grabbing the input device. It offers:
 | --- | --- |
 | Tap under 500 ms | Status hook only |
 | Two taps, the second pressed 130 to 350 ms after the first release | One confirmation, only for an active request |
-| Continuous hold for 3 s | Power-off through the power admission broker (`power-admission.md`): passes CeraUI's stream lock, waits for a running update; release before the deadline cancels. A refused or unanswered request is logged and shown as `failed`; the daemon keeps running and the next hold asks again |
+| Continuous hold for 3 s, then release before 10 s | Power-off on the release, through the power admission broker (`power-admission.md`): passes CeraUI's stream lock, waits for a running update; release before 3 s cancels, and a key still down at 10 s is ignored until released. A refused or unanswered request is logged and shown as `failed`; the daemon keeps running and the next hold asks again |
 | Hardware hold around 10 s | Existing PMIC behaviour; no registers or firmware changed |
 
 While the daemon owns the key there is **no shorter shutdown path**, including
-when live. The same full three-second hold is required in both states (once it
+when live. The same full three-second hold, ended by its release, is required in both states (once it
 has handed the key back, logind's fallback below applies). Repeat events do not extend a
 hold. Lost events cancel it and require release before rearming. Unplugging the
 input device fails the service, so systemd retries discovery. The timer uses a
@@ -33,6 +33,40 @@ measured 139 to 181 ms from release to press; separate single clicks were 385 ms
 or more apart. The margins are small, so timing alone does not prove intent:
 treat the double tap as presence on the box, not as the only check on a handover.
 `test_recorded_traces` replays these recorded edges.
+
+### A lost release never powers the box off
+
+The power-off fires on the hold's release, not while the key is down. The
+RK806 reports each edge of the key as its own interrupt (`rk805_pwrkey_fall`,
+`rk805_pwrkey_rise`). On a marginal switch an edge can be missed before it
+reaches the PMIC: one recorded round of about 15 clicks produced 8 falls and
+10 rises. When a release is missed, the input core still thinks the key is
+down, drops the next press as a repeat of that state, and EVIOCGKEY agrees.
+Nothing in evdev tells such a key apart from a real hold, so a power-off fired
+after 3 s of "down" would take the box off during an ordinary later click.
+
+The daemon therefore arms after 3 s (light event `release`) and requests the
+power-off only when all of these hold at the release:
+
+- the press lasted at least 3 s and less than 10 s (`HOLD_MAX_S`). A key down
+  for 10 s is almost certainly a lost release; that press is spent and its
+  eventual release does nothing;
+- the PMIC's fall interrupt count in `/proc/interrupts` is unchanged since the
+  press. A missed release followed by another press shows up there as a
+  second fall even though the input core dropped the event. An unreadable or
+  ambiguous count refuses the hold.
+
+`Replays.test_lost_release_replay` replays both recorded boards with each
+release, and each pair of consecutive releases, removed. Before this change 5
+of 23 single-loss variants of one board and 5 of 8 of the other powered off;
+none do now. Without the interrupt count, 3 and 0 of them still would.
+
+Costs: the gesture is "hold 3 s, then let go", and a long hold whose own
+release is lost has to be repeated. The PMIC's hardware hold (above) is
+untouched and still cuts power when Linux is stuck. A kernel change exposing
+the RK806's own long-press interrupt (`PWRON_LP`, timed on the pin level by the
+PMIC) would let the hold fire while the key is down again; it is not part of
+this image.
 The final check is a userspace decision, not an atomic guarantee against a key
 release or scheduler pause after that decision.
 
@@ -91,6 +125,20 @@ application authenticates/authorizes its caller before opening a request.
   against current service monotonic time before decoding and again at the final
   confirmation decision; queued on-time taps delivered after expiry yield TIMEOUT.
   These freshness checks preserve version 1 commands and replies.
+- A request that ends without a confirmation (timeout, disconnect, input
+  failure) starts a cooldown during which every `CONFIRM` receives `BUSY\n`:
+  twice the time the request was open (at least 5 s), doubling with each
+  further unconfirmed request, at most 300 s. A confirmation, or 300 s without
+  requests after a cooldown ends, clears it. A client that re-asks after every
+  timeout therefore holds an open request for a shrinking share of the time
+  (`Replays.test_takeover_loop_cooldown`, from a recorded loop: 98 % before,
+  under a third now), so a stray press is less likely to meet one. `BUSY` was
+  already a valid version 1 reply.
+- While a request is open the daemon writes the attention condition
+  `power-button-request` (`attention.md`) with the LED hint `request`: the
+  status LED blinks fast (0.1 s on, 0.1 s off) and the attention page says a
+  device is waiting for approval. It is removed when the request ends and
+  expires by itself a few seconds after the request's timeout.
 - `LIVE 1\n` or `LIVE 0\n` gets `OK\n` and EOF. This process-local flag is
   advisory: it cannot enable a shorter shutdown. Clients should republish their
   current state after service restart. Default is false; safety is identical
@@ -104,7 +152,8 @@ application authenticates/authorizes its caller before opening a request.
   Responses are small; disconnected or non-reading clients cannot block holds.
 
 `light_stub(event, remaining)` is the integration hook: `status`, `countdown`
-(remaining seconds), `cancel`, `shutdown`, `failed`. It currently logs non-countdown events
+(remaining seconds), `release` (the hold is armed: let go to power off),
+`cancel`, `shutdown`, `failed`. It currently logs non-countdown events
 and performs no LED writes. The countdown hook is called at approximately 25 ms
 intervals. A real light driver must be nonblocking and coordinate with the LED
 owner. Do not ship user text promising visible feedback until it is wired.
@@ -133,9 +182,14 @@ name, `/proc/bus/input/devices` entry, stable udev path and measured timings:
 - [ ] Measure double-tap acceptance either side of 130 and 350 ms, with no client,
   pending client, expired request, disconnect and concurrent clients. Only the
   current owner gets one confirmation; no pairing/reset occurs by itself.
-- [ ] Measure release at 0.5, 1, 2.9 s and continuous hold beyond 3 s, idle and
-  during a real test stream/recording. Cancelled holds keep the stream alive;
-  only the full hold requests a clean shutdown. Record light countdown timing.
+- [ ] Measure release at 0.5, 1, 2.9, 3.5 and 9.5 s and a hold past 10 s, idle
+  and during a real test stream/recording. Cancelled holds keep the stream
+  alive; only a release between 3 and 10 s requests a clean shutdown, and a
+  hold past 10 s does nothing in software. Record light countdown timing.
+- [ ] Compare `rk805_pwrkey_fall` in `/proc/interrupts` with the evdev log over a
+  round of clicks; a lost release must never be followed by a power-off.
+- [ ] Open a request and watch the status LED switch to the fast blink within
+  two seconds and return when the request ends.
 - [ ] Test key down across daemon crash/restart and logind restart; confirm no
   accidental tap shutdown and record the fallback deadline.
 - [ ] Confirm the hardware long hold still cuts power around its original

@@ -52,8 +52,11 @@ def validate(item, now):
         raise ValueError('invalid expiry')
     if not now < expiry <= now + 86400:
         raise ValueError('expired or excessive lifetime')
-    if item.get('led', 'auto') not in ('auto', 'none'):
+    if item.get('led', 'auto') not in ('auto', 'none', 'request'):
         raise ValueError('invalid LED hint')
+    # The fast request pattern belongs to the power button's pending request.
+    if item.get('led') == 'request' and item['id'] != 'power-button-request':
+        raise ValueError('reserved LED hint')
     return {key: item[key] for key in ('id', 'severity', 'line', 'detail', 'fix', 'expires')} | {'led': item.get('led', 'auto')}
 
 
@@ -230,8 +233,13 @@ class Console:
             pass
 
 
-def apply(top):
-    command(LED, 'attention', top['severity'] if top and top['led'] != 'none' else 'clear')
+def apply(top, items=()):
+    # A pending button request is short and needs a decision now: its pattern
+    # wins over any severity and the previous pattern returns when it ends.
+    if any(item['led'] == 'request' for item in items):
+        command(LED, 'attention', 'request')
+    else:
+        command(LED, 'attention', top['severity'] if top and top['led'] != 'none' else 'clear')
 
 
 def yielded():
@@ -295,7 +303,7 @@ def watch():
             signature = [{k: v for k, v in item.items() if k != 'expires'} for item in items]
             top = render(items)
             if signature != previous:
-                apply(top)
+                apply(top, items)
                 previous = signature
             # Repaint the dedicated VT even when the condition is unchanged,
             # without switching back when the operator chooses a login VT.

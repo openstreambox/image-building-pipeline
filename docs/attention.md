@@ -19,7 +19,9 @@ its own id; it must not overwrite another producer. The image owns
 are required plain text, at most 120/2000/500 characters, with no control
 characters. `expires` is Unix seconds, strictly in the future, at most 24 hours
 away. Refresh live conditions; remove the file to clear. The optional LED hint
-is `auto` (default) or `none`. Invalid, oversized (>8192 bytes), symlinked,
+is `auto` (default) or `none`. `request` is reserved for the power button's
+pending confirmation (`power-button-request`, see `power-button.md`); any other
+id asking for it is invalid. Invalid, oversized (>8192 bytes), symlinked,
 expired and mismatched files are ignored. Use mode 0644 for public conditions.
 Only trusted local services may write here; grant narrowly scoped access to
 service identities when integrating them. Do not make the directory world writable.
@@ -79,6 +81,13 @@ kernel's offered `timer` trigger drives these repeating on/off times:
 | warn | 0.5 s | 4.5 s |
 | critical | 0.5 s | 0.5 s |
 | fatal | 1 s | 3 s |
+| request (power button pending) | 0.1 s | 0.1 s |
+
+A `request` hint wins over every severity while its condition exists: a
+pending confirmation lasts at most a minute and needs the person at the box
+to see it now. The condition itself is a warning and ranks as one in the text.
+The consumer polls every two seconds, so the pattern can start up to two
+seconds after the request opens and stop up to two seconds after it ends.
 
 No timer means no LED override. The ROCK 5B+ DT describes a blue status LED
 (`blue:status` in sysfs) with normal `heartbeat`, GPIO0_B7; see the
