@@ -279,3 +279,7 @@ unreadable state waits like a shutdown.
   set up the unit's mount namespace (226/NAMESPACE), so run it natively: the
   image's `rauc-service` package with RAUC 1.15.2 built for the host from the
   same sources.
+- Both enter the container only through `ci/container-engine.py`, so it needs
+  `--cpus` and `--memory` caps and no passed-through devices; a privileged
+  container is accepted. Files go in with `cp`, never on stdin. The engine hides
+  output written to a terminal, so redirect or pipe the test's output.

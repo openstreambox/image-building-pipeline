@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${CERALIVE_ATTENTION_VM_KERNEL:?provide a readable native x86 Linux kernel}"
-: "${CERALIVE_ATTENTION_QEMU:?provide qemu-system-x86_64}"
+: "${CERALIVE_ATTENTION_QEMU:?provide the x86_64 QEMU system emulator}"
 : "${CERALIVE_ATTENTION_VM_OUTPUT:?provide an existing empty evidence directory}"
 [[ -r $CERALIVE_ATTENTION_VM_KERNEL && -d $CERALIVE_ATTENTION_VM_OUTPUT ]]
 work=$(mktemp -d)
@@ -76,7 +76,7 @@ spec=importlib.util.spec_from_file_location('attention','/attention.py')
 a=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(a)
 owner=a.Console()
-top=dict(severity='fatal',line='The card is not ready.',fix='Check the card.',detail='Synthetic storage refusal.')
+top=dict(id='storage-card',severity='fatal',line='The card is not ready.',fix='Check the card.',detail='Synthetic storage refusal.')
 gettys=[]
 def cmd(*args):
     return subprocess.run(args,capture_output=True,text=True,check=True).stdout.strip()
@@ -133,10 +133,22 @@ PY
 (cd "$root"; find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1) >"$work/initrd.gz"
 args=()
 if [[ -n ${CERALIVE_ATTENTION_QEMU_DATA:-} ]]; then args+=(-L "$CERALIVE_ATTENTION_QEMU_DATA"); fi
-timeout 120 "$CERALIVE_ATTENTION_QEMU" "${args[@]}" -machine pc -accel tcg -m 512 -smp 1 \
-  -kernel "$CERALIVE_ATTENTION_VM_KERNEL" -initrd "$work/initrd.gz" \
-  -append 'console=tty0 console=ttyS0 quiet panic=-1' \
-  -display none -serial stdio -monitor none -nic none -no-reboot >"$CERALIVE_ATTENTION_VM_OUTPUT/serial.log" 2>&1
+# The headless launch boundary adds -display none -vga none -monitor none -nodefaults
+# and puts the guest serial port on launcher-owned FIFOs; the guest gets its VGA
+# adapter back explicitly, because the VT checks need a framebuffer console.
+mkfifo "$work/serial.in" "$work/serial.out"
+exec {serial_in}<>"$work/serial.in"
+cat "$work/serial.out" >"$CERALIVE_ATTENTION_VM_OUTPUT/serial.log" &
+reader=$!
+status=0
+timeout 120 python3 ci/kernel-runner/qemu_launch.py "$CERALIVE_ATTENTION_QEMU" "$work/serial" \
+  "$CERALIVE_ATTENTION_VM_OUTPUT/qemu.log" "${args[@]}" -machine pc -accel tcg -m 512 -smp 1 \
+  -device VGA -kernel "$CERALIVE_ATTENTION_VM_KERNEL" -initrd "$work/initrd.gz" \
+  -append 'console=tty0 console=ttyS0 quiet panic=-1' -nic none -no-reboot || status=$?
+# Release the reader if the emulator never opened the pipe; otherwise it has seen EOF.
+exec {serial_out}<>"$work/serial.out" {serial_out}>&- {serial_in}>&-
+wait "$reader" || true
+(( status == 0 )) || echo "emulator exited with status $status" >&2
 python3 - "$CERALIVE_ATTENTION_VM_OUTPUT" <<'PY'
 import base64
 import json

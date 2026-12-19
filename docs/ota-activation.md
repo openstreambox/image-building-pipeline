@@ -227,7 +227,10 @@ sentinel `/run/logind-contract-disposable`, masked `reboot.target` and
 `poweroff.target`, and systemd/dbus/Python installed. The host needs a native C
 compiler; the fixture's shared library and container must use compatible libc.
 The container needs private PID/network/cgroup namespaces, permission to create
-an inner mount namespace, and no host bind mounts or devices. The test uses a
+an inner mount namespace, `--cpus` and `--memory` caps, and no host bind mounts
+or devices. The test enters it only through `ci/container-engine.py` (files go
+in with `cp`, never on stdin), and the engine hides output written to a
+terminal, so redirect or pipe the test's output. The test uses a
 private synthetic sysfs tree, FIFO input and an evdev-ioctl shim; the login
 manager, inhibitor handling and target submission are the real systemd code.
 It also runs a negative mutation with the ignore setting disabled.

@@ -133,7 +133,9 @@ Supply a readable kernel with framebuffer support, `CERALIVE_ATTENTION_QEMU`,
 `CERALIVE_ATTENTION_VM_KERNEL` and an empty `CERALIVE_ATTENTION_VM_OUTPUT` directory.
 `CERALIVE_ATTENTION_QEMU_DATA` selects extracted firmware data if needed;
 `CERALIVE_ATTENTION_VM_MODULES` may name matching graphics modules to load **inside
-the guest only**. It also checks byte-identical font restoration. Guest evidence
+the guest only**. The guest starts through `ci/kernel-runner/qemu_launch.py`
+with an explicit VGA adapter for the framebuffer console. It also checks
+byte-identical font restoration. Guest evidence
 is not HDMI wire evidence or a claim about a board's boot timing.
 
 ## Runtime footprint

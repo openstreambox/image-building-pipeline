@@ -15,14 +15,16 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 container="${CERALIVE_POWER_TEST_CONTAINER:?Set the disposable container name}"
-docker exec "$container" test -f /run/logind-contract-disposable
-docker exec "$container" sh -c '/lib/systemd/systemd --version | head -1' | grep -Eq '^systemd 257 '
-docker exec "$container" test -x /usr/lib/polkit-1/polkitd
-docker exec "$container" test -d /var/log/journal
+# shellcheck source=tests/lib/disposable-container.sh
+source "$root/tests/lib/disposable-container.sh"
+dc_exec test -f /run/logind-contract-disposable
+dc_exec sh -c '/lib/systemd/systemd --version | head -1' | grep -Eq '^systemd 257 '
+dc_exec test -x /usr/lib/polkit-1/polkitd
+dc_exec test -d /var/log/journal
 # Units must sit directly under /system.slice, as on a box (private cgroup namespace).
-docker exec "$container" grep -qx '0::/init.scope' /proc/1/cgroup
+dc_exec grep -qx '0::/init.scope' /proc/1/cgroup
 
-put() { docker exec -i "$container" install -D -m "$3" /dev/stdin "$2" < "$1"; }
+put() { dc_put "$1" "$2" "$3"; }
 p="$root/mkosi/runtime/power"
 put "$p/ceralive-power-broker.py" /usr/libexec/ceralive/ceralive-power-broker 0755
 put "$p/ceralive-poweroff" /usr/bin/ceralive-poweroff 0755
@@ -36,10 +38,10 @@ for t in poweroff reboot halt; do
 done
 put "$root/mkosi/runtime/rauc/ceralive-pre-install" /usr/lib/rauc/ceralive-pre-install 0755
 put "$root/mkosi/runtime/ceralive-rauc-arm@.service" "/etc/systemd/system/ceralive-rauc-arm@.service" 0644
-docker exec "$container" sh -c 'command -v dbus-send >/dev/null'
+dc_exec sh -c 'command -v dbus-send >/dev/null'
 
 phase1() {
-docker exec -i "$container" bash -s <<'INNER'
+dc_script <<'INNER'
 set -euo pipefail
 ln -sfn ceralive-poweroff /usr/bin/ceralive-reboot
 # Phase 2 reads the previous boot: keep the journal and the machine ID across boots.
@@ -82,7 +84,7 @@ systemctl restart ceralive-power.service
 INNER
 }
 
-docker exec -i "$container" tee /usr/local/bin/power-test-request >/dev/null <<'PY'
+dc_put - /usr/local/bin/power-test-request <<'PY'
 #!/usr/bin/python3
 import socket, sys
 c = socket.socket(socket.AF_UNIX); c.connect('/run/ceralive-power/request.sock')
@@ -97,8 +99,8 @@ except socket.timeout:
     pass
 print(out.decode().strip().replace('\n', ' | '))
 PY
-docker exec "$container" chmod 0755 /usr/local/bin/power-test-request
-docker exec -i "$container" tee /usr/local/bin/power-test-operator >/dev/null <<'PY'
+dc_exec chmod 0755 /usr/local/bin/power-test-request
+dc_put - /usr/local/bin/power-test-operator <<'PY'
 #!/usr/bin/python3
 """Drive an SSH session with a terminal like a person: wait for the broker's
 prompt on that terminal, then type the word (argv: user, command, word)."""
@@ -128,10 +130,10 @@ while time.time() < end:
         break
 print(out.decode(errors='replace').replace('\r', '').strip().splitlines()[-1] if out.strip() else '(no output)')
 PY
-docker exec "$container" chmod 0755 /usr/local/bin/power-test-operator
+dc_exec chmod 0755 /usr/local/bin/power-test-operator
 
 phase1
-docker exec -i "$container" bash -s <<'INNER'
+dc_script <<'INNER'
 set -euo pipefail
 pass=0
 ok() { echo "ok $((pass+=1)) $1"; }
@@ -331,7 +333,7 @@ INNER
 
 if [[ -n "${CERALIVE_OS_STAGE_GUARD:-}" ]]; then
 put "$CERALIVE_OS_STAGE_GUARD" /usr/libexec/ceralive/ceralive-os-stage-guard 0755
-docker exec -i "$container" tee /usr/local/bin/power-test-stage-lease >/dev/null <<'SH'
+dc_put - /usr/local/bin/power-test-stage-lease <<'SH'
 #!/bin/bash
 # CeraUI's OS-stage guard, started the way CeraUI's backend starts it: a private
 # token in /run/ceralive/os-stage, then flock on the update lock in a transient
@@ -350,8 +352,8 @@ for _ in $(seq 1 50); do [ "$(cat /run/ceralive/os-stage/ready 2>/dev/null)" = "
 [ "$(cat /run/ceralive/os-stage/ready)" = "$token" ]
 echo "$token"
 SH
-docker exec "$container" chmod 0755 /usr/local/bin/power-test-stage-lease
-docker exec -i "$container" bash -s <<'INNER'
+dc_exec chmod 0755 /usr/local/bin/power-test-stage-lease
+dc_script <<'INNER'
 set -euo pipefail
 pass=0
 ok() { echo "ok $((pass+=1)) $1"; }
@@ -433,7 +435,7 @@ INNER
 fi
 
 shutdown_round() { # $1 label, $2 "short" to add a 10 s forced target deadline (negative control)
-  docker exec -i "$container" bash -s "$2" <<'INNER'
+  dc_script "$2" <<'INNER'
 set -euo pipefail
 rm -f /etc/systemd/system/poweroff.target /etc/systemd/system/reboot.target
 rm -f /etc/systemd/system/poweroff.target.d/70-power-test-short.conf
@@ -458,19 +460,19 @@ date +%s > /var/tmp/power-test-shutdown-requested
 systemd-run -q --on-active=1 --timer-property=AccuracySec=100ms systemctl poweroff
 INNER
   start=$(date +%s)
-  until [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == false ]]; do
+  while dc_running; do
     (( $(date +%s) - start < 180 )) || { echo "not ok $1: container still running"; exit 1; }
     sleep 1
   done
   stopped=$(( $(date +%s) - start ))
-  docker start "$container" >/dev/null
-  for _ in $(seq 1 60); do docker exec "$container" systemctl is-active systemd-journald >/dev/null 2>&1 && break; sleep 2; done
+  dc_engine start "$container" >/dev/null
+  for _ in $(seq 1 60); do dc_exec systemctl is-active systemd-journald >/dev/null 2>&1 && break; sleep 2; done
   # A container shares the host's boot ID, so select the shutdown by time.
-  since="$(docker exec "$container" cat /var/tmp/power-test-shutdown-requested)"
-  echo "# $1: poweroff.target JobTimeoutUSec=$(docker exec "$container" cat /var/tmp/power-test-jobtimeout), container stopped after $stopped s"
-  docker exec "$container" bash -c "journalctl --since=@$since -o short-precise --no-pager | grep -E 'Shutdown waits|All writes finished|OS-stage lease|Installation .* (succeeded|failed)|Stopped rauc|timed out|Reached target.*Power'" > /dev/stderr || true
-  order="$(docker exec "$container" bash -c "journalctl --since=@$since -o cat --no-pager | grep -E 'Shutdown waits|Installation .* succeeded|Stopped rauc' | head -3 | tr '\n' '|'")"
-  lease="$(docker exec "$container" bash -c "journalctl --since=@$since -o cat --no-pager | grep -E 'Installation .* succeeded|OS-stage lease|Stopped rauc' | head -3 | tr '\n' '|'")"
+  since="$(dc_exec cat /var/tmp/power-test-shutdown-requested)"
+  echo "# $1: poweroff.target JobTimeoutUSec=$(dc_exec cat /var/tmp/power-test-jobtimeout), container stopped after $stopped s"
+  dc_exec bash -c "journalctl --since=@$since -o short-precise --no-pager | grep -E 'Shutdown waits|All writes finished|OS-stage lease|Installation .* (succeeded|failed)|Stopped rauc|timed out|Reached target.*Power'" > /dev/stderr || true
+  order="$(dc_exec bash -c "journalctl --since=@$since -o cat --no-pager | grep -E 'Shutdown waits|Installation .* succeeded|Stopped rauc' | head -3 | tr '\n' '|'")"
+  lease="$(dc_exec bash -c "journalctl --since=@$since -o cat --no-pager | grep -E 'Installation .* succeeded|OS-stage lease|Stopped rauc' | head -3 | tr '\n' '|'")"
 }
 
 if [[ "${1:-}" == --shutdown ]]; then
@@ -484,7 +486,7 @@ if [[ "${1:-}" == --shutdown ]]; then
   echo "ok control: with a 10 s forced target deadline the install is cut (container gone after $stopped s, no success logged)"
   # The image's drop-ins: no forced deadline; the drain holds until the write is done.
   shutdown_round image none
-  [[ "$(docker exec "$container" cat /var/tmp/power-test-jobtimeout)" == infinity ]] || { echo "not ok target deadline"; exit 1; }
+  [[ "$(dc_exec cat /var/tmp/power-test-jobtimeout)" == infinity ]] || { echo "not ok target deadline"; exit 1; }
   [[ "$order" == Shutdown\ waits*Installation*succeeded*Stopped*rauc* ]] || { echo "not ok shutdown order: $order"; exit 1; }
   echo "ok shutdown waited for the detached RAUC install before stopping rauc.service: $order"
   if [[ -n "${CERALIVE_OS_STAGE_GUARD:-}" ]]; then

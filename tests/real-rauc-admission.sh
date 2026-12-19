@@ -15,10 +15,12 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 container="${CERALIVE_RAUC_TEST_CONTAINER:?Set the disposable container name}"
-docker exec "$container" test -f /run/logind-contract-disposable
-docker exec -i "$container" install -D -m 0755 /dev/stdin /usr/lib/rauc/ceralive-pre-install < "$root/mkosi/runtime/rauc/ceralive-pre-install"
-docker exec -i "$container" install -D -m 0644 /dev/stdin /var/tmp/power-broker.py < "$root/mkosi/runtime/power/ceralive-power-broker.py"
-docker exec -i "$container" bash -s <<'INNER'
+# shellcheck source=tests/lib/disposable-container.sh
+source "$root/tests/lib/disposable-container.sh"
+dc_exec test -f /run/logind-contract-disposable
+dc_put "$root/mkosi/runtime/rauc/ceralive-pre-install" /usr/lib/rauc/ceralive-pre-install 0755
+dc_put "$root/mkosi/runtime/power/ceralive-power-broker.py" /var/tmp/power-broker.py 0644
+dc_script <<'INNER'
 set -euo pipefail
 grep -qx 'ExecStart=/usr/bin/rauc --mount=/run/rauc/mnt service' /usr/lib/systemd/system/rauc.service
 grep -qx 'MountFlags=slave' /usr/lib/systemd/system/rauc.service

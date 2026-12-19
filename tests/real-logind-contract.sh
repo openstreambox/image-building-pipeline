@@ -4,22 +4,24 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 container="${CERALIVE_LOGIND_TEST_CONTAINER:?Set the disposable container name}"
-docker exec "$container" test -f /run/logind-contract-disposable
-docker exec "$container" sh -c '/lib/systemd/systemd --version | head -1' | grep -Eq '^systemd 257 '
+# shellcheck source=tests/lib/disposable-container.sh
+source "$root/tests/lib/disposable-container.sh"
+dc_exec test -f /run/logind-contract-disposable
+dc_exec sh -c '/lib/systemd/systemd --version | head -1' | grep -Eq '^systemd 257 '
 for target in reboot.target poweroff.target; do
-  [[ "$(docker exec "$container" systemctl is-enabled "$target" 2>/dev/null || true)" == masked ]]
+  [[ "$(dc_exec systemctl is-enabled "$target" 2>/dev/null || true)" == masked ]]
 done
-docker exec "$container" test ! -x /usr/lib/polkit-1/polkitd
-# Never run these fixtures in a shared container or with a real device mounted.
-[[ "$(docker inspect "$container" --format '{{len .HostConfig.Devices}}')" == 0 ]]
+dc_exec test ! -x /usr/lib/polkit-1/polkitd
+# Never run these fixtures in a shared container or with a real device mounted:
+# the engine refuses to enter a container with a passed-through device.
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cc -shared -fPIC -Wall -Wextra -o "$tmp/input-ioctl.so" "$root/tests/fixtures/logind/input-ioctl.c" -ldl
-docker exec "$container" mkdir -p /var/tmp/logind-contract /etc/systemd/logind.conf.d /etc/systemd/system/systemd-logind.service.d
-docker exec -i "$container" tee /var/tmp/logind-contract/input-ioctl.so < "$tmp/input-ioctl.so" >/dev/null
-for file in mock-logind.sh key.py; do docker exec -i "$container" tee "/var/tmp/logind-contract/$file" < "$root/tests/fixtures/logind/$file" >/dev/null; done
-docker exec -i "$container" tee /etc/systemd/logind.conf.d/60-ceralive-power-key.conf < "$root/mkosi/runtime/60-ceralive-power-key.conf" >/dev/null
-docker exec -i "$container" bash -s <<'INNER'
+dc_exec mkdir -p /var/tmp/logind-contract /etc/systemd/logind.conf.d /etc/systemd/system/systemd-logind.service.d
+dc_put "$tmp/input-ioctl.so" /var/tmp/logind-contract/input-ioctl.so
+for file in mock-logind.sh key.py; do dc_put "$root/tests/fixtures/logind/$file" "/var/tmp/logind-contract/$file"; done
+dc_put "$root/mkosi/runtime/60-ceralive-power-key.conf" /etc/systemd/logind.conf.d/60-ceralive-power-key.conf
+dc_script <<'INNER'
 set -euo pipefail
 cat > /etc/systemd/system/systemd-logind.service.d/contract.conf <<'UNIT'
 [Service]
