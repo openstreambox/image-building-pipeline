@@ -49,6 +49,10 @@ import os, sys
 d = os.environ['FAKE_MM']
 with open(os.path.join(d, 'calls'), 'a') as fh:
     fh.write('journalctl ' + ' '.join(sys.argv[1:]) + '\n')
+big = os.path.join(d, 'bigjournal')
+if os.path.exists(big):
+    sys.stdout.write(open(big, encoding='utf-8').read())
+    sys.exit(0)
 if '-k' in sys.argv:
     print('2026-12-01T16:51:30.000000+0000 box kernel: usb 3-1.4: USB disconnect, device number 4')
     print('2026-12-01T16:51:31.000000+0000 box kernel: rk_gmac-dwmac fe1b0000.ethernet end0: Link is Up')
@@ -104,15 +108,43 @@ def modem_kv(idx, port, model='FM350-GL', plugin='fm350gl', state='connected', r
     return '\n'.join(lines) + '\n'
 
 
-def bearer_kv(idx, connected=True, error=None):
+# The shape of a real FM350-GL `mmcli -m N -K` before it registers (ModemManager
+# 1.24): every empty list is one `key : --` line, with no .length or .value[] rows.
+EMPTY_LISTS_KV = '''\
+modem.dbus-path                                 : /org/freedesktop/ModemManager1/Modem/1
+modem.generic.model                             : FM350-GL
+modem.generic.plugin                            : fm350gl
+modem.generic.physdev                           : /sys/devices/platform/fc000000.usb/usb3/3-1/3-1.3
+modem.generic.ports                             : --
+modem.generic.own-numbers                       : --
+modem.generic.state                             : enabled
+modem.generic.state-failed-reason               : --
+modem.generic.power-state                       : on
+modem.generic.access-technologies               : --
+modem.generic.signal-quality.value              : 0
+modem.3gpp.operator-code                        : --
+modem.3gpp.registration-state                   : --
+modem.3gpp.packet-service-state                 : --
+modem.3gpp.network-rejection-error              : --
+modem.generic.sim                               : /org/freedesktop/ModemManager1/SIM/1
+modem.generic.bearers                           : --
+'''
+
+
+def bearer_kv(idx, connected=True, error=None, apn='vzwinternet'):
     lines = [f'bearer.dbus-path : /org/freedesktop/ModemManager1/Bearer/{idx}',
              f"bearer.status.connected : {'yes' if connected else 'no'}",
-             'bearer.properties.apn : vzwinternet',
+             f'bearer.properties.apn : {apn}',
              'bearer.ipv4-config.address : 198.51.100.23']
     if error:
         lines += [f'bearer.status.connection-error.name : {error}',
                   f'bearer.status.connection-error.message : {error} from network']
     return '\n'.join(lines) + '\n'
+
+
+def jload(path):
+    with open(path) as fh:
+        return json.load(fh)
 
 
 def load_module():
@@ -156,6 +188,7 @@ class Box:
         self.fm(reg='home', state='connected')
         self.set_list(0, 1)
         self.t = 1_800_000_000
+        self.mono = 1000
 
     @staticmethod
     def write(path, text):
@@ -180,11 +213,11 @@ class Box:
         for d in [d for d in os.listdir(os.path.join(self.sys, 'bus/usb/devices')) if d.startswith(port)]:
             shutil.rmtree(os.path.join(self.sys, 'bus/usb/devices', d))
 
-    def dell(self, reg, state, bearer_ok=True, error=None):
+    def dell(self, reg, state, bearer_ok=True, error=None, bearer=0):
         self.write(os.path.join(self.mm, 'm0.kv'), modem_kv(
             0, '3-1.4', model='DW5821e Snapdragon X20 LTE', plugin='dell', state=state, reg=reg,
-            ports=('cdc-wdm0 (mbim)', 'wwan0 (net)', 'ttyUSB0 (gps)'), bearers=(0,)))
-        self.write(os.path.join(self.mm, 'b0.kv'), bearer_kv(0, connected=bearer_ok, error=error))
+            ports=('cdc-wdm0 (mbim)', 'wwan0 (net)', 'ttyUSB0 (gps)'), bearers=(bearer,)))
+        self.write(os.path.join(self.mm, f'b{bearer}.kv'), bearer_kv(bearer, connected=bearer_ok, error=error))
 
     def fm(self, reg, state, idx=1):
         self.write(os.path.join(self.mm, f'm{idx}.kv'), modem_kv(idx, '3-1.3', state=state, reg=reg))
@@ -193,12 +226,15 @@ class Box:
         self.write(os.path.join(self.mm, 'list'),
                    ' '.join(f'/org/freedesktop/ModemManager1/Modem/{i}' for i in idx))
 
-    def tick(self, seconds=30, disabled=False):
-        self.t += seconds
+    def tick(self, seconds=30, disabled=False, wall=None):
+        """One run, `seconds` after the last on the monotonic clock. `wall` moves
+        the wall clock by that much instead (an NTP step), default the same."""
+        self.t += seconds if wall is None else wall
+        self.mono += seconds
         env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}', FAKE_MM=self.mm,
                    CERALIVE_MODEM_CAPTURE_RUN=self.run_dir, CERALIVE_MODEM_CAPTURE_LOG=self.log,
                    CERALIVE_MODEM_CAPTURE_SYSFS=self.sys, CERALIVE_MODEM_CAPTURE_PROC=self.proc,
-                   CERALIVE_MODEM_CAPTURE_NOW=str(self.t),
+                   CERALIVE_MODEM_CAPTURE_NOW=str(self.t), CERALIVE_MODEM_CAPTURE_MONO=str(self.mono),
                    CERALIVE_MODEM_CAPTURE_DISABLED=os.path.join(self.root, 'disabled'))
         if disabled:
             self.write(env['CERALIVE_MODEM_CAPTURE_DISABLED'], '')
@@ -208,7 +244,7 @@ class Box:
         return p.stdout
 
     def snapshots(self, kind=None):
-        names = sorted(n for n in os.listdir(self.log) if n.endswith('.json.gz'))
+        names = sorted(n for n in os.listdir(self.log) if n.endswith('.json.gz'))   # sequence order
         return [n for n in names if kind is None or f'-{kind}-' in n]
 
     def read(self, name):
@@ -217,7 +253,10 @@ class Box:
 
     def calls(self):
         path = os.path.join(self.mm, 'calls')
-        return open(path).read().splitlines() if os.path.exists(path) else []
+        if not os.path.exists(path):
+            return []
+        with open(path) as fh:
+            return fh.read().splitlines()
 
 
 class CaptureTest(unittest.TestCase):
@@ -235,7 +274,7 @@ class CaptureTest(unittest.TestCase):
         self.assertIn('streaming=False', first)
         self.assertEqual(self.box.tick(), '')
         self.assertEqual(self.box.snapshots(), [])
-        ring = json.load(open(os.path.join(self.box.run_dir, 'ring.json')))
+        ring = jload(os.path.join(self.box.run_dir, 'ring.json'))
         self.assertEqual(len(ring), 2)
         self.assertEqual(ring[-1]['vin_mv'], round(1000 * 0.439453125 * 13.2))
         self.assertEqual(ring[-1]['temp_c'], 51.1)
@@ -284,7 +323,7 @@ class CaptureTest(unittest.TestCase):
         self.box.dell(reg='searching', state='enabled', bearer_ok=False, error='Failure')
         out = self.box.tick()
         text = self.box.read(self.box.snapshots('trigger')[0]) + out
-        text += open(os.path.join(self.box.run_dir, 'ring.json')).read()
+        text += json.dumps(jload(os.path.join(self.box.run_dir, 'ring.json')))
         for secret in ('357000000000017', '15125550123', '0x1a2b3c', '0x4d5e', '198.51.100.23', '8c3a9f00aa'):
             self.assertNotIn(secret, text)
         self.assertIn('198.51.x.x', text)
@@ -327,9 +366,9 @@ class CaptureTest(unittest.TestCase):
         self.box.usb('3-1.3', '0e8d', '7127', devnum='7', intfs=(('e0', '01', '03', 'rndis_host'),))
         out = self.box.tick()
         self.assertIn('3-1.3:usb_reenumerated', out)
-        self.assertNotIn('modem_missing', out)               # one sample is just MM probing
-        out = self.box.tick()
-        self.assertIn('3-1.3:modem_missing', out)
+        outs = [out] + [self.box.tick() for _ in range(3)]
+        # ModemManager may probe an FM350 for over a minute: only the 4th sample counts.
+        self.assertEqual([i for i, o in enumerate(outs) if 'modem_missing' in o], [3])
         snap = json.loads(self.box.read(self.box.snapshots('trigger')[-1]))
         self.assertEqual(snap['modems']['3-1.3']['deep'], {})
         self.assertEqual(snap['modems']['3-1.3']['usb_tree']['interfaces'][0]['driver'], 'rndis_host')
@@ -350,16 +389,16 @@ class CaptureTest(unittest.TestCase):
 
     def test_disk_limits_drop_oldest_files_first(self):
         for i in range(40):
-            Box.write(os.path.join(self.box.log, f'20200101T0000{i:02d}Z-trigger-old.json.gz'), 'x')
+            Box.write(os.path.join(self.box.log, f'{i + 1:06d}-20200101T000000Z-trigger-old.json.gz'), 'x')
         self.box.tick()
         self.box.dell(reg='searching', state='enabled')
         self.box.tick()
         names = self.box.snapshots()
         self.assertEqual(len(names), 30)
-        self.assertNotIn('20200101T000000Z-trigger-old.json.gz', names)
-        self.assertIn('20200101T000039Z-trigger-old.json.gz', names)
-        self.assertEqual(len([n for n in names if 'old' not in n]), 1)
-        big = os.path.join(self.box.log, '20200101T000039Z-trigger-old.json.gz')
+        self.assertNotIn('000001-20200101T000000Z-trigger-old.json.gz', names)
+        self.assertIn('000040-20200101T000000Z-trigger-old.json.gz', names)
+        self.assertTrue(names[-1].startswith('000041-'))
+        big = os.path.join(self.box.log, '000040-20200101T000000Z-trigger-old.json.gz')
         with open(big, 'wb') as fh:
             fh.write(b'x' * (4 * 1024 * 1024))
         self.box.fm(reg='searching', state='enabled')
@@ -367,6 +406,136 @@ class CaptureTest(unittest.TestCase):
         self.assertFalse(os.path.exists(big))
         total = sum(os.path.getsize(os.path.join(self.box.log, n)) for n in self.box.snapshots())
         self.assertLessEqual(total, 4 * 1024 * 1024)
+
+    def test_capture_before_clock_sync_is_not_pruned_first(self):
+        # 30 files written with a correct clock, then a boot whose clock starts in 1970.
+        for i in range(30):
+            Box.write(os.path.join(self.box.log, f'{i + 1:06d}-20271201T0000{i:02d}Z-trigger-old.json.gz'), 'x')
+        self.box.t = 100
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        names = self.box.snapshots()
+        self.assertEqual(len(names), 30)
+        self.assertTrue(names[-1].startswith('000031-19700101T'))
+        self.assertNotIn('000001-20271201T000000Z-trigger-old.json.gz', names)
+
+    def test_interrupted_write_leftovers_are_removed(self):
+        tmp = os.path.join(self.box.log, '.000007-20261201T000000Z-trigger-usb_gone.json.gz.tmp')
+        Box.write(tmp, 'x' * 1000)
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_empty_lists_from_a_real_unregistered_modem(self):
+        self.box.tick()
+        Box.write(os.path.join(self.box.mm, 'm1.kv'), EMPTY_LISTS_KV)
+        out = self.box.tick()
+        self.assertIn('modem 3-1.3 (FM350-GL, mm1): state=enabled reg=None', out)
+        self.assertIn('3-1.3:registration_lost', out)
+        self.assertIn('3-1.3:data_lost', out)
+        snap = json.loads(self.box.read(self.box.snapshots('trigger')[0]))
+        m = snap['ring'][-1]['modems']['3-1.3']
+        self.assertEqual((m['bearers'], m['tech'], m['control']), ([], None, None))
+        self.assertEqual(snap['modems']['3-1.3']['deep'].keys(), {'signal'})
+
+    def test_bearer_drop_while_modem_stays_connected(self):
+        self.box.tick()
+        self.box.dell(reg='home', state='connected', bearer_ok=False)
+        self.assertIn('3-1.4:data_lost', self.box.tick())
+
+    def test_bearer_replaced_between_samples_is_a_drop(self):
+        self.box.tick()
+        self.box.dell(reg='home', state='connected', bearer=3)
+        self.assertIn('3-1.4:data_lost', self.box.tick())
+
+    def test_connect_error_on_a_modem_that_reappears(self):
+        self.box.tick()
+        self.box.set_list(1)
+        self.box.tick(seconds=700)
+        self.box.dell(reg='home', state='enabled', bearer_ok=False, error='ServiceOptionNotSubscribed')
+        self.box.set_list(0, 1)
+        self.assertIn('3-1.4:connect_error', self.box.tick(seconds=700))
+
+    def test_one_incident_is_two_files_and_the_hour_holds_four(self):
+        # Dual loss plus a connect error: one trigger file and one follow-up, not six slots.
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled', bearer_ok=False, error='Failure')
+        self.box.fm(reg='searching', state='enabled')
+        self.box.tick()
+        for _ in range(4):
+            self.box.tick()
+        self.assertEqual((len(self.box.snapshots('trigger')), len(self.box.snapshots('followup'))), (1, 1))
+        # Three more incidents fit in the hour (8 files); a fifth does not.
+        for i in range(4):
+            self.box.dell(reg='home', state='connected')
+            self.box.fm(reg='home', state='connected')
+            self.box.tick(seconds=610)
+            self.box.dell(reg='searching', state='enabled')
+            self.box.tick()
+            for _ in range(4):
+                self.box.tick()
+        self.assertEqual(len(self.box.snapshots()), 8)
+        self.assertEqual(len(self.box.snapshots('trigger')), 4)
+
+    def test_overdue_followups_are_merged_not_dropped(self):
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        self.box.fm(reg='searching', state='enabled')
+        self.box.tick()
+        self.assertEqual(len(self.box.snapshots('trigger')), 2)
+        self.box.tick(seconds=600)                           # the timer was late
+        fu = self.box.snapshots('followup')
+        self.assertEqual(len(fu), 1)
+        trig = json.loads(self.box.read(fu[0]))['triggers']
+        self.assertIn('3-1.4:registration_lost', trig)
+        self.assertIn('3-1.3:registration_lost', trig)
+        state = jload(os.path.join(self.box.run_dir, 'state.json'))
+        self.assertEqual(state['followups'], [])
+
+    def test_wall_clock_step_back_does_not_stall_followups_or_cooldowns(self):
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        self.box.tick(seconds=120, wall=-3600)               # NTP steps the clock back an hour
+        self.assertEqual(len(self.box.snapshots('followup')), 1)
+        self.box.dell(reg='home', state='connected')
+        self.box.tick(seconds=600, wall=-3600)
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        self.assertEqual(len(self.box.snapshots('trigger')), 2)
+
+    def test_new_boot_starts_clean(self):
+        self.box.tick()
+        self.box.tick()
+        Box.write(os.path.join(self.box.proc, 'sys/kernel/random/boot_id'), 'c1c1c1c1-0000-4000-8000-123456789012')
+        self.box.mono = 60
+        self.box.tick()
+        ring = jload(os.path.join(self.box.run_dir, 'ring.json'))
+        self.assertEqual(len(ring), 1)
+        state = jload(os.path.join(self.box.run_dir, 'state.json'))
+        self.assertEqual(state['boot'], 'c1c1c1c1-0000-4000-8000-123456789012')
+
+    def test_no_missing_modem_while_booting(self):
+        Box.write(os.path.join(self.box.proc, 'uptime'), '75.10 120.00')
+        self.box.set_list(0)
+        outs = [self.box.tick() for _ in range(5)]
+        self.assertFalse(any('modem_missing' in o for o in outs))
+
+    def test_journal_excerpts_masked_before_cut_and_capped_in_bytes(self):
+        line = 'box kernel: usb 3-1.3: ' + '\u00e9' * 300 + ' TAC=0x4567 Cell ID=0x7654321 from 203.0.113.12.\n'
+        Box.write(os.path.join(self.box.mm, 'bigjournal'), line * 600)
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        snap = json.loads(self.box.read(self.box.snapshots('trigger')[0]))
+        for text in snap['journal'].values():
+            self.assertLessEqual(len(text.encode('utf-8')), 64 * 1024)
+            for secret in ('0x4567', '7654321', '203.0.113.12'):
+                self.assertNotIn(secret, text)
+        self.assertIn('TAC= <redacted>', snap['journal']['kernel'])
 
     def test_disabled_flag_does_nothing(self):
         self.assertEqual(self.box.tick(disabled=True), '')
@@ -379,15 +548,43 @@ class CaptureTest(unittest.TestCase):
 
 
 class RateTest(unittest.TestCase):
-    def test_per_key_window_and_global_hourly_cap(self):
-        allowed = load_module().allowed
+    def test_per_key_window_and_hourly_file_budget(self):
+        plan = load_module().plan
         state = {'last': {}, 'recent': []}
-        self.assertTrue(allowed(state, '3-1.4', 'data_lost', 0))
-        self.assertFalse(allowed(state, '3-1.4', 'data_lost', 599))
-        self.assertTrue(allowed(state, '3-1.4', 'data_lost', 600))
-        got = [allowed(state, f'3-1.{i}', 'usb_gone', 700 + i) for i in range(6)]
-        self.assertEqual(got, [True, True, True, True, False, False])
-        self.assertTrue(allowed(state, '3-1.9', 'usb_gone', 3601))   # the first one aged out
+        three = [('3-1.4', 'registration_lost'), ('3-1.4', 'data_lost'), ('*', 'all_unregistered')]
+        self.assertEqual(plan(state, three, 0), three)
+        self.assertEqual(len(state['recent']), 2)            # one file plus its follow-up
+        self.assertEqual(plan(state, [('3-1.4', 'data_lost')], 599), [])
+        self.assertEqual(plan(state, [('3-1.4', 'data_lost')], 600), [('3-1.4', 'data_lost')])
+        got = [bool(plan(state, [(f'3-1.{i}', 'usb_gone')], 700 + i)) for i in range(4)]
+        self.assertEqual(got, [True, True, False, False])
+        self.assertTrue(plan(state, [('3-1.9', 'usb_gone')], 3601))   # the first incident aged out
+
+    def test_a_cooled_trigger_among_hot_ones_still_snapshots_alone(self):
+        plan = load_module().plan
+        state = {'last': {}, 'recent': []}
+        plan(state, [('3-1.4', 'data_lost')], 0)
+        self.assertEqual(plan(state, [('3-1.4', 'data_lost'), ('3-1.4', 'connect_error')], 30),
+                         [('3-1.4', 'connect_error')])
+
+    def test_errors_compared_per_bearer_and_apn(self):
+        new_errors = load_module().new_errors
+        before = [{'path': '0', 'apn': 'a', 'error': 'Failure'}]
+        after = before + [{'path': '1', 'apn': 'b', 'error': 'Failure'}]
+        self.assertEqual([x['path'] for x in new_errors(before, after)], ['1'])
+
+    def test_time_budget_skips_commands(self):
+        mod = load_module()
+        mod.DEADLINE = 0
+        rc, out = mod.run(['true'])
+        self.assertEqual(rc, 124)
+        self.assertIn('budget', out)
+
+    def test_tail_bytes_counts_utf8_bytes(self):
+        tail = load_module().tail_bytes
+        text = ('\u00e9' * 100 + '\n') * 1000
+        self.assertLessEqual(len(tail(text, 4096).encode('utf-8')), 4096)
+        self.assertTrue(tail(text, 4096).startswith('\u00e9'))
 
 
 class RedactTest(unittest.TestCase):
@@ -398,6 +595,13 @@ class RedactTest(unittest.TestCase):
             "Location Area Code: '0x1234'": 'Location Area Code: <redacted>',
             'addr 2607:fb90:1234:5678::1 local fe80::1': 'addr 2607:fb90:x local fe80::1',
             'a 10.20.30.40 b 203.0.113.7 c 192.0.0.2': 'a 10.20.30.40 b 203.0.x.x c 192.0.0.2',
+            'gw 192.0.43.8 end': 'gw 192.0.x.x end',
+            'peer 203.0.113.12.': 'peer 203.0.x.x.',
+            'TAC=0x4567 Cell ID=0x7654321': 'TAC= <redacted>',
+            'call (202) 555-0123 or 202-555-0199': 'call <redacted> or <redacted>',
+            'serving cell id changed to 0x1a2b3c': 'serving cell id changed to <redacted>',
+            'usb 3-1.4: new high-speed USB device number 4 using xhci-hcd': 'usb 3-1.4: new high-speed USB device number 4 using xhci-hcd',
+            'fw 11.617.05.00.00 rev 1.024.0123': 'fw 11.617.05.00.00 rev 1.024.0123',
             '2026-12-01T16:51:36.000+0000 fw 81600.0000.00.29.18.01': '2026-12-01T16:51:36.000+0000 fw 81600.0000.00.29.18.01',
             'mac 00:11:22:33:44:55 op 310260': 'mac 00:11:22:33:44:55 op 310260',
         }
@@ -411,12 +615,17 @@ class RedactTest(unittest.TestCase):
             modem.generic.ports.value[2] : wwan0 (net)
             modem.generic.state : failed
             modem.generic.sim : --
+            modem.generic.bearers : --
             bearer.ipv6-config.address : 2607:fb90::1
             '''))
         self.assertEqual(kv['modem.generic.ports'], ['cdc-wdm0 (mbim)', 'wwan0 (net)'])
         self.assertIsNone(kv['modem.generic.sim'])
         self.assertEqual(kv['bearer.ipv6-config.address'], '2607:fb90::1')
         self.assertNotIn('modem.generic.ports.length', kv)
+        as_list = load_module().as_list
+        self.assertEqual(as_list(kv, 'modem.generic.bearers'), [])
+        self.assertEqual(as_list(kv, 'modem.generic.missing'), [])
+        self.assertEqual(as_list({'k': 'one'}, 'k'), ['one'])
 
 
 if __name__ == '__main__':

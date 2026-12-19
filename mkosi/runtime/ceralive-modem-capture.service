@@ -12,7 +12,8 @@ ConditionPathExists=!/data/ceralive/modem-capture.disabled
 Type=oneshot
 ExecStart=/usr/local/sbin/ceralive-modem-capture
 # Never compete with a stream: lowest CPU and I/O priority, bounded memory and
-# time. A run is a handful of mmcli calls (each bounded to 5 s by the script).
+# time. A run is a handful of mmcli calls; the script bounds each command and
+# stops starting new ones after 30 s, well inside TimeoutStartSec.
 Nice=19
 CPUWeight=idle
 IOSchedulingClass=idle

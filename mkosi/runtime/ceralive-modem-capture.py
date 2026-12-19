@@ -28,11 +28,15 @@ ceralive-modem-capture.timer runs this script every 30 s. Each run:
      short kernel, ModemManager and NetworkManager journal excerpts. A smaller
      follow-up snapshot is written FOLLOWUP_S later.
 
-Limits: one snapshot per port and trigger per RATE_PER_KEY_S, at most
-RATE_GLOBAL_PER_H per hour, at most KEEP_FILES files and KEEP_BYTES on disk
-(oldest removed first). Every command has a timeout; journal excerpts are
-capped. Identifiers are masked before anything is written (IMEI, IMSI, ICCID,
-phone numbers, cell and area ids, public addresses).
+Limits: one snapshot per port and trigger per RATE_PER_KEY_S, and at most
+RATE_GLOBAL_PER_H files per hour counting follow-ups (a trigger snapshot only
+goes ahead when its follow-up also fits). At most KEEP_FILES files and
+KEEP_BYTES on disk, oldest by sequence number removed first. Cooldowns and
+follow-ups run on the monotonic clock, so a wall-clock jump at NTP sync changes
+nothing. Every command has a timeout and the whole run a RUN_BUDGET_S budget;
+journal excerpts and query outputs are capped in bytes. Identifiers are masked
+before anything is cut or written (IMEI, IMSI, ICCID, phone numbers, cell and
+area ids, public addresses).
 
 `touch /data/ceralive/modem-capture.disabled` stops sampling and snapshots.
 """
@@ -55,15 +59,20 @@ PROC = ENV('CERALIVE_MODEM_CAPTURE_PROC', '/proc')
 
 RING_SAMPLES = 120
 UNREGISTERED_LONG = 10      # samples (about 5 min) with a SIM and no registration
-MISSING_SAMPLES = 2         # samples a known modem is on USB but not in ModemManager
+MISSING_SAMPLES = 4         # samples (about 2 min) a known modem is on USB but not in ModemManager
+MISSING_AFTER_BOOT_S = 180  # ModemManager is still probing before this much uptime
 RATE_PER_KEY_S = 600
-RATE_GLOBAL_PER_H = 6
+RATE_GLOBAL_PER_H = 8       # files per hour, follow-ups included
 FOLLOWUP_S = 120
 KEEP_FILES = 30
 KEEP_BYTES = 4 * 1024 * 1024
-EXCERPT_BYTES = 64 * 1024
+EXCERPT_BYTES = 64 * 1024   # per journal excerpt, after masking
+QUERY_BYTES = 4096          # per deep query output, after masking
 EXCERPT_S = 15 * 60
+JOURNAL_LINES = 2000
 CMD_TIMEOUT_S = 5
+JOURNAL_TIMEOUT_S = 6
+RUN_BUDGET_S = 30           # the unit's TimeoutStartSec is 45
 
 # USB ids of the modems the image supports, and the modes that mean trouble.
 KNOWN_USB = {
@@ -93,13 +102,36 @@ def now():
     return float(ENV('CERALIVE_MODEM_CAPTURE_NOW') or time.time())
 
 
+def mono():
+    """Seconds since boot; steady across runs within one boot, unlike the wall clock."""
+    return float(ENV('CERALIVE_MODEM_CAPTURE_MONO') or time.monotonic())
+
+
+DEADLINE = time.monotonic() + RUN_BUDGET_S
+
+
 def run(argv, timeout=CMD_TIMEOUT_S):
+    left = DEADLINE - time.monotonic()
+    if left < 1:
+        return 124, f'{argv[0]}: skipped, run time budget spent'
     try:
         p = subprocess.run(argv, capture_output=True, text=True, errors='replace',
-                           timeout=timeout, check=False)
+                           timeout=min(timeout, left), check=False)
         return p.returncode, p.stdout + p.stderr
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f'{argv[0]}: {exc.__class__.__name__}'
+
+
+def tail_bytes(text, limit):
+    """The last `limit` UTF-8 bytes of text, starting at a line boundary when one is near."""
+    raw = text.encode('utf-8')
+    if len(raw) <= limit:
+        return text
+    cut = raw[-limit:]
+    nl = cut.find(b'\n')
+    if 0 <= nl < 512:
+        cut = cut[nl + 1:]
+    return cut.decode('utf-8', errors='ignore')
 
 
 def readf(path, default=None):
@@ -128,18 +160,34 @@ def parse_kv(text):
     return out
 
 
+def as_list(kv, key):
+    """A list value from parse_kv: `--` (empty) and absent give [], a lone value gives [value]."""
+    v = kv.get(key)
+    if isinstance(v, list):
+        return v
+    return [v] if v else []
+
+
 IMSI_LIKE = re.compile(r'(?<![0-9A-Za-z])\+?\d{10,}[Ff]?(?![0-9A-Za-z])')
 PHONE = re.compile(r'\+\d[\d ().-]{7,}\d')
-CELL_KEY = re.compile(r'^(.*\b(imei|imsi|iccid|equipment-identifier|own-numbers|msisdn|'
-                      r'cell[ _-]?id|tracking[ _-]?area|location[ _-]?area|lac|tac|eid|serialnumber)\b[^:=]*[:=]).*$',
+# North American numbers without a country code: (202) 555-0123, 202-555-0123, 202.555.0123.
+PHONE_NANP = re.compile(r'(?<![\w.:/-])(?:\(\d{3}\) ?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w.:/-])')
+# Everything after the FIRST identifier label on a line goes, so a later label
+# (TAC=... Cell ID=...) cannot leave an earlier value behind.
+CELL_KEY = re.compile(r'^(.*?\b(imei|imsi|iccid|equipment-identifier|own-numbers|msisdn|'
+                      r'cell[ _-]?id|tracking[ _-]?area|location[ _-]?area|lac|tac|eid|serialnumber)\b[^:=\n]*[:=]).*$',
                       re.I | re.M)
-IPV4 = re.compile(r'(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])')
+# A cell or area id written as prose ("cell id changed to 0x1a2b3c").
+CELL_WORDS = re.compile(r'\b(cell[ _-]?id|ci|eci|tac|lac|area[ _-]?code)\b(\W+(?:[a-z]+\W+){0,3}?)'
+                        r'(?=[0-9A-Fa-fx]*\d)(?:0x)?[0-9A-Fa-f]{3,}\b', re.I)
+IPV4 = re.compile(r'(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d|\.\d)')
 IPV6 = re.compile(r'(?<![0-9A-Fa-f:.])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![0-9A-Fa-f:])')
 
 
 def _mask_v4(m):
     a, b = int(m.group(1)), int(m.group(2))
-    special = (a in (10, 127) or (a, b) in ((192, 168), (169, 254), (192, 0))
+    c = int(m.group(3))
+    special = (a in (10, 127) or (a, b) in ((192, 168), (169, 254)) or (a, b, c) == (192, 0, 0)
                or (a == 100 and 64 <= b <= 127) or (a == 172 and 16 <= b <= 31))
     return m.group(0) if special else f'{a}.{b}.x.x'
 
@@ -154,7 +202,9 @@ def _mask_v6(m):
 
 def redact(text):
     text = CELL_KEY.sub(r'\1 <redacted>', text)
+    text = CELL_WORDS.sub(r'\1\2<redacted>', text)
     text = PHONE.sub('<redacted>', text)
+    text = PHONE_NANP.sub('<redacted>', text)
     text = IMSI_LIKE.sub('<redacted>', text)
     text = IPV4.sub(_mask_v4, text)
     return IPV6.sub(_mask_v6, text)
@@ -214,6 +264,13 @@ def board_extras():
     return extras
 
 
+def uptime():
+    try:
+        return float((readf(os.path.join(PROC, 'uptime')) or '').split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
 def sample_modem(dbus_path):
     rc, out = run(['mmcli', '-m', dbus_path, '-K'])
     if rc:
@@ -222,18 +279,19 @@ def sample_modem(dbus_path):
     physdev = kv.get('modem.generic.physdev') or kv.get('modem.generic.device') or ''
     port = os.path.basename(physdev) or f"mm{dbus_path.rsplit('/', 1)[-1]}"
     bearers = []
-    for bpath in kv.get('modem.generic.bearers', []):
+    for bpath in as_list(kv, 'modem.generic.bearers'):
         brc, bout = run(['mmcli', '-b', bpath, '-K'])
         if brc:
             continue
         b = parse_kv(bout)
         bearers.append({
+            'path': bpath.rsplit('/', 1)[-1],
             'connected': b.get('bearer.status.connected') == 'yes',
             'apn': b.get('bearer.properties.apn'),
             'error': b.get('bearer.status.connection-error.name'),
             'error_message': b.get('bearer.status.connection-error.message'),
         })
-    ports = kv.get('modem.generic.ports', [])
+    ports = as_list(kv, 'modem.generic.ports')
     return {
         'port': port, 'mm_index': dbus_path.rsplit('/', 1)[-1],
         'model': kv.get('modem.generic.model'), 'plugin': kv.get('modem.generic.plugin'),
@@ -241,22 +299,28 @@ def sample_modem(dbus_path):
         'control_type': next((p.split()[1].strip('()') for p in ports if p.endswith(('(mbim)', '(qmi)'))), None),
         'state': kv.get('modem.generic.state'), 'failed': kv.get('modem.generic.state-failed-reason'),
         'power': kv.get('modem.generic.power-state'),
-        'tech': ','.join(kv.get('modem.generic.access-technologies', [])) or None,
+        'tech': ','.join(as_list(kv, 'modem.generic.access-technologies')) or None,
         'signal': kv.get('modem.generic.signal-quality.value'),
         'reg': kv.get('modem.3gpp.registration-state'), 'ps': kv.get('modem.3gpp.packet-service-state'),
+        'reject': kv.get('modem.3gpp.network-rejection-error'),
         'operator': kv.get('modem.3gpp.operator-code'), 'sim': bool(kv.get('modem.generic.sim')),
         'bearers': bearers, 'usb': usb_info(port),
     }
 
 
 def take_sample():
-    s = {'t': round(now(), 1), 'boot': readf(os.path.join(PROC, 'sys/kernel/random/boot_id')),
+    s = {'t': round(now(), 1), 'mono': round(mono(), 1),
+         'uptime': uptime(), 'boot': readf(os.path.join(PROC, 'sys/kernel/random/boot_id')),
          'streaming': streaming(), 'modems': {}}
     s.update(board_extras())
     rc, out = run(['mmcli', '-L', '-K'])
     s['mm_ok'] = rc == 0
-    for path in (parse_kv(out).get('modem-list', []) if rc == 0 else []):
-        m = sample_modem(path)
+    for path in (as_list(parse_kv(out), 'modem-list') if rc == 0 else []):
+        try:
+            m = sample_modem(path)
+        except Exception as exc:   # one odd modem must not cost the sample of the others
+            print(f'modem {path.rsplit("/", 1)[-1]}: unreadable ({exc.__class__.__name__})', flush=True)
+            continue
         if m:
             s['modems'][m['port']] = m
     s['usb_known'] = known_usb()
@@ -267,6 +331,12 @@ def tuple_of(m):
     b = m['bearers']
     return [m['state'], m['reg'], m['ps'], any(x['connected'] for x in b),
             next((x['error'] for x in b if x['error']), None), m['tech'], m['operator']]
+
+
+def new_errors(before, after):
+    """Connection errors in `after` that `before` did not show for the same bearer."""
+    seen = {(x.get('path'), x.get('apn'), x['error']) for x in before}
+    return [x for x in after if x['error'] and (x.get('path'), x.get('apn'), x['error']) not in seen]
 
 
 def detect(prev, cur, state):
@@ -284,14 +354,21 @@ def detect(prev, cur, state):
         if n == UNREGISTERED_LONG:
             fired.append((port, 'unregistered_long'))
         if not p:
+            # A modem that appeared during this boot (after a re-probe) with a
+            # connection error already set: that error is new to us.
+            if prev and new_errors([], m['bearers']):
+                fired.append((port, 'connect_error'))
             continue
         if p['reg'] in REGISTERED and m['reg'] not in REGISTERED:
             fired.append((port, 'registration_lost'))
             lost.append(port)
-        if p['state'] in DATA_STATES and m['state'] not in DATA_STATES:
+        # Data is lost when the modem leaves `connected` or a bearer that was
+        # connected is no longer (disconnected, or replaced between samples).
+        was_up = {x.get('path') for x in p['bearers'] if x['connected']}
+        now_up = {x.get('path') for x in m['bearers'] if x['connected']}
+        if (p['state'] in DATA_STATES and m['state'] not in DATA_STATES) or (was_up - now_up):
             fired.append((port, 'data_lost'))
-        perr = {x['error'] for x in p['bearers']}
-        if any(x['error'] and x['error'] not in perr for x in m['bearers']):
+        if new_errors(p['bearers'], m['bearers']):
             fired.append((port, 'connect_error'))
     for k in [k for k in state['unreg'] if k not in cur['modems']]:
         del state['unreg'][k]
@@ -309,8 +386,9 @@ def detect(prev, cur, state):
             fired.append((port, 'abnormal_usb_mode'))
         elif p and (p['devnum'], p['id']) != (u['devnum'], u['id']):
             fired.append((port, 'usb_reenumerated'))
-        n = state['missing'].get(port, 0) + 1 if cur['mm_ok'] and port not in cur['modems'] \
-            and u['id'] not in ABNORMAL_USB else 0
+        booting = cur.get('uptime') is not None and cur['uptime'] < MISSING_AFTER_BOOT_S
+        n = state['missing'].get(port, 0) + 1 if cur['mm_ok'] and prev.get('mm_ok') and not booting \
+            and port not in cur['modems'] and u['id'] not in ABNORMAL_USB else 0
         state['missing'][port] = n
         if n == MISSING_SAMPLES:
             fired.append((port, 'modem_missing'))
@@ -319,24 +397,38 @@ def detect(prev, cur, state):
     return fired
 
 
-def allowed(state, port, trig, t):
-    key = f'{port}:{trig}'
-    if t - state['last'].get(key, -1e12) < RATE_PER_KEY_S:
-        return False
+def cooled(state, port, trig, t):
+    """True when this port and trigger has not had a snapshot for RATE_PER_KEY_S."""
+    return t - state['last'].get(f'{port}:{trig}', -1e12) >= RATE_PER_KEY_S
+
+
+def room(state, t, files):
+    """True when `files` more snapshots fit in the hourly budget (each file counts once)."""
     state['recent'] = [x for x in state['recent'] if t - x < 3600]
-    if len(state['recent']) >= RATE_GLOBAL_PER_H:
-        return False
-    state['last'][key] = t
-    state['recent'].append(t)
-    return True
+    return len(state['recent']) + files <= RATE_GLOBAL_PER_H
+
+
+def plan(state, fired, t):
+    """The triggers that get a snapshot now, or []. A trigger snapshot reserves its
+    follow-up, so one incident is two files, however many triggers it fired."""
+    fresh = [f for f in fired if cooled(state, f[0], f[1], t)]
+    if not fresh or not room(state, t, 2):
+        return []
+    for port, trig in fired:
+        state['last'][f'{port}:{trig}'] = t
+    state['recent'] += [t, t]
+    return fresh
 
 
 def excerpt(argv, since, filt=None):
     rc, out = run(argv + [f'--since=@{int(since)}', '--no-pager', '-o', 'short-iso-precise',
-                          '-n', '4000'], timeout=10)
+                          '-n', str(JOURNAL_LINES)], timeout=JOURNAL_TIMEOUT_S)
     lines = [ln for ln in out.splitlines() if not filt or filt.search(ln)]
-    text = '\n'.join(lines)
-    return text[-EXCERPT_BYTES:] if len(text) > EXCERPT_BYTES else text
+    return tail_bytes(redact('\n'.join(lines)), EXCERPT_BYTES)
+
+
+def query(argv):
+    return tail_bytes(redact(run(argv)[1]), QUERY_BYTES)
 
 
 def usb_tree(port):
@@ -359,14 +451,14 @@ def usb_tree(port):
 def deep(m):
     d = {}
     if m.get('mm_index') is not None:
-        d['signal'] = run(['mmcli', '-m', m['mm_index'], '--signal-get', '-K'])[1][-4096:]
+        d['signal'] = query(['mmcli', '-m', m['mm_index'], '--signal-get', '-K'])
     dev = f"/dev/{m['control']}" if m.get('control') else None
     if dev and m.get('control_type') == 'mbim':
         for q in ('--query-registration-state', '--query-packet-service-state', '--query-signal-state'):
-            d[q[2:]] = run(['mbimcli', '-p', '-d', dev, q])[1][-4096:]
+            d[q[2:]] = query(['mbimcli', '-p', '-d', dev, q])
     elif dev and m.get('control_type') == 'qmi':
         for q in ('--nas-get-serving-system', '--nas-get-system-info', '--wds-get-packet-service-status'):
-            d[q[2:]] = run(['qmicli', '-p', '-d', dev, q])[1][-4096:]
+            d[q[2:]] = query(['qmicli', '-p', '-d', dev, q])
     return d
 
 
@@ -386,8 +478,10 @@ def snapshot(kind, fired, cur, ring, prev, t):
         m = cur['modems'].get(port) or (prev or {}).get('modems', {}).get(port) or {}
         snap['modems'][port] = {'usb_tree': usb_tree(port),
                                 'deep': deep(m) if port in cur['modems'] else {}}
-    name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(t))}-{kind}-{fired[0][1]}.json.gz"
     os.makedirs(LOG_DIR, exist_ok=True)
+    # The sequence number orders files even when the wall clock was wrong at write time.
+    name = (f"{next_seq():06d}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(t))}"
+            f"-{kind}-{fired[0][1]}.json.gz")
     tmp = os.path.join(LOG_DIR, f'.{name}.tmp')
     with gzip.open(tmp, 'wt', encoding='utf-8') as fh:
         json.dump(redact_obj(snap), fh, separators=(',', ':'))
@@ -396,10 +490,35 @@ def snapshot(kind, fired, cur, ring, prev, t):
     return name
 
 
+SNAP_NAME = re.compile(r'^(\d{6})-.*\.json\.gz$')
+
+
+def snapshot_files():
+    """Snapshot paths, oldest first by sequence number."""
+    found = []
+    for name in os.listdir(LOG_DIR) if os.path.isdir(LOG_DIR) else []:
+        m = SNAP_NAME.match(name)
+        if m:
+            found.append((int(m.group(1)), os.path.join(LOG_DIR, name)))
+    return [p for _, p in sorted(found)]
+
+
+def next_seq():
+    files = snapshot_files()
+    return (int(os.path.basename(files[-1])[:6]) + 1) % 1000000 if files else 1
+
+
 def prune():
-    files = sorted(glob.glob(os.path.join(LOG_DIR, '*.json.gz')))
+    """Drop leftovers of an interrupted write, then the oldest files over the caps.
+    The newest file always stays, so the sequence keeps counting."""
+    for tmp in glob.glob(os.path.join(LOG_DIR, '.*.tmp')):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    files = snapshot_files()
     sizes = {f: os.path.getsize(f) for f in files}
-    while files and (len(files) > KEEP_FILES or sum(sizes[f] for f in files) > KEEP_BYTES):
+    while len(files) > 1 and (len(files) > KEEP_FILES or sum(sizes[f] for f in files) > KEEP_BYTES):
         os.unlink(files.pop(0))
 
 
@@ -424,15 +543,16 @@ def main():
     os.makedirs(RUN_DIR, exist_ok=True)
     state_path, ring_path = os.path.join(RUN_DIR, 'state.json'), os.path.join(RUN_DIR, 'ring.json')
     state = load(state_path, {})
+    ring = load(ring_path, [])
+    cur = take_sample()
+    if state.get('boot') != cur['boot']:
+        state, ring = {'boot': cur['boot']}, []      # counters, cooldowns and ring are per boot
     for k, v in (('unreg', {}), ('missing', {}), ('last', {}), ('recent', []), ('followups', []),
                  ('tuples', {})):
         state.setdefault(k, v)
-    ring = load(ring_path, [])
-    cur = take_sample()
     prev = ring[-1] if ring and ring[-1].get('boot') == cur['boot'] else None
     ring = (ring + [redact_obj(cur)])[-RING_SAMPLES:]
-    save(ring_path, ring)
-    t = cur['t']
+    t, mt = cur['t'], cur['mono']
 
     for port, m in cur['modems'].items():
         tup = tuple_of(m)
@@ -447,17 +567,22 @@ def main():
         del state['tuples'][port]
         print(f'modem {port}: gone from ModemManager', flush=True)
 
-    fired = [f for f in detect(prev, cur, state) if allowed(state, f[0], f[1], t)]
+    fired = plan(state, detect(prev, cur, state), mt)
     if fired:
         name = snapshot('trigger', fired, cur, ring, prev, t)
         print(f"capture {name}: {' '.join(f'{p}:{tr}' for p, tr in fired)}", flush=True)
-        state['followups'].append({'due': t + FOLLOWUP_S, 'fired': fired})
-    due = [f for f in state['followups'] if f['due'] <= t]
-    state['followups'] = [f for f in state['followups'] if f['due'] > t][-4:]
-    for f in due[:1]:
-        name = snapshot('followup', [tuple(x) for x in f['fired']], cur, ring, prev, t)
+        state['followups'].append({'due': mt + FOLLOWUP_S, 'fired': fired})
+    # Every follow-up that is due goes into one file; its slot was reserved with the trigger.
+    due = [f for f in state['followups'] if f['due'] <= mt]
+    state['followups'] = [f for f in state['followups'] if f['due'] > mt]
+    if due:
+        merged = list(dict.fromkeys(tuple(x) for f in due for x in f['fired']))
+        name = snapshot('followup', merged, cur, ring, prev, t)
         print(f'capture {name}: follow-up', flush=True)
+    # Saved last: a run cut short leaves the previous sample in place, so the
+    # next run sees the same transition again instead of losing it.
     save(state_path, state)
+    save(ring_path, ring)
     return 0
 
 
