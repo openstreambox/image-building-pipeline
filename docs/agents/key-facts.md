@@ -3797,16 +3797,31 @@ skips the fallback hold. `unarmed-install` (any other unactivated record,
 including status `pending` after a crash, a lost or mismatched marker, a manual
 or hawkBit install): passes gate 4 and stays behind the fallback hold, so it
 mirrors after three healthy boots or `confirm`. Before this, any such record
-refused `other-slot-pending-activation` forever. Kernel staging keeps the strict
-rule and refuses every non-clean disposition until a mirror clears it.
+refused `other-slot-pending-activation` forever. "Not activated" uses the
+activation helper's rule: the install timestamp is later than the activation
+timestamp. Kernel staging keeps the strict rule and refuses every non-clean
+disposition until a mirror consumes it.
 
-After a mirror over a non-clean record, slot-sync runs `rauc status mark-active
-other` then `mark-active booted`. That writes an activation newer than the
-install, so the record reads as consumed, while the net boot order stays booted
-first. SIGTERM is deferred between the two calls and both always run; a failed
-`mark-active booted` exits 1 naming the risk that the mirror boots next. The
-bundle fields of the mirrored slot stay RAUC's old values; RAUC has no interface
-to rewrite them, so `sync-receipt.json` stays the authority for its content.
+Outside `check`, gate 4 first takes the activation helper's lock
+(`/run/lock/ceralive-rauc-activate.lock`, non-blocking) and holds it until the
+record is consumed, so no arm can land between classification and the mirror.
+A busy lock refuses `activation-lock-busy`; an `activation-armed` marker that is
+not a readable file refuses `activation-marker-unreadable` for an otherwise
+unarmed install.
+
+Before the first byte of a non-clean slot changes, `run` consumes the record:
+after `mark-bad other` it runs `rauc status mark-active other`, `mark-active
+booted` and `mark-bad other` again. The activation is then newer than the
+install, so neither the helper nor CeraUI can arm an interrupted or finished
+mirror as that bundle, and the booted slot stays primary with the target out of
+the boot order. The three RAUC clients ignore SIGTERM (the unit stops its whole
+control group) and always run; a SIGTERM during them aborts with exit 143 before
+the mirror. Slot-sync re-reads RAUC status afterwards; if the record still reads
+as not activated (the clock is behind the install stamp) it refuses
+`other-slot-activation-not-recorded` with the slot bad and unchanged. A failed
+call exits 1 naming the slot state. The bundle fields of the mirrored slot stay
+RAUC's old values; RAUC has no interface to rewrite them, so `sync-receipt.json`
+stays the authority for its content.
 
 `/usr/libexec/ceralive/ceralive-slot-sync check` reports `fallback-hold` when the
 next mirror would be held. Root can run

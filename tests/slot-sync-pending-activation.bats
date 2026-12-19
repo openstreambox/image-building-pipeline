@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 # An unactivated install record on the other slot either refuses with a named,
-# bounded reason or is mirrored over and recorded as consumed. Never forever.
+# bounded reason or is recorded as consumed before the mirror changes a byte.
+# Never forever, and never armable again once the slot's bytes may change.
 
 setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/.." && pwd)"
@@ -8,31 +9,68 @@ setup() {
   source "${BATS_TEST_DIRNAME}/lib/kernel-stage-fixture.sh"
   stage_fixture_init
   STAGE_FIXTURE_UNCONFIRMED=1 stage_fixture_reset
-  # RAUC's mark-active sets the slot's activation stamp and count, nothing else
-  # in slot_status; the fixture boot order is the booted slot first.
+  # RAUC 1.15 with boot-state-core: mark-bad drops the slot from the boot order,
+  # mark-good appends it, and mark-active stamps its activation and moves it to
+  # the front. The shell status carries the keys the activation helper reads.
+  printf 'rootfs.0 rootfs.1\n' >"${FIXTURE}/boot-order"
   cat >"${WORK}/mirror-rauc" <<'SH'
 #!/bin/bash
+order() {
+  local -a slots
+  read -r -a slots <"${FIXTURE}/boot-order"
+  case "$1" in
+    remove) slots=($(printf '%s\n' "${slots[@]}" | grep -vx "$2")) ;;
+    append) printf '%s\n' "${slots[@]}" | grep -qx "$2" || slots+=("$2") ;;
+    front) slots=("$2" $(printf '%s\n' "${slots[@]}" | grep -vx "$2")) ;;
+  esac
+  printf '%s\n' "${slots[*]}" >"${FIXTURE}/boot-order"
+  jq -c --arg primary "${slots[0]:-}" '.boot_primary = $primary' "${FIXTURE}/rauc.json" >"${FIXTURE}/rauc.json.new" \
+    && mv "${FIXTURE}/rauc.json.new" "${FIXTURE}/rauc.json"
+}
 activate() {
-  jq -c --arg slot "$1" '.slots |= map(if has($slot) then .[$slot].slot_status |=
-    (.activated = {"timestamp": "2026-12-19T09:00:00Z", "count": ((.activated.count // 0) + 1)}) else . end)' \
+  jq -c --arg slot "$1" --arg stamp "${ACTIVATION_STAMP:-2026-12-19T09:00:00Z}" '.slots |= map(if has($slot) then .[$slot].slot_status |=
+    (.activated = {"timestamp": $stamp, "count": ((.activated.count // 0) + 1)}) else . end)' \
     "${FIXTURE}/rauc.json" >"${FIXTURE}/rauc.json.new" && mv "${FIXTURE}/rauc.json.new" "${FIXTURE}/rauc.json"
+  order front "$1"
+}
+shell_status() {
+  jq -r 'def q: "'"'"'" + (. // "" | tostring) + "'"'"'";
+    [.slots[] | to_entries[0]] as $s
+    | "RAUC_SYSTEM_BOOTED_BOOTNAME=\(.booted | q)",
+      "RAUC_BOOT_PRIMARY=\(.boot_primary | q)",
+      "RAUC_SYSTEM_SLOTS=\([$s[].key] | join(" ") | q)",
+      "RAUC_SLOTS=\([range(1; ($s | length) + 1) | tostring] | join(" ") | q)",
+      ($s | to_entries[] | (.key + 1 | tostring) as $i | .value.value as $v
+        | "RAUC_SLOT_BOOTNAME_\($i)=\($v.bootname | q)",
+          "RAUC_SLOT_STATE_\($i)=\($v.state | q)",
+          "RAUC_SLOT_STATUS_STATUS_\($i)=\($v.slot_status.status | q)",
+          "RAUC_SLOT_STATUS_INSTALLED_TIMESTAMP_\($i)=\($v.slot_status.installed.timestamp | q)",
+          "RAUC_SLOT_STATUS_INSTALLED_COUNT_\($i)=\($v.slot_status.installed.count | q)",
+          "RAUC_SLOT_STATUS_ACTIVATED_TIMESTAMP_\($i)=\($v.slot_status.activated.timestamp | q)")' \
+    "${FIXTURE}/rauc.json"
 }
 case "$*" in
-  'status --detailed --output-format=json') cat "${FIXTURE}/rauc.json" ;;
-  'status mark-bad other'|'status mark-good other') printf '%s\n' "$*" >>"${FIXTURE}/mirror-writes" ;;
+  'status --detailed --output-format=json') cat "${FIXTURE}/rauc.json"; exit 0 ;;
+  'status --detailed --output-format=shell') shell_status; exit 0 ;;
+esac
+printf '%s\n' "$*" >>"${FIXTURE}/mirror-writes"
+case "$*" in
+  'status mark-bad other') order remove rootfs.1 ;;
+  'status mark-good other') order append rootfs.1 ;;
   'status mark-active other')
-    printf '%s\n' "$*" >>"${FIXTURE}/mirror-writes"
-    [[ "${TERM_DURING_ACTIVATION:-0}" != 1 ]] || kill -TERM "${PPID}"
+    # The unit stops its whole control group; this client must outlive that.
+    [[ "${TERM_DURING_ACTIVATION:-0}" != 1 ]] || kill -TERM "${PPID}" "$$"
     activate rootfs.1 ;;
-  'status mark-active booted')
-    printf '%s\n' "$*" >>"${FIXTURE}/mirror-writes"
-    activate rootfs.0 ;;
+  'status mark-active booted') activate rootfs.0 ;;
   *) exit 2 ;;
 esac
 SH
   chmod +x "${WORK}/mirror-rauc"
+  mkdir -p "${WORK}/helper-bin"
+  ln -s "${WORK}/mirror-rauc" "${WORK}/helper-bin/rauc"
   printf '#!/bin/bash\n' >"${FIXTURE}/bin/logger"
   chmod +x "${FIXTURE}/bin/logger"
+  export CERALIVE_STREAMING_MARKER="${FIXTURE}/streaming"
   healthy_boot 1
 }
 
@@ -57,6 +95,11 @@ other_installed() {
 
 arm() { printf '%s' "$1" >"${FIXTURE}/state/activation-armed"; }
 
+# The real activation helper, against the same RAUC record.
+helper() {
+  PATH="${WORK}/helper-bin:${PATH}" bash "${REPO}/mkosi/runtime/ceralive-rauc-activate.sh" "$@"
+}
+
 mirror() {
   RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN=/usr/bin/rsync "${CERALIVE_SLOT_SYNC_LIB}" "$1"
 }
@@ -68,9 +111,10 @@ check_field() {
 }
 
 consumed() {
-  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-good other\nstatus mark-active other\nstatus mark-active booted' ]
+  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-active other\nstatus mark-active booted\nstatus mark-bad other\nstatus mark-good other' ]
+  [ "$(cat "${FIXTURE}/boot-order")" = 'rootfs.0 rootfs.1' ]
   check_field '.other_slot_disposition == "clean" and .other_slot_activated'
-  jq -e '.slots[1]["rootfs.1"].slot_status.activated.timestamp > .slots[1]["rootfs.1"].slot_status.installed.timestamp' \
+  jq -e '.boot_primary == "rootfs.0" and .slots[1]["rootfs.1"].slot_status.activated.timestamp > .slots[1]["rootfs.1"].slot_status.installed.timestamp' \
     "${FIXTURE}/rauc.json"
 }
 
@@ -81,7 +125,7 @@ consumed() {
   run mirror run
   [ "$status" -eq 0 ]
   [[ "$output" == *"failed install (rootfs.1 2026-12-18T10:00:00Z 3)"* ]]
-  [[ "$output" == *"replaced the unactivated install record on rootfs.1"* ]]
+  [[ "$output" == *"recorded the unactivated install on rootfs.1 as activated before overwriting it"* ]]
   consumed
   [ "$(jq -r .target_slot "${CERALIVE_SYNC_RECEIPT_FILE}")" = rootfs.1 ]
 }
@@ -136,21 +180,93 @@ consumed() {
   consumed
 }
 
-@test "SIGTERM between the two activations waits until the booted slot is primary again" {
+@test "an interrupted mirror leaves nothing the activation helper will arm" {
+  other_installed ok
+  # Isolate the RAUC record: no stale overlay may be what stops the helper.
+  rm "${FIXTURE}/state/slot-overlay-B.json"
+  run helper --arm
+  [ "$status" -eq 0 ]
+  run helper --disarm
+  [ "$status" -eq 0 ]
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  printf '#!/bin/bash\nkill -TERM "${PPID}"\nsleep 5\n' >"${WORK}/rsync-interrupted"
+  chmod +x "${WORK}/rsync-interrupted"
+  run env RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN="${WORK}/rsync-interrupted" "${CERALIVE_SLOT_SYNC_LIB}" run
+  [ "$status" -eq 143 ]
+  [[ "$output" == *"SIGTERM received — aborting; target slot stays bad"* ]]
+  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
+  [ ! -e "${FIXTURE}/state/slot-overlay-B.json" ]
+  run helper --arm
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"other rootfs already activated; no pending install"* ]]
+  [ ! -e "${FIXTURE}/state/activation-armed" ]
+}
+
+@test "SIGTERM to the whole group while recording the activation completes all three RAUC calls" {
   other_installed failed
   run env TERM_DURING_ACTIVATION=1 RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN=/usr/bin/rsync \
     "${CERALIVE_SLOT_SYNC_LIB}" run
+  [ "$status" -eq 143 ]
+  [[ "$output" == *"SIGTERM received while recording the activation — aborting; rootfs.1 is bad and unchanged"* ]]
+  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-active other\nstatus mark-active booted\nstatus mark-bad other' ]
+  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
+  jq -e '.boot_primary == "rootfs.0"' "${FIXTURE}/rauc.json"
+  [ "$(cat "${CERALIVE_SYNC_RECEIPT_FILE}")" = '{"old":"receipt"}' ]
+  # The record is consumed and reads as clean, so the usual bounded hold applies
+  # and the next run mirrors without another activation.
+  rm "${FIXTURE}/mirror-writes"
+  check_field '.other_slot_disposition == "clean" and .refuse_reason == "fallback-hold"'
+  run mirror confirm
   [ "$status" -eq 0 ]
-  [[ "$output" == *"SIGTERM deferred until the booted slot is primary again"* ]]
-  consumed
+  run mirror run
+  [ "$status" -eq 0 ]
+  [ "$(cat "${FIXTURE}/mirror-writes")" = $'status mark-bad other\nstatus mark-good other' ]
 }
 
-@test "a failed second activation is reported, never a silent success" {
+@test "a clock behind the install stamp refuses before any byte changes" {
   other_installed failed
-  sed -i "s/^    activate rootfs.0 ;;/    exit 1 ;;/" "${WORK}/mirror-rauc"
+  run env ACTIVATION_STAMP=2026-12-18T09:00:00Z RAUC_BIN="${WORK}/mirror-rauc" RSYNC_BIN=/usr/bin/rsync \
+    "${CERALIVE_SLOT_SYNC_LIB}" run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"is the clock behind the install stamp?"* ]]
+  [[ "$output" == *"refuse: other-slot-activation-not-recorded"* ]]
+  [[ "$output" != *"beginning destructive mirror"* ]]
+  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
+  [ "$(cat "${CERALIVE_SYNC_RECEIPT_FILE}")" = '{"old":"receipt"}' ]
+}
+
+@test "an activation in progress makes the mirror refuse instead of racing the arm" {
+  other_installed ok
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  run flock -x "${CERALIVE_ACTIVATION_LOCK}" bash -c \
+    'RAUC_BIN="$1" RSYNC_BIN=/usr/bin/rsync "${CERALIVE_SLOT_SYNC_LIB}" run' _ "${WORK}/mirror-rauc"
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"refuse: activation-lock-busy"* ]]
+  [ ! -e "${FIXTURE}/mirror-writes" ]
+  check_field '.other_slot_disposition == "unarmed-install"'
+}
+
+@test "an unreadable activation marker refuses rather than mirroring a possibly armed install" {
+  other_installed ok
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  mkdir "${FIXTURE}/state/activation-armed"
+  run mirror run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"refuse: activation-marker-unreadable"* ]]
+  [ ! -e "${FIXTURE}/mirror-writes" ]
+}
+
+@test "a failed second activation is reported with the slot still bad, never a silent success" {
+  other_installed failed
+  sed -i "s/^  'status mark-active booted') activate rootfs.0 ;;/  'status mark-active booted') exit 1 ;;/" "${WORK}/mirror-rauc"
   run mirror run
   [ "$status" -eq 1 ]
-  [[ "$output" == *"mark-active booted failed (rc=1); rootfs.1 holds the verified mirror and may boot next"* ]]
+  [[ "$output" == *"mark-active booted failed (rc=1); rootfs.1 is bad and unchanged"* ]]
+  [[ "$output" != *"beginning destructive mirror"* ]]
+  [ "$(cat "${FIXTURE}/boot-order")" = rootfs.0 ]
 }
 
 @test "kernel staging refuses any unactivated install until a mirror records it as consumed" {

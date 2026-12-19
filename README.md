@@ -1431,6 +1431,8 @@ running slot, including after rollback. Only the healthcheck may confirm the
 booted slot; slot-sync may mark only the verified mirrored other slot good.
 It refuses only while the other slot holds an armed, not yet activated install;
 a failed install mirrors at once and an unarmed one waits for the fallback hold.
+Before mirroring over either it records the install as activated, so the
+activation helper can never select the overwritten slot as that bundle.
 
 The [kernel stager](docs/kernel-staging.md) [PARTIAL: host contract, not board
 qualification] prepares a new kernel only in the other slot. It requires the

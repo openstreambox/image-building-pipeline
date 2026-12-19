@@ -47,9 +47,11 @@ other slot's current install timestamp and count. It mirrors over a `failed`
 install at once, since that slot's old content is already gone. Any other
 unactivated install (an unarmed external install, a lost or mismatched marker,
 a `pending` record after a crash) is kept for the fallback hold, then mirrored.
-After such a mirror it runs `rauc status mark-active other` and `mark-active
-booted`, so the record no longer reads as pending and the booted slot stays
-primary.
+It holds this helper's activation lock from that decision until it has recorded
+the install as consumed, and refuses if the lock is busy. Before the mirror
+changes any byte it runs `rauc status mark-active other`, `mark-active booted`
+and `mark-bad other`, so the record no longer reads as pending, `--arm` refuses
+it even after an interrupted mirror, and the booted slot stays primary.
 
 The pinned RAUC 1.15.2 retains `activate-installed=false`, which requires manual activation,
 and `rauc status mark-active other` as selecting the other slot for the next boot:

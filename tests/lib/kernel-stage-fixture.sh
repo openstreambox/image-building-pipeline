@@ -21,6 +21,7 @@ stage_fixture_init() {
   export CERALIVE_SLOT_SYNC_EXCLUDE="${REPO}/mkosi/runtime/ceralive-slot-sync.exclude"
   export CERALIVE_UPDATE_STATE_DIR="${FIXTURE}/state"
   export CERALIVE_UPDATE_LOCK_PATH="${FIXTURE}/update.lock"
+  export CERALIVE_ACTIVATION_LOCK="${FIXTURE}/activation.lock"
   export CERALIVE_DPKG_LOCK_FRONTEND="${FIXTURE}/dpkg.lock"
   export CERALIVE_PARTLABEL_DIR="${FIXTURE}/by-partlabel"
   export CERALIVE_PARTLABEL_FAILURE="${FIXTURE}/partlabel-failed"

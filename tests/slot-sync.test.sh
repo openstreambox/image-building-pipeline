@@ -200,6 +200,7 @@ export SYNC_BIN="${WORK}/bin/sync"
 export SHA256SUM_BIN="sha256sum"
 
 export CERALIVE_UPDATE_LOCK_PATH="${WORK}/run/lock/ceralive-update.lock"
+export CERALIVE_ACTIVATION_LOCK="${WORK}/run/lock/ceralive-rauc-activate.lock"
 export CERALIVE_DPKG_LOCK_FRONTEND="${WORK}/run/lock/dpkg-lock-frontend"
 export CERALIVE_PARTLABEL_FAILURE="${WORK}/run/partlabel-guard.failed"
 export CERALIVE_SLOT_SYNC_DATA_ROOT="${WORK}/data"
@@ -957,6 +958,7 @@ if real_slot_sync_available; then
       SHA256SUM_BIN=sha256sum \
       RAUC_JSON_FIXTURE="${RAUC_JSON_FIXTURE}" \
       CERALIVE_UPDATE_LOCK_PATH="${CERALIVE_UPDATE_LOCK_PATH}" \
+      CERALIVE_ACTIVATION_LOCK="${CERALIVE_ACTIVATION_LOCK}" \
       CERALIVE_DPKG_LOCK_FRONTEND="${CERALIVE_DPKG_LOCK_FRONTEND}" \
       CERALIVE_PARTLABEL_FAILURE="${CERALIVE_PARTLABEL_FAILURE}" \
       CERALIVE_SLOT_SYNC_DATA_ROOT="${CERALIVE_SLOT_SYNC_DATA_ROOT}" \
