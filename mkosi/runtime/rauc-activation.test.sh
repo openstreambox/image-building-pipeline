@@ -153,7 +153,11 @@ if ! SYSTEMD_UNIT_PATH="$TMP/root/etc/systemd/system:$TMP/root/usr/lib/systemd/s
   command cat "$TMP/manager-dump"
   fail 'offline systemd manager dump'
 fi
-if ! grep -A 65 'ceralive-rauc-activate.service:' "$TMP/manager-dump" | grep -Fq 'Conflicts: shutdown.target'; then
+# Read whole files, never a producer piped into `grep -q`: grep exits at its
+# first match, the producer's next write takes SIGPIPE (status 141), and
+# pipefail turns a correct match into a failure.
+grep -A 65 'ceralive-rauc-activate.service:' "$TMP/manager-dump" >"$TMP/manager-unit" || true
+if ! grep -Fq 'Conflicts: shutdown.target' "$TMP/manager-unit"; then
   fail 'implicit Conflicts=shutdown.target not observed in offline manager dump'
 fi
 ok 'offline systemd manager: implicit Conflicts=shutdown.target'
@@ -175,7 +179,10 @@ EOF
 mkdir -p "$TMP/root/etc/systemd/system/multi-user.target.wants"
 ln -s ../ceralive-rauc-activate.service "$TMP/root/etc/systemd/system/multi-user.target.wants/ceralive-rauc-activate.service"
 ln -s ../zz-activate-probe.service "$TMP/root/etc/systemd/system/multi-user.target.wants/zz-activate-probe.service"
-if ! systemd-analyze verify --root "$TMP/root" multi-user.target 2>&1 | grep -Fq 'Found ordering cycle'; then
+systemd-analyze verify --root "$TMP/root" multi-user.target >"$TMP/probe-verify" 2>&1 \
+  || { command cat "$TMP/probe-verify"; fail 'ordering probe verify'; }
+if ! grep -Fq 'Found ordering cycle' "$TMP/probe-verify"; then
+  command cat "$TMP/probe-verify" >&2
   fail 'ordering probe did not observe activation After=rauc.service'
 fi
 ok 'dynamic ordering probe: activation is after RAUC'
