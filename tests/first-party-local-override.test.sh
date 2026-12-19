@@ -363,6 +363,44 @@ else
   bad "+osb pin without an override directory was not refused: $(<"${WORK}/rebuild-unset.log") $(cat "${CALLS}" 2>/dev/null)"
 fi
 
+# A rebuild from a commit after the release (X.Y.Z+gitYYYYMMDD.<commit>.osbN) has no "+osb" in
+# it but is the same kind of pin: only the reviewed bytes, and never fetched.
+make_deb modemmanager 1.0+git20261218.e4fa335.osb1 arm64 "${WORK}/rebuild/git-reviewed.deb"
+printf 'modemmanager[arm64]=1.0+git20261218.e4fa335.osb1\nmodemmanager=1.0\n' >"${WORK}/rebuild-git-pins"
+printf '%s  modemmanager_1.0+git20261218.e4fa335.osb1_arm64.deb\n' \
+  "$(sha256sum "${WORK}/rebuild/git-reviewed.deb" | cut -d' ' -f1)" >"${WORK}/rebuild-git-sha"
+export TEST_REBUILD_PINS="${WORK}/rebuild-git-pins" TEST_REBUILD_SHA="${WORK}/rebuild-git-sha"
+if rebuild_case git-reviewed "${WORK}/rebuild/git-reviewed.deb"; then
+  ok 'reviewed +git….osbN rebuild with the listed version and sha256 is accepted'
+else
+  bad "reviewed +git….osbN rebuild rejected: $(<"${WORK}/rebuild-git-reviewed.log")"
+fi
+if ! rebuild_case git-released "${WORK}/rebuild/released.deb" \
+   && grep -Fq 'is not the reviewed rebuild modemmanager=1.0+git20261218.e4fa335.osb1' "${WORK}/rebuild-git-released.log"; then
+  ok 'a +git….osbN pin refuses the released version'
+else
+  bad "+git….osbN pin accepted the released version: $(<"${WORK}/rebuild-git-released.log")"
+fi
+printf '%s  modemmanager_1.0+git20261218.e4fa335.osb1_arm64.deb\n' \
+  "$(sha256sum "${WORK}/rebuild/released.deb" | cut -d' ' -f1)" >"${WORK}/rebuild-git-sha-other"
+export TEST_REBUILD_SHA="${WORK}/rebuild-git-sha-other"
+if ! rebuild_case git-other-bytes "${WORK}/rebuild/git-reviewed.deb" \
+   && grep -Fq 'has sha256' "${WORK}/rebuild-git-other-bytes.log"; then
+  ok 'a +git….osbN pin refuses bytes other than the reviewed sha256'
+else
+  bad "+git….osbN pin accepted unreviewed bytes: $(<"${WORK}/rebuild-git-other-bytes.log")"
+fi
+export TEST_REBUILD_SHA="${WORK}/rebuild-git-sha"
+rm -f "${CALLS}"
+if ! PATH="${STUB}:${PATH}" rebuild_case git-no-local "" \
+   && grep -Fq 'modemmanager=1.0+git20261218.e4fa335.osb1 is a reviewed downstream rebuild' "${WORK}/rebuild-git-no-local.log" \
+   && [[ ! -e "${CALLS}" ]]; then
+  ok 'a +git….osbN pin without its local file is refused before any download'
+else
+  bad "+git….osbN pin without a local file was not refused up front: $(<"${WORK}/rebuild-git-no-local.log") $(cat "${CALLS}" 2>/dev/null)"
+fi
+export TEST_REBUILD_PINS="${WORK}/rebuild-pins" TEST_REBUILD_SHA="${WORK}/rebuild-sha"
+
 # Reviewed Debian rebuilds (manifests/debian-rebuild-debs.txt): Debian package names the
 # override accepts only at the listed version and bytes, and requires for that architecture.
 DR="${WORK}/debian-rebuild"

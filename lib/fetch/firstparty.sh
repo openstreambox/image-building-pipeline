@@ -187,6 +187,13 @@ validate_first_party_staged_debs() {
   log_success "first-party: staged ${staged_total} .deb(s) from ${APT_CERALIVE_URL}/dists/${CHANNEL}/binary-${ARCH}/"
 }
 
+# first_party_is_downstream_rebuild <version> — true for a downstream rebuild version: one that
+# ends in +osbN, or in .osbN after a +gitYYYYMMDD.<commit> build from a commit after a release
+# (4.3.0+git20261218.e4fa335.osb5). Such a version exists only as a reviewed local file.
+first_party_is_downstream_rebuild() {
+  [[ "$1" =~ [+.]osb[1-9][0-9]*$ ]]
+}
+
 # first_party_reviewed_rebuild_sha <package_version_arch.deb> — the reviewed sha256 rows for a
 # downstream rebuild that apt.ceralive.tv does not carry (nothing when the manifest is missing).
 first_party_reviewed_rebuild_sha() {
@@ -275,7 +282,7 @@ first_party_local_overrides() {
       || die "first-party local override architecture/identity mismatch for ${pkg}: ${deb_arch} (expected ${ARCH})"
     overridden["${pkg}"]="${version}"
     sha="$(sha256sum "${file}" | cut -d' ' -f1)"
-    # A package pinned to a downstream rebuild (+osbN) accepts only that version and the one
+    # A package pinned to a downstream rebuild (+osbN or +git….osbN) accepts only that version and the one
     # reviewed sha256 listed for it; a missing manifest, row or malformed digest refuses it.
     pinned=""
     [[ -n "${rebuild_version[${pkg}]:-}" ]] || pinned="$(first_party_pinned_version "${pkg}")"
@@ -285,7 +292,7 @@ first_party_local_overrides() {
         || die "first-party local override ${pkg}=${version} is not the reviewed rebuild ${pkg}=${rebuild_version[${pkg}]}"
       [[ "${sha}" == "${rebuild_sha[${pkg}]}" ]] \
         || die "first-party local override ${pkg}=${version} has sha256 ${sha}, not the reviewed ${rebuild_sha[${pkg}]}"
-    elif [[ "${pinned}" == *+osb* ]]; then
+    elif first_party_is_downstream_rebuild "${pinned}"; then
       reviewed="$(first_party_reviewed_rebuild_sha "${pkg}_${pinned}_${deb_arch}.deb")"
       [[ "${reviewed}" =~ ^[0-9a-f]{64}$ ]] \
         || die "no single reviewed sha256 for ${pkg}_${pinned}_${deb_arch}.deb in ${FIRST_PARTY_LOCAL_SHA256_FILE:-<unset>}"
@@ -379,12 +386,12 @@ fetch_first_party() {
       require_debian_rebuild_source
       printf '[]\n' >"${DEST}/first-party-local-override.json"
     fi
-    # A downstream rebuild (+osbN) exists only as the reviewed local file. Never ask a
+    # A downstream rebuild (+osbN or +git….osbN) exists only as the reviewed local file. Never ask a
     # transport for it: a signed index carrying that version under another digest would
     # otherwise stand in for the reviewed bytes.
     local remote_spec
     for remote_spec in "${download_specs[@]}"; do
-      [[ "${remote_spec#*=}" != *+osb* ]] \
+      ! first_party_is_downstream_rebuild "${remote_spec#*=}" \
         || die "first-party ${remote_spec} is a reviewed downstream rebuild; supply it with --first-party-local-debs, it is never fetched from ${APT_CERALIVE_URL}"
     done
   fi
