@@ -87,7 +87,7 @@ readonly CONSOLIDATED_FUNCS=(
   setup_fan_kickstart setup_led_status setup_hdmirx_edid freeze_boot_packages
   setup_cpu_governor setup_pipewire_system_mode setup_dpkg_recovery setup_reset_evidence setup_power_policy
   setup_update_preset pin_system_locale setup_nm_share_helper_shims setup_nm_modem_ordering
-  select_upstream_regdb
+  select_upstream_regdb setup_panic_reboot
   setup_remote_access install_tailscale_binaries
 )
 

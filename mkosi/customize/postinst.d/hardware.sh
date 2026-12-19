@@ -580,3 +580,20 @@ ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=
 RULE
   log "slot Dell fastboot release: rule for 413c:81d6 at ${id_path}"
 }
+
+# Panic recovery: reboot 10 s after a kernel panic instead of spinning until
+# the hardware watchdog bites (kernel.panic defaults to 0, and nothing arms the
+# watchdog before systemd). The reboot reaches the boot selector, which counts
+# the attempt and falls back to the other slot after three. panic_on_oops stays
+# at 0: a benign driver oops must not reboot a live stream. This covers panics
+# after systemd-sysctl; the kernel's own CONFIG_PANIC_TIMEOUT covers the boot
+# before it. PANIC_SYSCTL_DIR overrides the install dir for the offline contract.
+setup_panic_reboot() {
+  local dir="${PANIC_SYSCTL_DIR:-/etc/sysctl.d}"
+  log "installing the kernel panic reboot (kernel.panic = 10)"
+  mkdir -p "${dir}"
+  cat >"${dir}/90-ceralive-panic.conf" <<'CONF'
+# CeraLive: reboot 10 s after a kernel panic; the boot selector falls back.
+kernel.panic = 10
+CONF
+}

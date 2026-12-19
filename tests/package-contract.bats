@@ -2423,3 +2423,28 @@ ROWS
   [ "$status" -eq 0 ]
   [[ "$output" == *"tests/kernel-freeze-guardrails.test.sh"* ]]
 }
+
+@test "panic recovery: setup_panic_reboot is single-sourced and both tracks call it" {
+  # The default kernel.panic=0 spins after a panic until the hardware watchdog
+  # bites, if anything armed it. A reboot reaches the boot selector, which counts
+  # the attempt and falls back after three.
+  local hw="$PIPELINE_DIR/mkosi/customize/postinst.d/hardware.sh"
+  local entry="$PIPELINE_DIR/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+  local tuning="$PIPELINE_DIR/mkosi/customize/sysctl-tuning.sh"
+  grep -Eq '^setup_panic_reboot\(\) \{' "$hw"
+  grep -Eq '^[[:space:]]+setup_panic_reboot([[:space:]]|$)' "$entry"
+  ! grep -Eq '^setup_panic_reboot\(\) \{' "$entry" "$tuning"
+  grep -Eq '^source .*postinst-lib\.sh"$' "$tuning"
+  grep -Eq '^[[:space:]]+setup_panic_reboot([[:space:]]|$)' "$tuning"
+  grep -Eq '^  .*[[:space:]]setup_panic_reboot([[:space:]]|$)' "$PIPELINE_DIR/ci/postinst-drift-check.sh"
+}
+
+@test "panic recovery: setup_panic_reboot writes kernel.panic = 10 and leaves oops alone" {
+  # panic_on_oops stays off: a benign driver oops must not reboot a live stream.
+  local dir="$BATS_TEST_TMPDIR/sysctl.d"
+  run bash -c 'source "$1"; PANIC_SYSCTL_DIR="$2" setup_panic_reboot' _ \
+    "$PIPELINE_DIR/mkosi/customize/postinst.d/hardware.sh" "$dir"
+  [ "$status" -eq 0 ]
+  grep -Fxq 'kernel.panic = 10' "$dir/90-ceralive-panic.conf"
+  ! grep -q 'panic_on_oops' "$dir/90-ceralive-panic.conf"
+}

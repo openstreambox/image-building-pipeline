@@ -27,6 +27,9 @@ set -euo pipefail
 # shellcheck source=../../lib/common.sh
 source "${CERALIVE_COMMON_SH:-"$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../lib" && pwd)/common.sh"}"
 
+# shellcheck source=postinst-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/postinst-lib.sh"
+
 apply_streaming_optimizations() {
   log_info "writing streaming sysctl tuning (/etc/sysctl.d/99-ceralive-streaming.conf)"
   mkdir -p /etc/sysctl.d
@@ -59,6 +62,10 @@ EOF
   # Debian removed cpufrequtils, and the successor linux-cpupower ships nothing
   # that reads it. The governor is applied by ceralive-cpu-governor.service
   # instead (postinst.d/hardware.sh::setup_cpu_governor).
+
+  # Panic reboot: single-sourced in postinst.d/hardware.sh, shared with the
+  # runtime postinst.
+  setup_panic_reboot
 
   log_info "configuring tmpfs /tmp (noatime, 1G) in /etc/fstab"
   if ! grep -q '^tmpfs[[:space:]]\+/tmp[[:space:]]' /etc/fstab 2>/dev/null; then
