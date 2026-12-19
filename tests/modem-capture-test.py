@@ -662,10 +662,14 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(set(snap), {'kind', 'triggers', 't', 'trimmed'})
         self.assertEqual((snap['kind'], snap['trimmed']), ('trigger', 'over the size cap'))
         self.assertEqual(sorted(snap['triggers']), ['3-1.4:data_lost', '3-1.4:registration_lost'])
-        # The stub still takes its slot and its follow-up is written on time.
-        for _ in range(4):
+        # The stub takes its slot at once, and its follow-up comes FOLLOWUP_S later, not before.
+        writes = lambda: len(jload(os.path.join(self.box.run_dir, 'state.json'))['writes'])
+        self.assertEqual(writes(), 1)
+        for _ in range(3):
             self.box.tick()
-        self.assertEqual(len(self.box.snapshots('followup')), 1)
+            self.assertEqual((writes(), len(self.box.snapshots('followup'))), (1, 0))
+        self.box.tick()
+        self.assertEqual((writes(), len(self.box.snapshots('followup'))), (2, 1))
 
     def test_directory_over_four_mib_drops_oldest_by_sequence(self):
         # Five 900 KiB files (4.4 MiB). The oldest by sequence carries the newest
@@ -907,8 +911,9 @@ class RedactTest(unittest.TestCase):
             'link 1000000000bps',
             'counter 12345678901 bytes',
             'rx_bytes=12345678901 tx_packets: 2025550123',
+            'rx_packets     = 2025550123',                 # aligned counter output
             '"downlink_speed": 2025550123',
-            'bitrate 4294967296',
+            "bitrate='4294967296'",
             # NetworkManager stamps each line with epoch seconds and a fraction.
             '<info>  [1766129334.4562] device (ttyUSB7): state change',
         ]
@@ -925,6 +930,14 @@ class RedactTest(unittest.TestCase):
             'call (202) 555-0123 at 1200000000 bps': 'call <redacted> at 1200000000 bps',
             'imsi 310260123456789 bytes': 'imsi <redacted> bytes',
             'phone 2025550123 bps': 'phone <redacted> bps',
+            # Digits that only sit near a quantity word, or that are part of a name.
+            'bitrate 4294967296': 'bitrate <redacted>',
+            "connection 'high-speed-2025550123'": "connection 'high-speed-<redacted>'",
+            "starting connection 'SIM-89012601234567890123.5G'": "starting connection 'SIM-<redacted>.5G'",
+            'apn : 310260123456789.5g.example': 'apn : <redacted>.5g.example',
+            'sim 2025550123.5 here': 'sim <redacted>.5 here',
+            '[2025550123.4562] not an epoch': '[<redacted>.4562] not an epoch',
+            'own 2025550123\nbytes 5': 'own <redacted>\nbytes 5',
         }
         for given, want in redacted.items():
             self.assertEqual(r(given), want, given)
@@ -934,15 +947,28 @@ class RedactTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, box.root)
         with open(os.path.join(box.bin, 'mbimcli'), 'a') as fh:
             fh.write("print(\"          Downlink speed: '1200000000 bps'\")\n"
-                     "print('       Callback number: 5125550123')\n")
+                     "print('       Callback number: 5125550123')\n"
+                     "print(\"  Activation: starting connection 'SIM-89012601234567890123.5G'\")\n"
+                     "print('                   APN: 310260123456789.5g.example')\n")
+        Box.write(os.path.join(box.mm, 'bigjournal'),
+                  "2026-12-01T16:51:37.000000+0000 box NetworkManager[700]: <info>  [1766129334.4562] "
+                  "device (wwan0): Activation: starting connection 'SIM-89012601234567890123.5G'")
         box.tick()
         box.dell(reg='searching', state='enabled')
         box.tick()
-        deep = json.loads(box.read(box.snapshots('trigger')[0]))['modems']['3-1.4']['deep']
+        snap = json.loads(box.read(box.snapshots('trigger')[0]))
+        journal = json.dumps(snap['journal'])
+        self.assertIn('[1766129334.4562]', journal)
+        self.assertIn("connection 'SIM-<redacted>.5G'", journal)
+        self.assertNotIn('89012601234567890123', journal)
+        deep = snap['modems']['3-1.4']['deep']
         text = deep['query-packet-service-state']
         self.assertIn("Downlink speed: '1200000000 bps'", text)
         self.assertIn('Callback number: <redacted>', text)
-        self.assertNotIn('5125550123', json.dumps(deep))
+        self.assertIn("connection 'SIM-<redacted>.5G'", text)
+        self.assertIn('APN: <redacted>.5g.example', text)
+        for secret in ('5125550123', '89012601234567890123', '310260123456789'):
+            self.assertNotIn(secret, json.dumps(deep))
 
     def test_parse_kv(self):
         kv = load_module().parse_kv(textwrap.dedent('''\

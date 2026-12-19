@@ -42,7 +42,7 @@ journal reads hold at most JOURNAL_KEEP bytes, and excerpts and query outputs
 are capped in bytes. Identifiers are masked
 before anything is cut or written (IMEI, IMSI, ICCID, phone numbers, cell and
 area ids, public addresses); long digit runs that are clearly quantities (a
-speed with its unit, a byte counter, a fractional timestamp) stay.
+speed with its unit, a byte counter, a bracketed epoch timestamp) stay.
 
 `touch /data/ceralive/modem-capture.disabled` stops sampling and snapshots.
 """
@@ -219,11 +219,16 @@ def as_list(kv, key):
 # without separators (a bare North American 2025550123). Kept when the context
 # shows a quantity instead (QUANTITY_* below, see _mask_digits).
 IMSI_LIKE = re.compile(r'(?<![0-9A-Za-z])\+?\d{10,}[Ff]?(?![0-9A-Za-z])')
-# A unit right after the digits ("Downlink speed: '1200000000 bps'").
-QUANTITY_UNIT = re.compile(r"\s*(?:[kKMG]i?)?(?:bps|bit/s|b/s|bits|bytes|octets|packets|pkts|Hz)\b")
-# A speed, rate or counter label right before them ("rx_bytes=12345678901").
+# A unit right after the digits, on the same line ("Downlink speed: '1200000000 bps'").
+QUANTITY_UNIT = re.compile(r"[ \t]*(?:[kKMG]i?)?(?:bps|bit/s|b/s|bits|bytes|octets|packets|pkts|Hz)\b")
+# A speed, rate or counter field right before them: the label, then ':' or '=' with
+# optional quotes and padding ("rx_bytes=12345678901", "rx_packets     = 2025550123",
+# '"downlink_speed": 2025550123'). A name that merely contains the word
+# ("high-speed-2025550123") is no field.
 QUANTITY_LABEL = re.compile(r'(?<![A-Za-z])(?:speed|(?:bit|baud)?rate|bandwidth|throughput|bytes|octets|packets)'
-                            r'[^\w\n]{0,4}$', re.I)
+                            r'[\'"]?[ \t]*[:=][ \t]*[\'"]?[ \t]*$', re.I)
+# NetworkManager stamps each line with epoch seconds and a fraction: [1766129334.4562].
+EPOCH_STAMP_END = re.compile(r'\.\d{1,9}\]')
 # An identifier label right before them wins over any unit ("imsi 310260123456789 bytes").
 ID_LABEL = re.compile(r'\b(?:imsi|imei|iccid|eid|msisdn|phone|number|tel)\b[^\w\n]{0,4}$', re.I)
 PHONE = re.compile(r'\+\d[\d ().-]{7,}\d')
@@ -258,16 +263,22 @@ def _mask_v6(m):
 
 
 def _mask_digits(m):
-    """A long digit run goes unless it is clearly a quantity: a unit follows it,
-    a speed, rate or counter label precedes it, or it has a decimal fraction
-    (NetworkManager's `[1766129334.4562]` timestamps). Identifiers have none of
-    these; a leading + or a trailing F (ICCID filler) always means an identifier,
-    and so does an identifier label right before the digits."""
-    digits, text, end = m.group(0), m.string, m.end()
-    before = text[max(0, m.start() - 40):m.start()]
-    if not digits.startswith('+') and digits[-1].isdigit() and not ID_LABEL.search(before) and (
-            QUANTITY_UNIT.match(text, end) or re.match(r'\.\d', text[end:end + 2])
-            or QUANTITY_LABEL.search(before)):
+    """Keep a long digit run that is plainly a quantity: a rate or size unit
+    follows it on the same line, it is the value of a speed, rate or counter
+    field, or it is the seconds of a bracketed NetworkManager timestamp.
+    Identifiers have none of these. A leading + or a trailing F (ICCID filler),
+    an identifier label right before the digits, or digits glued to a name
+    (SIM-..., ...-5g) always mean an identifier."""
+    digits, text, start, end = m.group(0), m.string, m.start(), m.end()
+    before = text[max(0, start - 40):start]
+    if digits.startswith('+') or not digits[-1].isdigit() or ID_LABEL.search(before):
+        return '<redacted>'
+    # Epoch seconds start with 1 until 2033; a ten-digit North American number never does.
+    if before.endswith('[') and len(digits) == 10 and digits[0] == '1' and EPOCH_STAMP_END.match(text, end):
+        return digits
+    if before[-1:] in ('-', '_', '.', '/', '@', '#'):
+        return '<redacted>'
+    if QUANTITY_UNIT.match(text, end) or QUANTITY_LABEL.search(before):
         return digits
     return '<redacted>'
 
