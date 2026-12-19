@@ -51,18 +51,46 @@ power-off only when all of these hold at the release:
 - the press lasted at least 3 s and less than 10 s (`HOLD_MAX_S`). A key down
   for 10 s is almost certainly a lost release; that press is spent and its
   eventual release does nothing;
-- the PMIC's fall interrupt count in `/proc/interrupts` is unchanged since the
-  press. A missed release followed by another press shows up there as a
-  second fall even though the input core dropped the event. An unreadable or
-  ambiguous count refuses the hold.
+- the PMIC's interrupt counts in `/proc/interrupts` moved by exactly one rise
+  and no fall since the press. A missed release followed by another press
+  shows up there as a second fall even though the input core dropped the
+  event; a release whose fall never latched shows up as a rise with no fall.
+  The counts are compared per CPU, so a CPU that goes offline (its column
+  leaves the table) makes the comparison unknown instead of hiding a fall.
+  An unreadable, ambiguous or non-comparable table refuses the hold;
+- the switch has not lost an edge on its own (below).
+
+While the key is up and no key event arrived for a second, the daemon samples
+the same counters every 0.5 s. Falls and rises since start should be equal. If
+they stay unequal for a further second with no key event, the switch has lost
+an edge before the PMIC: holds are refused (light event `failed`) until the
+service restarts. A press latched but not yet decoded clears the drift, so a
+normal click does not trip it. Taps and confirmations keep working.
+
+A remaining case is not detectable on the box: when a release **and** the
+next press are both lost before the PMIC, two presses merge into one longer
+press with balanced counts. If it lasts 3 to 10 s it looks exactly like a
+hold. In the recorded traces this happens for 3 of the 22 adjacent pairs on
+one board (3.4 to 4.9 s merged) and for none on the other, whose one
+candidate (3.002 s) ends before the hold arms
+(`Replays.test_merged_presses_before_the_pmic`). Two of those three are
+refused when the switch had already lost a single edge earlier with quiet
+after it. Only the RK806's pin-level long-press interrupt closes the case.
 
 `Replays.test_lost_release_replay` replays both recorded boards with each
-release, and each pair of consecutive releases, removed. Before this change 5
-of 23 single-loss variants of one board and 5 of 8 of the other powered off;
-none do now. Without the interrupt count, 3 and 0 of them still would.
+release, each pair of consecutive releases, and each press removed. Before
+this change 5 of 23 single-loss variants of one board and 5 of 8 of the other
+powered off; none do now. Without the interrupt counts, 3 and 0 of them still
+would. A real hold after a trace with one lost edge is refused.
+
+A release queued while the service is stopped or not scheduled for more than
+250 ms after the hold armed is not decoded as that hold's release: the hold is
+cancelled before any queued event is read (`Socket.test_stall_after_arming`).
 
 Costs: the gesture is "hold 3 s, then let go", and a long hold whose own
-release is lost has to be repeated. The PMIC's hardware hold (above) is
+release is lost has to be repeated. On a switch that has lost an edge, the
+software hold stays off until the service restarts (`systemctl restart
+ceralive-button` or a reboot); the error is logged once. The PMIC's hardware hold (above) is
 untouched and still cuts power when Linux is stuck. A kernel change exposing
 the RK806's own long-press interrupt (`PWRON_LP`, timed on the pin level by the
 PMIC) would let the hold fire while the key is down again; it is not part of
@@ -133,12 +161,18 @@ application authenticates/authorizes its caller before opening a request.
   timeout therefore holds an open request for a shrinking share of the time
   (`Replays.test_takeover_loop_cooldown`, from a recorded loop: 98 % before,
   under a third now), so a stray press is less likely to meet one. `BUSY` was
-  already a valid version 1 reply.
+  already a valid version 1 reply. The cooldown is not per client: after a
+  run of unanswered requests, a legitimate owner can also be refused for up
+  to 300 s.
 - While a request is open the daemon writes the attention condition
   `power-button-request` (`attention.md`) with the LED hint `request`: the
   status LED blinks fast (0.1 s on, 0.1 s off) and the attention page says a
   device is waiting for approval. It is removed when the request ends and
-  expires by itself a few seconds after the request's timeout.
+  expires by itself a few seconds after the request's timeout. The attention
+  service polls about every 2 s, so a request shorter than that may never
+  blink; it still counts towards the cooldown. `/run/ceralive/attention` is
+  created by tmpfiles at boot, so the button never waits for the attention
+  service before taking the key.
 - `LIVE 1\n` or `LIVE 0\n` gets `OK\n` and EOF. This process-local flag is
   advisory: it cannot enable a shorter shutdown. Clients should republish their
   current state after service restart. Default is false; safety is identical
@@ -186,8 +220,9 @@ name, `/proc/bus/input/devices` entry, stable udev path and measured timings:
   and during a real test stream/recording. Cancelled holds keep the stream
   alive; only a release between 3 and 10 s requests a clean shutdown, and a
   hold past 10 s does nothing in software. Record light countdown timing.
-- [ ] Compare `rk805_pwrkey_fall` in `/proc/interrupts` with the evdev log over a
-  round of clicks; a lost release must never be followed by a power-off.
+- [ ] Compare `rk805_pwrkey_fall` and `rk805_pwrkey_rise` in `/proc/interrupts`
+  with the evdev log over a round of clicks; a lost release must never be
+  followed by a power-off, and a lost edge must show `failed` on the next hold.
 - [ ] Open a request and watch the status LED switch to the fast blink within
   two seconds and return when the request ends.
 - [ ] Test key down across daemon crash/restart and logind restart; confirm no

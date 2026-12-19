@@ -22,14 +22,40 @@ def supports(function, name):
     return name in inspect.signature(function).parameters
 
 
-def gestures(light, poweroff, falls=lambda: 0, indicate=None):
-    """Gestures with a steady PMIC fall counter unless a test models one."""
+class Pmic:
+    """Power-key interrupt counters as /proc/interrupts shows them (one CPU)."""
+    def __init__(self, falls=0, rises=0):
+        self.falls, self.rises, self.cpus = falls, rises, ('CPU0',)
+
+    def snapshot(self):
+        return tuple(tuple((cpu, count if i == 0 else 0) for i, cpu in enumerate(self.cpus))
+                     for count in (self.falls, self.rises))
+
+
+def gestures(light, poweroff, edges=None, indicate=None):
+    """Gestures whose PMIC counts every edge it is given, unless a test models one."""
     kwargs = {}
-    if supports(b.Gestures, 'falls'):
-        kwargs['falls'] = falls
+    pmic = None
+    if edges is None:
+        pmic = Pmic()
+        edges = pmic.snapshot
+    if supports(b.Gestures, 'edges'):
+        kwargs['edges'] = edges
     if indicate and supports(b.Gestures, 'indicate'):
         kwargs['indicate'] = indicate
-    return b.Gestures(light, poweroff, **kwargs)
+    g = b.Gestures(light, poweroff, **kwargs)
+    g.pmic = pmic
+    if pmic:
+        key = g.key
+
+        def counted(value, now, current_time=None):
+            if value == 1:
+                pmic.falls += 1
+            elif value == 0:
+                pmic.rises += 1
+            return key(value, now, current_time)
+        g.key = counted
+    return g
 
 
 def end_request(g, now):
@@ -140,25 +166,66 @@ class Gestures(unittest.TestCase):
         self.assertEqual(self.off, [True])
 
     def test_hold_refused_after_a_second_pmic_fall(self):
-        """A fall the input core dropped as a repeat marks a lost release."""
-        falls = [1]
-        self.g = gestures(lambda *x: self.lights.append(x), lambda: self.off.append(True),
-                          falls=lambda: falls[0])
-        self.g.key(1, 0)
-        self.g.tick(3)
-        falls[0] += 1  # released and pressed again; evdev saw neither edge
-        self.g.key(0, 4)
+        """Only this press's fall and this release's rise may reach the PMIC."""
+        def hold(change=lambda pmic: None, at=0):
+            self.g.key(1, at)
+            self.g.tick(at + 3)
+            change(self.g.pmic)
+            self.g.key(0, at + 4)
+        # Released and pressed again: evdev saw neither edge, the PMIC the fall.
+        hold(lambda pmic: setattr(pmic, 'falls', pmic.falls + 1))
+        # A rise on its own (its fall never latched) during the hold.
+        hold(lambda pmic: setattr(pmic, 'rises', pmic.rises + 1), at=10)
+        # A CPU went offline, and its column with it: the counts are not comparable.
+        hold(lambda pmic: setattr(pmic, 'cpus', ('CPU1',)), at=20)
         self.assertFalse(self.off)
-        self.g = gestures(lambda *x: None, lambda: self.off.append(True), falls=lambda: None)
+        self.g = gestures(lambda *x: None, lambda: self.off.append(True), edges=lambda: None)
+        self.g.key(1, 40)
+        self.g.tick(43)
+        self.g.key(0, 44)
+        self.assertFalse(self.off, 'an unreadable PMIC counter must refuse')
+        self.setUp()
+        hold(at=50)
+        self.assertEqual(self.off, [True])
+
+    def test_switch_losing_edges_refuses_holds(self):
+        """Unbalanced PMIC counts between presses mark a switch that loses edges."""
+        self.g.tick(0)
+        self.tap(1)
+        for at in (2.5, 3, 3.5, 4):
+            self.g.tick(at)
+        self.assertFalse(self.g.unreliable)
+        # A press latched but not decoded yet is no evidence: its event follows.
+        self.g.pmic.falls += 1
+        self.g.tick(5)
+        self.g.pmic.falls -= 1
+        self.g.key(1, 5.05)
+        self.g.key(0, 5.15)
+        # The next one lands on the first look after that: an old drift is gone.
+        self.g.pmic.falls += 1
+        self.g.tick(6.5)
+        self.g.pmic.falls -= 1
+        self.g.key(1, 6.55)
+        self.g.key(0, 6.65)
+        for at in (8, 8.5, 9, 9.5):
+            self.g.tick(at)
+        self.assertFalse(self.g.unreliable)
         self.g.key(1, 10)
         self.g.tick(13)
         self.g.key(0, 14)
-        self.assertFalse(self.off, 'an unreadable PMIC counter must refuse')
-        self.g = gestures(lambda *x: None, lambda: self.off.append(True), falls=lambda: falls[0])
+        self.assertEqual(self.off, [True])
+        # A rise whose fall never latched: the counts stay apart while quiet.
+        self.g.pmic.rises += 1
+        for at in (15.5, 16):
+            self.g.tick(at)
+        self.assertFalse(self.g.unreliable)
+        self.g.tick(16.5)
+        self.assertTrue(self.g.unreliable)
         self.g.key(1, 20)
         self.g.tick(23)
         self.g.key(0, 24)
-        self.assertEqual(self.off, [True])
+        self.assertEqual(self.off, [True], 'a hold on a switch that loses edges')
+        self.assertEqual(self.lights[-1], ('failed', 0))
 
     def test_refused_poweroff_keeps_the_daemon_up(self):
         calls = []
@@ -365,26 +432,29 @@ BOARD_B_ASKS = (-398821, 366500)
 
 
 class InputCore:
-    """The PMIC IRQ counter and the input core's duplicate-state filter."""
-    def __init__(self, g):
-        self.g, self.down, self.falls = g, False, 0
+    """The PMIC IRQ counters and the input core's duplicate-state filter."""
+    def __init__(self, g, pmic):
+        self.g, self.down, self.pmic = g, False, pmic
 
     def edge(self, value, now):
         if value:
-            self.falls += 1
+            self.pmic.falls += 1
+        else:
+            self.pmic.rises += 1
         if value != self.down:
             self.down = value
             self.g.key(int(value), now)
 
 
 class Replays(unittest.TestCase):
-    def drive(self, trace, lost=(), tail=15, step=.025):
-        """Replay a trace with the releases at the indexes in lost missing."""
+    def drive(self, trace, lost=(), lost_falls=(), tail=15, step=.025):
+        """Replay a trace; the PMIC never latched the rises at the indexes in
+        lost or the falls at the indexes in lost_falls."""
         off = []
-        core = None
-        g = gestures(lambda *x: None, lambda: off.append(now), falls=lambda: core.falls)
-        core = InputCore(g)
-        edges = sorted([(down / 1000, True) for down, _ in trace] +
+        pmic = Pmic()
+        g = gestures(lambda *x: None, lambda: off.append(now), edges=pmic.snapshot)
+        core = InputCore(g, pmic)
+        edges = sorted([(down / 1000, True) for i, (down, _) in enumerate(trace) if i not in lost_falls] +
                        [(up / 1000, False) for i, (_, up) in enumerate(trace) if i not in lost])
         index, now, end = 0, edges[0][0] - 1, edges[-1][0] + tail
         while now <= end:
@@ -404,11 +474,33 @@ class Replays(unittest.TestCase):
             # Two releases lost in a row leave the key down across three presses.
             for i in range(len(trace) - 1):
                 self.assertEqual(self.drive(trace, lost=(i, i + 1)), [], (name, i))
+            # A press whose fall never latched leaves a rise on its own.
+            for i in range(len(trace)):
+                self.assertEqual(self.drive(trace, lost_falls=(i,)), [], (name, i))
             # A real hold after the trace still powers off, once, on its release.
             last = trace[-1][1]
             held = trace + ((last + 2000, last + 6000),)
             self.assertEqual(len(self.drive(held)), 1, name)
             self.assertGreaterEqual(self.drive(held)[0], (last + 6000) / 1000, name)
+            # Not after the switch lost an edge on its own: holds are refused.
+            held = trace + ((last + 4000, last + 8000),)
+            self.assertEqual(self.drive(held, lost=(len(trace) - 1,)), [], name)
+            self.assertEqual(self.drive(held, lost_falls=(len(trace) - 1,)), [], name)
+
+    def test_merged_presses_before_the_pmic(self):
+        """A rise and the next fall both lost before the PMIC: one long press.
+
+        Nothing on the box tells that from a hold. Three cases in board A's
+        trace last 3 to 10 s and fire; board B's one candidate lasts 3.002 s
+        and ends before the hold arms. Once the switch has lost an edge on
+        its own while the key was up, they are refused."""
+        merged = {(name, i) for name, trace in (('A', BOARD_A), ('B', BOARD_B))
+                  for i in range(len(trace) - 1)
+                  if self.drive(trace, lost=(i,), lost_falls=(i + 1,))}
+        self.assertEqual(merged, {('A', 4), ('A', 13), ('A', 19)})
+        # A lone lost fall with quiet after it marks the switch first.
+        self.assertEqual(self.drive(BOARD_A, lost=(13,), lost_falls=(11, 14)), [])
+        self.assertEqual(self.drive(BOARD_A, lost=(19,), lost_falls=(17, 20)), [])
 
     def test_takeover_loop_cooldown(self):
         """A client that re-asks after every timeout, against board B's presses."""
@@ -455,7 +547,7 @@ class Replays(unittest.TestCase):
         self.assertEqual((g.strikes, g.cooldown_until), (0, None))
         self.assertTrue(g.request_confirm(now + 2, 60, reply))
 
-    def test_pmic_falls_parser(self):
+    def test_pmic_edges_parser(self):
         table = ('           CPU0       CPU1       CPU2       CPU3\n'
                  ' 91:          3          0          0          0  rk806  Edge      rk806\n'
                  ' 92:          5          2          0          1  rk806   0 Edge      rk805_pwrkey_fall\n'
@@ -464,14 +556,26 @@ class Replays(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, 'interrupts')
             path.write_text(table)
-            self.assertEqual(b.pmic_falls(path), 8)
-            self.assertEqual(b.pmic_falls(path, 'rk805_pwrkey_rise'), 8)
-            self.assertIsNone(b.pmic_falls(path, 'missing'))
-            path.write_text(table + ' 94:  1  0  0  0  rk806   0 Edge      rk805_pwrkey_fall\n')
-            self.assertIsNone(b.pmic_falls(path))
-            path.write_text(table.replace('5          2', 'x          2'))
-            self.assertIsNone(b.pmic_falls(path))
-            self.assertIsNone(b.pmic_falls(Path(tmp, 'absent')))
+            before = b.pmic_edges(path)
+            self.assertEqual(before, ((('CPU0', 5), ('CPU1', 2), ('CPU2', 0), ('CPU3', 1)),
+                                      (('CPU0', 4), ('CPU1', 3), ('CPU2', 0), ('CPU3', 1))))
+            self.assertIsNone(b.pmic_edges(path, ('rk805_pwrkey_fall', 'missing')))
+            path.write_text(table.replace('  2          0          1  rk806   0', '  2          1          1  rk806   0'))
+            self.assertEqual(b.edge_delta(before, b.pmic_edges(path)), (1, 0))
+            # CPU1 went offline: its counts leave the table and would hide a fall.
+            path.write_text('           CPU0       CPU2       CPU3\n'
+                            ' 92:          6          0          1  rk806   0 Edge      rk805_pwrkey_fall\n'
+                            ' 93:          4          0          1  rk806   1 Edge      rk805_pwrkey_rise\n')
+            self.assertIsNone(b.edge_delta(before, b.pmic_edges(path)))
+            self.assertIsNone(b.edge_delta(before, None))
+            for broken in (table + ' 94:  1  0  0  0  rk806   0 Edge      rk805_pwrkey_fall\n',
+                           table.replace('5          2', 'x          2'),
+                           table.replace('  1  rk806   1', '  1  7  rk806   1'),  # wider than the header
+                           table.replace('  0          1  rk806   0', '  rk806   0'),  # narrower
+                           table.replace('CPU3', 'CPU0')):
+                path.write_text(broken)
+                self.assertIsNone(b.pmic_edges(path), broken)
+            self.assertIsNone(b.pmic_edges(Path(tmp, 'absent')))
 
     def test_request_indication(self):
         spec = importlib.util.spec_from_file_location('attention', ROOT / 'mkosi/runtime/ceralive-attention.py')
@@ -492,18 +596,22 @@ class Replays(unittest.TestCase):
 
 
 class Socket(unittest.TestCase):
-    def run_queued_release(self, pause=False, split=False, state=True, hold=False):
+    def run_queued_release(self, pause=False, split=False, state=True, hold=False, stall=False):
         with tempfile.TemporaryDirectory() as directory:
             fifo, path = directory + '/events', directory + '/control.sock'
             os.mkfifo(fifo)
             writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
             read_gate, resume, ready, off = [multiprocessing.Event() for _ in range(4)]
+            rises = multiprocessing.Value('i', 0)  # the press's fall is counted
             def child():
                 original = b.os.read
                 first = True
                 def read(fd, size):
                     nonlocal first
                     data = original(fd, size)
+                    if stall and data and b.EVENT.unpack(data[-b.EVENT.size:])[3:] == (116, 0):
+                        # Descheduled between reading the release and decoding it.
+                        time.sleep(.5)
                     if data and first:
                         first = False
                         read_gate.set()
@@ -518,8 +626,8 @@ class Socket(unittest.TestCase):
                     # The FIFO has no EVIOCGKEY; inject its measured state.
                     if 'key_state' in inspect.signature(b.serve).parameters:
                         kwargs['key_state'] = lambda fd: state
-                    if supports(b.serve, 'falls'):
-                        kwargs['falls'] = lambda: 7  # no PMIC edge during the hold
+                    if supports(b.serve, 'edges'):
+                        kwargs['edges'] = lambda: ((('CPU0', 1),), (('CPU0', rises.value),))
                     b.serve(fifo, path, light, off.set, lambda fd: None, **kwargs)
             process = multiprocessing.get_context('fork').Process(target=child)
             process.start()
@@ -549,8 +657,12 @@ class Socket(unittest.TestCase):
                     if hold:
                         self.assertFalse(off.wait(3.3), 'a hold fired before its release')
                         now = time.monotonic()
+                        rises.value += 1
                         os.write(writer, b.EVENT.pack(int(now), int((now % 1) * 1000000), 1, 116, 0))
-                        self.assertTrue(off.wait(1), 'continuous observed hold did not fire on release')
+                        if stall:
+                            self.assertFalse(off.wait(1.5), 'a release decoded after a stall powered off')
+                        else:
+                            self.assertTrue(off.wait(1), 'continuous observed hold did not fire on release')
                     else:
                         self.assertFalse(off.wait(3.2), 'released/uncertain key powered off')
                 self.assertTrue(process.is_alive())
@@ -574,6 +686,9 @@ class Socket(unittest.TestCase):
 
     def test_observed_hold(self):
         self.run_queued_release(hold=True)
+
+    def test_stall_after_arming(self):
+        self.run_queued_release(hold=True, stall=True)
 
     def test_persistent_ioctl_failure_relinquishes_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -676,15 +791,17 @@ class Socket(unittest.TestCase):
                 c = connect(b'CONFIRM 1\n')  # a confirmation leaves no cooldown
                 self.assertEqual(c.recv(100), b'READY\n')
                 self.assertEqual(c.recv(100), b'TIMEOUT\n')
-                # The unconfirmed request was open 1 s: the slot stays closed 1 s.
+                # The unconfirmed request was open 1 s: the slot stays closed 2 s.
                 self.assertEqual(connect(b'CONFIRM 10\n').recv(100), b'BUSY\n')
-                time.sleep(1.05)
+                time.sleep(1.5)
+                self.assertEqual(connect(b'CONFIRM 10\n').recv(100), b'BUSY\n')
+                time.sleep(.55)
                 c = connect(b'CONFIRM 10\n')
                 self.assertEqual(c.recv(100), b'READY\n')
-                c.close()  # disconnect: the second strike doubles the minimum
+                c.close()  # disconnect: the second strike is four times the minimum
                 time.sleep(.06)
                 self.assertEqual(connect(b'CONFIRM 1\n').recv(100), b'BUSY\n')
-                time.sleep(.25)
+                time.sleep(.45)
                 c = connect(b'CONFIRM 1\n')
                 self.assertEqual(c.recv(100), b'READY\n')
                 self.assertEqual(c.recv(100), b'TIMEOUT\n')

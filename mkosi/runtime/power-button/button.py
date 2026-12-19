@@ -28,16 +28,24 @@ TAP_GAP_US = (130_000, 350_000)
 # when the key is released, at most HOLD_MAX_S after the press. Firing while the
 # key is still down cannot be made safe: evdev and EVIOCGKEY report the input
 # core's state, so a release the PMIC never latched looks exactly like a hold.
-# Waiting for the release, and checking that the PMIC raised no further fall
-# interrupt during the hold, refuses a key left "down" by a lost release.
+# Waiting for the release, and checking that the PMIC counted exactly this
+# press's fall and this release's rise, refuses a key left "down" by a release
+# the PMIC latched but evdev never showed (the input core then drops the next
+# press as a repeat). A switch can also lose edges before the PMIC latches them;
+# a lost rise followed by a lost fall merges two presses into one that nothing
+# on the box tells apart from a hold. Such a switch almost never loses its
+# edges in exact pairs, so between presses the PMIC's fall and rise counts
+# drift apart: once they do, the daemon refuses every hold until it restarts.
 HOLD_S = 3
 HOLD_MAX_S = 10
-PMIC_FALL_IRQ = 'rk805_pwrkey_fall'
+PMIC_IRQS = ('rk805_pwrkey_fall', 'rk805_pwrkey_rise')
+# Key up and no key event for this long: the PMIC counts must be balanced.
+EDGE_QUIET_S = 1.0
 # Every request that ends unconfirmed (timeout, disconnect, input failure)
-# closes the slot for twice as long as the last one, starting from the time it
-# was open: a requester that re-asks in a loop keeps a request open at most half
-# of the time, then less, waiting for a stray or split press. A confirmation, or
-# COOLDOWN_MAX_S of quiet after the last cooldown, clears the count.
+# closes the slot for twice the time it was open, doubling with each further
+# unconfirmed request: a requester that re-asks in a loop keeps a request open
+# at most a third of the time, then less, waiting for a stray or split press.
+# A confirmation, or COOLDOWN_MAX_S of quiet after the last cooldown, clears it.
 COOLDOWN_MIN_S = 5
 COOLDOWN_MAX_S = 300
 
@@ -68,23 +76,47 @@ def request_poweroff(path=BROKER, timeout=5):
         raise PowerRequestRefused(word or 'no answer from the power broker')
 
 
-def pmic_falls(path='/proc/interrupts', name=PMIC_FALL_IRQ):
-    """Power-key fall interrupts the PMIC raised so far, or None if unknown.
+def pmic_edges(path='/proc/interrupts', names=PMIC_IRQS):
+    """Per-CPU power-key fall and rise interrupt counts, or None if unknown.
 
     The input core drops a press that arrives while it still holds the key
-    down, so evdev cannot show it; the interrupt counter still does."""
+    down, so evdev cannot show it; the interrupt counter still does. Each
+    count is kept with its CPU's name: a CPU going offline takes its column
+    out of the table, and a sum would then hide an interrupt."""
     try:
         with open(path, encoding='ascii', errors='replace') as source:
-            cpus = len(source.readline().split())
-            found = [line.split() for line in source if line.split()[-1:] == [name]]
+            cpus = tuple(source.readline().split())
+            rows = [line.split() for line in source]
     except OSError:
         return None
-    if len(found) != 1 or cpus < 1:
+    if not cpus or len(set(cpus)) != len(cpus):
         return None
-    try:
-        return sum(int(count) for count in found[0][1:1 + cpus])
-    except ValueError:
+    snapshot = []
+    for name in names:
+        found = [row for row in rows if row[-1:] == [name]]
+        # The row is "N:", one count per header CPU, then the chip's name.
+        if len(found) != 1 or len(found[0]) < len(cpus) + 3:
+            return None
+        counts = found[0][1:1 + len(cpus)]
+        if not all(count.isdigit() for count in counts) or found[0][1 + len(cpus)].isdigit():
+            return None
+        snapshot.append(tuple(zip(cpus, map(int, counts))))
+    return tuple(snapshot)
+
+
+def edge_delta(before, after):
+    """New (falls, rises) between two snapshots, or None if not comparable."""
+    if before is None or after is None:
         return None
+    delta = []
+    for old, new in zip(before, after):
+        if [cpu for cpu, _ in old] != [cpu for cpu, _ in new]:
+            return None
+        steps = [b - a for (_, a), (_, b) in zip(old, new)]
+        if min(steps) < 0:
+            return None
+        delta.append(sum(steps))
+    return tuple(delta)
 
 
 def indicate_request(pending, ttl, path=ATTENTION, clock=time.time):
@@ -118,12 +150,16 @@ def indicate_request(pending, ttl, path=ATTENTION, clock=time.time):
 
 
 class Gestures:
-    def __init__(self, light, poweroff, falls=lambda: None, indicate=lambda pending, ttl: None):
-        self.light, self.poweroff, self.falls = light, poweroff, falls
+    def __init__(self, light, poweroff, edges=lambda: None, indicate=lambda pending, ttl: None):
+        self.light, self.poweroff, self.edges = light, poweroff, edges
         self.indicate = indicate
         self.down = self.tap = self.observed_down = None
         self.spent = self.armed = False  # spent: this press can no longer act
-        self.press_falls = None
+        self.press_edges = None
+        # Edge health: the first quiet snapshot, a drift seen since, the verdict.
+        self.edge_base = self.drift = None
+        self.last_key = self.next_watch = float('-inf')
+        self.unreliable = False
         self.request = None
         self.strikes = 0
         self.cooldown_until = None
@@ -162,7 +198,7 @@ class Gestures:
             self.strikes, self.cooldown_until = 0, None
             return
         self.strikes = min(self.strikes + 1, 16)
-        pause = max(now - opened, COOLDOWN_MIN_S) * 2 ** (self.strikes - 1)
+        pause = max(now - opened, COOLDOWN_MIN_S) * 2 ** self.strikes
         self.cooldown_until = now + min(COOLDOWN_MAX_S, pause)
 
     def expire(self, now):
@@ -171,8 +207,33 @@ class Gestures:
             self.end_request(now)
             reply('TIMEOUT')
 
+    def watch_edges(self, now):
+        """Key up and quiet: a fall or rise lost before the PMIC unbalances its counts.
+
+        A press latched just now is not decoded yet; it clears the drift
+        before the second look, so only a drift that holds for EDGE_QUIET_S
+        without any key event counts."""
+        if (self.unreliable or self.down is not None or now < self.next_watch
+                or now - self.last_key < EDGE_QUIET_S):
+            return
+        self.next_watch = now + EDGE_QUIET_S / 2
+        snapshot = self.edges()
+        if self.edge_base is None or edge_delta(self.edge_base, snapshot) is None:
+            self.edge_base, self.drift = snapshot, None  # unknown is no evidence
+            return
+        falls, rises = edge_delta(self.edge_base, snapshot)
+        if falls == rises:
+            self.drift = None
+        elif self.drift is None:
+            self.drift = now
+        elif now - self.drift >= EDGE_QUIET_S:
+            self.unreliable = True
+            logging.error('Power key lost edges before the PMIC (%d falls, %d rises since '
+                          'start); holds are refused until the service restarts', falls, rises)
+
     def tick(self, now, authorize=lambda: True):
         self.expire(now)
+        self.watch_edges(now)
         if self.down is None or self.spent:
             return
         elapsed = now - self.observed_down
@@ -193,14 +254,14 @@ class Gestures:
             self.light('release', 0)
 
     def release_hold(self, duration):
-        falls = self.falls()
-        if (not HOLD_S <= duration < HOLD_MAX_S or falls is None
-                or self.press_falls is None or falls != self.press_falls):
-            # A second fall interrupt means the key was released and pressed
-            # again during this "hold": the release was lost, not held.
-            logging.warning('Power-off hold refused: %.3f s, PMIC falls %s then %s',
-                            duration, self.press_falls, falls)
-            self.light('cancel', 0)
+        delta = edge_delta(self.press_edges, self.edges())
+        if not HOLD_S <= duration < HOLD_MAX_S or delta != (0, 1) or self.unreliable:
+            # Another fall means the key was released and pressed again during
+            # this "hold": the release was lost, not held. Any rise but this
+            # release's, or a switch that loses edges, is no proof either.
+            logging.warning('Power-off hold refused: %.3f s, PMIC (falls, rises) %s%s',
+                            duration, delta, ', switch loses edges' if self.unreliable else '')
+            self.light('failed' if self.unreliable else 'cancel', 0)
             return
         try:
             self.poweroff()
@@ -215,10 +276,12 @@ class Gestures:
 
     def key(self, value, now, current_time=None):
         current_time = current_time or (lambda: now)
-        self.expire(current_time())
+        started = current_time()
+        self.expire(started)
+        self.last_key, self.drift = started, None
         if value == 1 and self.down is None:
             self.down, self.spent, self.armed = now, False, False
-            self.press_falls = self.falls()
+            self.press_edges = self.edges()
             self.observed_down = max(now, current_time())
             self.light('countdown', HOLD_S)
         elif value == 0 and self.down is not None:
@@ -298,9 +361,9 @@ def power_key_down(fd):
 
 
 def serve(device, path, light, poweroff, configure_input=monotonic_input,
-          key_state=power_key_down, release_ownership=lambda: None, falls=pmic_falls,
+          key_state=power_key_down, release_ownership=lambda: None, edges=pmic_edges,
           indicate=lambda pending, ttl: None):
-    g = Gestures(light, poweroff, falls, indicate)
+    g = Gestures(light, poweroff, edges, indicate)
     decoder = Input(g, event_clock=True)
     sel = selectors.DefaultSelector()
     # No EVIOCGRAB: logind must still receive events for its fallback policy.
@@ -344,6 +407,11 @@ def serve(device, path, light, poweroff, configure_input=monotonic_input,
             if not data:
                 raise RuntimeError('power key disconnected')
             now = time.monotonic()  # read may have been descheduled
+            if now - last_tick > .25:
+                # The service did not run: an armed hold must not end on a
+                # release queued during the pause, whatever its timestamps say.
+                g.cancel()
+                decoder.dropped = True
             if not failed:
                 decoder.feed(data, now, time.monotonic)
         return False

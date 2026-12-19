@@ -1,6 +1,6 @@
 [Unit]
 Description=Power button gestures and local confirmation requests
-After=systemd-logind.service systemd-udev-trigger.service ceralive-attention.service
+After=systemd-logind.service systemd-udev-trigger.service
 Wants=systemd-logind.service
 
 [Service]
@@ -16,7 +16,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# The pending-request condition only; absent on images without attention.
+# The pending-request condition only. tmpfiles creates the directory at boot,
+# so key ownership never waits for the attention service or its LED.
 ReadWritePaths=-/run/ceralive/attention
 RestrictAddressFamilies=AF_UNIX
 
