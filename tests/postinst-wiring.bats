@@ -685,7 +685,7 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   [ "$(awk '$1=="moblink-lend"' "$manifest" | wc -l)" -eq 1 ]
   version="$(awk '$1=="moblink-lend" && $3=="arm64"{print $2}' "$manifest")"
   sha="$(awk '$1=="moblink-lend" && $3=="arm64"{print $4}' "$manifest")"
-  [ "$version" = "1.1.0+git202612170157.c5e6aec2" ]
+  [ "$version" = "1.1.0+git202612191202.e9b92089" ]
   [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
   # The receipt names the same deb, so a pin bump cannot leave it behind.
   section="$(awk '/^## /{f = /moblink-lend/} f' "$PIPELINE_DIR/docs/first-party-pin-currency.md")"
