@@ -27,11 +27,12 @@ MANIFEST="${ROOT}/manifests/first-party-deb-versions.txt"
 
 # package-key  floor-version  fault it guards
 FLOORS=(
-  # FM350-GL registered without data after +CME ERROR: 5847 on the attach
-  # context (patch 0005), extended +COPS answers (0003) and two-digit CREG
+  # FM350-GL that stays detached after a wrong APN is corrected (patch 0006), a
+  # +COPS=0 that holds the AT port for two minutes (0007), and the earlier fixes
+  # for +CME ERROR: 5847 (0005), extended +COPS answers (0003) and two-digit CREG
   # access technology (0004) all come with this rebuild.
-  "modemmanager[arm64]|1.24.2-2~ceralive.3+osb3|FM350 stays registered without data after CME 5847"
-  "libmm-glib0[arm64]|1.24.2-2~ceralive.3+osb3|libmm-glib0 must match the patched ModemManager"
+  "modemmanager[arm64]|1.24.2-2~ceralive.3+osb4|FM350 stays offline after a wrong APN is corrected"
+  "libmm-glib0[arm64]|1.24.2-2~ceralive.3+osb4|libmm-glib0 must match the patched ModemManager"
   # A stop or reload during uplink setup killed the sender by signal and left a
   # stale stats file; a reload that added a link stalled every link on DNS (both
   # since 4.2.0+osb2). A path that died while its link stayed associated kept its
@@ -82,7 +83,7 @@ check_floors "${MANIFEST}"
 echo " negative control"
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "${SCRATCH}"; finish; exit $?' EXIT
-sed -e 's/^\(modemmanager\[arm64\]\)=.*/\1=1.24.2-2~ceralive.3+osb2/' \
+sed -e 's/^\(modemmanager\[arm64\]\)=.*/\1=1.24.2-2~ceralive.3+osb3/' \
     -e 's/^\(srtla\[arm64\]\)=.*/\1=4.2.0+osb2/' \
     -e 's/^\(cerastream\[arm64\]\)=.*/\1=2026.9.8+osb3/' \
     -e '/^libmm-glib0\[arm64\]=/d' \

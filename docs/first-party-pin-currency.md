@@ -689,9 +689,53 @@ sequences already sent on the delivering socket, and its first ACK came 290 to
 sender process and ended with 38,622 packets received, 10 losses (all
 retransmitted in time) and no late drops at the receiver.
 
-## Downstream ModemManager rebuild +osb3 — 2026-12-01
+## Downstream ModemManager rebuild +osb4 — 2026-12-19
 
 On arm64 the image now selects `modemmanager` and `libmm-glib0`
+`1.24.2-2~ceralive.3+osb4`: the `+osb3` rebuild below plus two quilt patches for
+the FM350-GL. amd64 keeps the released build.
+
+- **0006, the attach context is written while detached.** A wrong APN in the
+  attach context leaves the module detached and searching, and it reads the
+  context again only when its radio comes back on. Writing the right APN
+  therefore changed nothing until the module registered by itself or restarted.
+  Now a profile store on an enabled modem with no bearer reads `+CGATT?`; when
+  the module is detached, the plugin cycles the radio once under the modem's
+  operation lock and waits for the attach. The store succeeds only when the
+  module was read as attached, and its error text says which step failed.
+- **0007, no `+COPS=0` in automatic mode.** Every connection attempt on a
+  detached module sent `+COPS=0`, which can hold the AT port for 120 s, and a
+  profile store queued behind it timed out. The plugin reads `+COPS?` first and
+  skips the command when the module already selects automatically.
+
+- **Source:** openstreambox/modem-stack at
+  `c9b89d21db6d2d5203078ca1aeb84698a2600069`, on `+osb3`'s `c6d6a5af`. In
+  `packaging/ModemManager/debian` it adds only the two patches
+  `0006-fm350gl-cycle-the-radio-after-the-attach-context-is-written-while-detached.patch` and
+  `0007-fm350gl-skip-cops-0-when-already-automatic.patch` and their
+  `patches/series` lines. Built the same way as `+osb3`, with
+  `BUILD_SOURCES=modemmanager EXACT_SUFFIX='~ceralive.3+osb4' build-stack.sh arm64` in
+  `debian:trixie@sha256:3cda3ca4…dafba2`; the merged runtime closure passes.
+- **Tests at that source:** the ModemManager unit run is 51/51, with the parser
+  and the dispatch of 0007 driven by a fake parent; the FM350 patch contract passes.
+- **Content against `+osb3`:** same file lists in both packages. In loaded sections
+  only `ModemManager` (the profile manager's new optional hook) and
+  `libmm-plugin-fm350gl.so` differ; `libmm-glib.so` is byte-identical. Besides that,
+  only debug links, changelogs and versions differ.
+- **Ordering:** `~ceralive.3+osb3` < `~ceralive.3+osb4` < `~ceralive.4`.
+  Bench-only test builds named `~ceralive.3+osbtestN` sort above `+osb4` and
+  never belong on an image or a box.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb3`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `modemmanager_1.24.2-2~ceralive.3+osb4_arm64.deb` | `54baf41969b7e3e1de7d06e8aba9698b4d73ec1df64dc94077728b2aee24aade` |
+| `libmm-glib0_1.24.2-2~ceralive.3+osb4_arm64.deb` | `5ab28750df25c1995e0f43661cf68f8021c60ca49c0f0d9aff5047f403747f27` |
+
+## Downstream ModemManager rebuild +osb3 — 2026-12-01
+
+Until the `+osb4` receipt above, arm64 selected `modemmanager` and `libmm-glib0`
 `1.24.2-2~ceralive.3+osb3`: the `+osb2` rebuild below plus one quilt patch from
 [openstreambox/modem-stack#13](https://github.com/openstreambox/modem-stack/pull/13).
 When an FM350-GL refuses activation of its attach context with
