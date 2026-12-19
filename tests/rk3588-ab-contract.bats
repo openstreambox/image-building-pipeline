@@ -562,3 +562,56 @@ EOF
   run bash -c "ls -A '$outdir' 2>/dev/null | grep -c '^\.rootfs-slot\.' || true"
   [ "$output" -eq 0 ]
 }
+
+# The 4096 MiB slot image is mostly zeros. Landing it with a plain dd allocated
+# every one of them in the .raw (8 GiB per A/B image, tens of GB per run of this
+# file). write_slot_region must keep those zeros as holes and still read back
+# exactly like a full dd, including over stale bytes already in the slot range,
+# both when the filesystem punches holes and when it cannot.
+@test "slot region write is sparse and reads back byte-identical to a full dd" {
+  local dir="$BATS_TEST_TMPDIR/slot-region" shim="$BATS_TEST_TMPDIR/shim-nopunch"
+  mkdir -p "$dir" "$shim"
+  local slot_bytes=$((64 * 1024 * 1024)) start=2048 tail_bytes=$((1024 * 1024))
+  local total=$(( start * 512 + slot_bytes + tail_bytes ))
+
+  # Source: a few data blocks scattered through an otherwise all-zero slot.
+  truncate -s "$slot_bytes" "$dir/slot.img"
+  printf 'head' | dd of="$dir/slot.img" bs=1 conv=notrunc status=none
+  head -c 65536 /dev/urandom | dd of="$dir/slot.img" bs=1M seek=31 conv=notrunc status=none
+  printf 'tail' | dd of="$dir/slot.img" bs=1 seek=$(( slot_bytes - 4 )) conv=notrunc status=none
+
+  # Reference: today's full write over a range pre-filled with stale non-zero bytes.
+  head -c "$total" /dev/zero | tr '\0' '\377' >"$dir/stale.img"
+  cp "$dir/stale.img" "$dir/full.img"
+  dd if="$dir/slot.img" of="$dir/full.img" bs=512 seek="$start" conv=notrunc status=none
+
+  printf '#!/bin/sh\necho "fallocate: Operation not supported" >&2\nexit 1\n' >"$shim/fallocate"
+  chmod +x "$shim/fallocate"
+
+  local mode img
+  for mode in punch nopunch; do
+    img="$dir/$mode.img"
+    cp "$dir/stale.img" "$img"
+    run env PATH="$([ "$mode" = nopunch ] && printf '%s:' "$shim")$PATH" \
+      SRC="$dir/slot.img" IMG="$img" START="$start" BYTES="$slot_bytes" \
+      PIPELINE_DIR="$PIPELINE_DIR" bash -c '
+        SECTOR=512
+        source "$PIPELINE_DIR/lib/disk/slot.sh"
+        write_slot_region "$SRC" "$IMG" "$START" "$BYTES"'
+    [ "$status" -eq 0 ]
+    cmp "$dir/full.img" "$img"
+  done
+
+  # The punched write keeps the slot's zeros as holes: well under the 64 MiB slot,
+  # while the full dd reference allocates all of it. A scratch filesystem that
+  # cannot punch holes only proves the identical fallback above.
+  local probe="$dir/probe" blocks unit
+  truncate -s 1M "$probe"
+  if ! fallocate --punch-hole --offset 0 --length 65536 "$probe" 2>/dev/null; then
+    skip "scratch filesystem cannot punch holes; byte identity verified above"
+  fi
+  read -r blocks unit < <(stat -c '%b %B' "$dir/punch.img")
+  [ $(( blocks * unit )) -lt $(( 16 * 1024 * 1024 )) ]
+  read -r blocks unit < <(stat -c '%b %B' "$dir/full.img")
+  [ $(( blocks * unit )) -ge "$total" ]
+}
