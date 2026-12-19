@@ -42,6 +42,15 @@ arm of that installed slot can use the template above, after which the same
 RAUC status and streaming checks govern selection. No external install is
 implicitly activated by CeraUI.
 
+`ceralive-slot-sync` waits only for an armed install: one whose marker names the
+other slot's current install timestamp and count. It mirrors over a `failed`
+install at once, since that slot's old content is already gone. Any other
+unactivated install (an unarmed external install, a lost or mismatched marker,
+a `pending` record after a crash) is kept for the fallback hold, then mirrored.
+After such a mirror it runs `rauc status mark-active other` and `mark-active
+booted`, so the record no longer reads as pending and the booted slot stays
+primary.
+
 The pinned RAUC 1.15.2 retains `activate-installed=false`, which requires manual activation,
 and `rauc status mark-active other` as selecting the other slot for the next boot:
 [RAUC configuration](https://rauc.readthedocs.io/en/latest/reference.html#activate-installed),

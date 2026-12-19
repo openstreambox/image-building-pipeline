@@ -1429,6 +1429,8 @@ updates remain actionable outside the held image-only set. The lagged
 `ceralive-slot-sync` mirror restores the other slot from a health-confirmed
 running slot, including after rollback. Only the healthcheck may confirm the
 booted slot; slot-sync may mark only the verified mirrored other slot good.
+It refuses only while the other slot holds an armed, not yet activated install;
+a failed install mirrors at once and an unarmed one waits for the fallback hold.
 
 The [kernel stager](docs/kernel-staging.md) [PARTIAL: host contract, not board
 qualification] prepares a new kernel only in the other slot. It requires the

@@ -300,9 +300,14 @@ unset RAUC_OPERATION_FIXTURE
 
 reset_happy_fixtures
 rauc_json_fixture ',"installed":{"timestamp":"2026-09-22T00:00:00Z","count":1}'
+# Only an install the activation helper armed is a genuine pending OTA.
+mkdir -p "${CERALIVE_UPDATE_STATE_DIR}"
+printf 'rootfs.1 2026-09-22T00:00:00Z 1' >"${CERALIVE_UPDATE_STATE_DIR}/activation-armed"
 out="$(run_run 2>&1)"; rc=$?
 assert_eq "gate 4 (other-slot-pending-activation) exit code" 75 "${rc}"
 printf '%s' "${out}" | grep -qF 'other-slot-pending-activation' && ok "gate 4 reason in stderr" || bad "gate 4 reason: ${out}"
+printf '%s' "${out}" | grep -qF 'armed install (rootfs.1 2026-09-22T00:00:00Z 1)' && ok "gate 4 logs the armed install" || bad "gate 4 log: ${out}"
+rm -f "${CERALIVE_UPDATE_STATE_DIR}/activation-armed"
 
 reset_happy_fixtures
 export HAWKBIT_ACTIVE_FIXTURE=1
@@ -385,11 +390,16 @@ grep -qF 'status --detailed --output-format=json' "${RAUC_CALLS}" && ok "check c
 
 reset_happy_fixtures
 rauc_json_fixture ',"installed":{"timestamp":"2026-09-22T00:00:00Z","count":1}'
+mkdir -p "${CERALIVE_UPDATE_STATE_DIR}"
+printf 'rootfs.1 2026-09-22T00:00:00Z 1' >"${CERALIVE_UPDATE_STATE_DIR}/activation-armed"
 out="$(run_check)"
 printf '%s' "${out}" | grep -qF '"would_refuse":true' && ok "check: pending-activation fixture reports would_refuse" || bad "check output: ${out}"
 printf '%s' "${out}" | grep -qF '"refuse_reason":"other-slot-pending-activation"' && ok "check: reports the exact refuse reason" || bad "check output: ${out}"
 printf '%s' "${out}" | grep -qF '"other_slot_installed":true' && ok "check: other_slot_installed true" || bad "check output: ${out}"
 printf '%s' "${out}" | grep -qF '"other_slot_activated":false' && ok "check: other_slot_activated false" || bad "check output: ${out}"
+printf '%s' "${out}" | grep -qF '"other_slot_disposition":"armed-install"' && ok "check: other_slot_disposition armed-install" || bad "check output: ${out}"
+printf '%s' "${out}" | jq -e . >/dev/null 2>&1 && ok "check: output stays pure JSON with an armed install" || bad "check output is not JSON: ${out}"
+rm -f "${CERALIVE_UPDATE_STATE_DIR}/activation-armed"
 
 # ===========================================================================
 # 3. Happy path: full run, stubbed mount/rsync/e2fsck, real filesystem ops for

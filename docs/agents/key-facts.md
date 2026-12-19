@@ -3771,8 +3771,10 @@ JSON and takes no lock; `run` takes `/run/lock/ceralive-update.lock` then
 whole operation) and refuses (exit 75, named reason) on the first gate
 to fail: `/run/ceralive/partlabel-guard.failed` present, `dpkg --audit`
 non-empty, RAUC `Operation` != idle (`busctl get-property … Installer
-Operation`), the OTHER rootfs-class slot installed-but-not-activated (a genuine
-pending OTA must never be silently overwritten), `rauc-hawkbit-updater.service`
+Operation`), the OTHER rootfs-class slot holding an ARMED install (the
+`activation-armed` marker names exactly that slot, install timestamp and count:
+a genuine pending OTA must never be silently overwritten; the activation helper
+or CeraUI's seven-day escalation bounds this wait), `rauc-hawkbit-updater.service`
 active, or `healthy-state.json` (todo 27) not matching the current boot_id +
 dpkg status sha256 + build_id — the G3 lagged-mirror gate: only a state that has
 already survived a reboot and the boot healthcheck may ever be mirrored.
@@ -3785,6 +3787,26 @@ is stored on /data with a file sync, atomic rename and directory sync. It is
 scoped to the running build, boot slot and install records for both slots.
 Install records survive local copies. A factory pair without install records
 can mirror immediately, including on its first boot.
+
+Gate 4 classifies every other-slot install record that has no newer activation
+(`check` reports it as `other_slot_disposition`). `clean`: no install record, or
+an activated one. `armed-install`: the only refusal, logged with the install
+identity. `failed-install` (RAUC slot status `failed`, for example an interrupted
+streamed install): the old content is already gone, so it mirrors at once and
+skips the fallback hold. `unarmed-install` (any other unactivated record,
+including status `pending` after a crash, a lost or mismatched marker, a manual
+or hawkBit install): passes gate 4 and stays behind the fallback hold, so it
+mirrors after three healthy boots or `confirm`. Before this, any such record
+refused `other-slot-pending-activation` forever. Kernel staging keeps the strict
+rule and refuses every non-clean disposition until a mirror clears it.
+
+After a mirror over a non-clean record, slot-sync runs `rauc status mark-active
+other` then `mark-active booted`. That writes an activation newer than the
+install, so the record reads as consumed, while the net boot order stays booted
+first. SIGTERM is deferred between the two calls and both always run; a failed
+`mark-active booted` exits 1 naming the risk that the mirror boots next. The
+bundle fields of the mirrored slot stay RAUC's old values; RAUC has no interface
+to rewrite them, so `sync-receipt.json` stays the authority for its content.
 
 `/usr/libexec/ceralive/ceralive-slot-sync check` reports `fallback-hold` when the
 next mirror would be held. Root can run

@@ -42,10 +42,14 @@
 #      never be mirrored onto the other slot).
 #   3. RAUC `Operation` != idle (via busctl; a real install/streaming operation
 #      is in progress and must never race a local mirror).
-#   4. the OTHER (non-booted) rootfs-class slot is installed-but-not-activated
-#      (from `rauc status --detailed --output-format=json`: it has an
-#      `installed` timestamp but no `activated` one) — a genuine pending OTA is
-#      staged there and must never be silently overwritten by a mirror.
+#   4. the OTHER (non-booted) rootfs-class slot holds an ARMED pending install
+#      (from `rauc status --detailed --output-format=json`: an `installed`
+#      record without an `activated` one, and an activation-armed marker that
+#      names exactly that install). A genuine pending OTA is staged there and
+#      must never be silently overwritten by a mirror. The refusal ends when
+#      the activation helper selects the slot at an idle shutdown (or CeraUI's
+#      escalation does). An install nothing can activate is never a reason to
+#      refuse forever: see classify_other_slot for the failed and unarmed cases.
 #   5. rauc-hawkbit-updater.service is active (an automatic OTA install may be
 #      staging into the very slot this script is about to overwrite).
 #   6. healthy-state.json does not match the CURRENT boot_id + dpkg status
@@ -55,6 +59,16 @@
 #
 #   7. fallback-hold: after a bundle install, retain the other slot until
 #      three distinct healthy boots have been observed or support confirms.
+#      A failed install has already destroyed that fallback, so it skips this.
+#
+# RAUC METADATA AFTER A MIRROR: RAUC has no interface to rewrite a slot's
+# bundle record, so bundle version/build/hash, checksum and status keep naming
+# the last bundle RAUC wrote there. The sync receipt is the authority for what
+# the slot holds (CeraUI overlays its image_version). What must not stay stale
+# is the PENDING state: a mirror over an unactivated install record is followed
+# by `mark-active other` then `mark-active booted`, so the record reads as
+# consumed (activated after installed) and no activation path can later select
+# the mirror as if it were that bundle. The net boot order is unchanged.
 #
 # LOCK ORDER (for commands that write state, both `flock -n`, both held for the whole operation):
 #   1. /run/lock/ceralive-update.lock  — the SAME lock /usr/local/bin/ceralive-
@@ -140,6 +154,8 @@ UPDATE_STATE_DIR="${CERALIVE_UPDATE_STATE_DIR:-${DATA_ROOT}/ceralive/update-stat
 HEALTHY_STATE_FILE="${CERALIVE_HEALTHY_STATE_FILE:-${UPDATE_STATE_DIR}/healthy-state.json}"
 SYNC_RECEIPT_FILE="${CERALIVE_SYNC_RECEIPT_FILE:-${UPDATE_STATE_DIR}/sync-receipt.json}"
 RAUC_DATA_DIR="${CERALIVE_RAUC_DATA_DIR:-${DATA_ROOT}/ceralive/rauc}"
+# The activation helper's marker (ceralive-rauc-activate.sh); same resolution.
+ACTIVATION_ARMED="${CERALIVE_ACTIVATION_STATE_DIR:-${UPDATE_STATE_DIR}}/activation-armed"
 SOURCE_MNT="${CERALIVE_SLOT_SYNC_SOURCE:-/run/ceralive/slot-sync/source}"
 TARGET_MNT="${CERALIVE_SLOT_SYNC_TARGET:-/run/ceralive/slot-sync/target}"
 # The bind-mount SOURCE ROOT — real device: the live "/". Overridable so the
@@ -181,6 +197,8 @@ WORKER_PID=""
 OTHER_SLOT_NAME=""
 OTHER_SLOT_DEVICE=""
 OTHER_SLOT_OBJECT=""
+OTHER_SLOT_DISPOSITION=""
+OTHER_SLOT_INSTALL=""
 RAUC_STATUS_JSON=""
 RAUC_OPERATION=""
 REFUSE_REASON=""
@@ -390,11 +408,79 @@ gate_rauc_idle() {
   return 0
 }
 
+# classify_other_slot — what the OTHER slot's RAUC record means. RAUC clears
+# the activation stamp on every install and sets it only on `mark-active`, so
+# an `installed` record without an `activated` one is an install that nothing
+# has selected yet. Sets OTHER_SLOT_DISPOSITION to one of:
+#   clean            no install record, or the last install was activated.
+#   failed-install   RAUC recorded the write as failed (an interrupted stream,
+#                    a write error). The helper never activates it and the
+#                    slot's previous content is gone.
+#   armed-install    the activation-armed marker names exactly this install
+#                    ("<slot> <installed timestamp> <installed count>", the
+#                    helper's identity): a genuine OTA waiting for activation.
+#   unarmed-install  any other unactivated install (a manual or bench install,
+#                    a lost or stale arm, a crash mid-install). Nothing will
+#                    activate it, so only the fallback hold protects it.
+classify_other_slot() {
+  local installed stamp count result armed=""
+  OTHER_SLOT_DISPOSITION="clean"
+  OTHER_SLOT_INSTALL=""
+  json_has_object "${OTHER_SLOT_OBJECT}" installed || return 0
+  ! json_has_object "${OTHER_SLOT_OBJECT}" activated || return 0
+  installed="$(kernel_json_object "${OTHER_SLOT_OBJECT}" installed | head -n1)"
+  stamp="$(json_field "${installed}" timestamp)"
+  count="$(printf '%s' "${installed}" | grep -oP '"count":\K[0-9]+' | head -n1)"
+  OTHER_SLOT_INSTALL="${OTHER_SLOT_NAME} ${stamp} ${count}"
+  # "status" never collides with "boot_status": json_field anchors on the quote.
+  result="$(json_field "${OTHER_SLOT_OBJECT}" status)"
+  if [[ "${result}" == failed ]]; then
+    OTHER_SLOT_DISPOSITION="failed-install"
+    return 0
+  fi
+  if [[ -f "${ACTIVATION_ARMED}" ]]; then
+    armed="$(<"${ACTIVATION_ARMED}")" || armed=""
+  fi
+  if [[ -n "${stamp}" && -n "${count}" && "${armed}" == "${OTHER_SLOT_INSTALL}" ]]; then
+    OTHER_SLOT_DISPOSITION="armed-install"
+  else
+    OTHER_SLOT_DISPOSITION="unarmed-install"
+  fi
+  return 0
+}
+
+# Kernel staging keeps the strict rule: it never builds on any unactivated
+# install. A slot-sync mirror clears every case it may overwrite (see
+# record_mirror_activation), which also releases kernel staging.
 gate_other_slot_pending() {
   # Reuse the same RAUC status snapshot for both slots throughout preflight.
   [[ -n "${RAUC_STATUS_JSON}" ]] || load_rauc_status
   resolve_other_rootfs_slot || return 1
-  if json_has_object "${OTHER_SLOT_OBJECT}" installed && ! json_has_object "${OTHER_SLOT_OBJECT}" activated; then
+  classify_other_slot
+  if [[ "${OTHER_SLOT_DISPOSITION}" != clean ]]; then
+    REFUSE_REASON="other-slot-pending-activation"
+    return 1
+  fi
+  return 0
+}
+
+# gate_other_slot_activation <mode> — slot-sync's gate 4. Only an armed install
+# refuses here; its refusal is bounded by the activation helper. A failed
+# install is mirrored at once, an unarmed one waits for the fallback hold.
+gate_other_slot_activation() {
+  local mode="$1"
+  [[ -n "${RAUC_STATUS_JSON}" ]] || load_rauc_status
+  resolve_other_rootfs_slot || return 1
+  classify_other_slot
+  [[ "${mode}" == check ]] || case "${OTHER_SLOT_DISPOSITION}" in
+    armed-install)
+      log "other slot holds an armed install (${OTHER_SLOT_INSTALL}); waiting for its activation at the next idle shutdown" ;;
+    failed-install)
+      log "other slot holds a failed install (${OTHER_SLOT_INSTALL}); its previous content is gone, so it is mirrored without the fallback hold" ;;
+    unarmed-install)
+      log "other slot holds an install nothing armed (${OTHER_SLOT_INSTALL}); it is kept only for the fallback hold" ;;
+  esac
+  if [[ "${OTHER_SLOT_DISPOSITION}" == armed-install ]]; then
     REFUSE_REASON="other-slot-pending-activation"
     return 1
   fi
@@ -589,14 +675,14 @@ cmd_check() {
   gate_rauc_idle || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
   gate_kernel_pending || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
 
-  gate_other_slot_pending || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
+  gate_other_slot_activation check || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
   json_has_object "${OTHER_SLOT_OBJECT}" installed && other_installed=1
   json_has_object "${OTHER_SLOT_OBJECT}" activated && other_activated=1
 
   gate_hawkbit_idle || { hawkbit_bad=1; [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
   gate_healthy_state || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
 
-  if [[ -z "${first_reason}" ]]; then
+  if [[ -z "${first_reason}" && "${OTHER_SLOT_DISPOSITION}" != failed-install ]]; then
     gate_fallback_hold check || first_reason="${REFUSE_REASON}"
   fi
   local would_refuse=0
@@ -610,6 +696,7 @@ cmd_check() {
   printf '"other_slot_device":"%s",' "$(json_str "${OTHER_SLOT_DEVICE}")"
   printf '"other_slot_installed":%s,' "$(json_bool "${other_installed}")"
   printf '"other_slot_activated":%s,' "$(json_bool "${other_activated}")"
+  printf '"other_slot_disposition":"%s",' "$(json_str "${OTHER_SLOT_DISPOSITION}")"
   printf '"hawkbit_updater_active":%s,' "$(json_bool "${hawkbit_bad}")"
   printf '"healthy_state_boot_id_match":%s,' "$(json_bool "${HEALTHY_STATE_BOOT_MATCH}")"
   printf '"healthy_state_dpkg_sha256_match":%s,' "$(json_bool "${HEALTHY_STATE_SHA_MATCH}")"
@@ -647,7 +734,7 @@ locked_preflight() {
   gate_dpkg_audit || refuse_exit
   gate_rauc_idle || refuse_exit
   gate_kernel_pending || refuse_exit
-  gate_other_slot_pending || refuse_exit
+  gate_other_slot_activation run || refuse_exit
   gate_hawkbit_idle || refuse_exit
   gate_healthy_state || refuse_exit
 }
@@ -671,7 +758,9 @@ cmd_confirm() {
 
 cmd_run() {
   locked_preflight
-  gate_fallback_hold run || refuse_exit
+  if [[ "${OTHER_SLOT_DISPOSITION}" != failed-install ]]; then
+    gate_fallback_hold run || refuse_exit
+  fi
 
   [[ -n "${OTHER_SLOT_DEVICE}" ]] || die "other slot device could not be resolved from rauc status"
   log "all gates passed — mirroring booted slot onto ${OTHER_SLOT_NAME} (${OTHER_SLOT_DEVICE})"
@@ -748,8 +837,26 @@ cmd_run() {
   log "wrote sync receipt: ${SYNC_RECEIPT_FILE}"
 
   "${RAUC_BIN}" status mark-good other >/dev/null || die "rauc status mark-good other failed"
+  [[ "${OTHER_SLOT_DISPOSITION}" == clean ]] || record_mirror_activation
   log "slot-sync complete: ${OTHER_SLOT_NAME} mirrored and marked good"
   return 0
+}
+
+# The mirror replaced an unactivated install. Activate the target, then the
+# booted slot again: the target's record reads activated-after-installed (no
+# helper or CeraUI path treats the mirror as a pending bundle any more) and the
+# booted slot stays primary. Both calls always run, and SIGTERM waits for them:
+# the target is already verified and good, so the only bad end is the first
+# call without the second, which would boot the mirror next.
+record_mirror_activation() {
+  local other_rc=0 booted_rc=0
+  trap 'log "SIGTERM deferred until the booted slot is primary again"' TERM
+  "${RAUC_BIN}" status mark-active other >/dev/null || other_rc=$?
+  "${RAUC_BIN}" status mark-active booted >/dev/null || booted_rc=$?
+  trap on_sigterm TERM
+  [[ "${booted_rc}" -eq 0 ]] || die "rauc status mark-active booted failed (rc=${booted_rc}); ${OTHER_SLOT_NAME} holds the verified mirror and may boot next"
+  [[ "${other_rc}" -eq 0 ]] || die "rauc status mark-active other failed (rc=${other_rc}); ${OTHER_SLOT_NAME} still reads as an unactivated install"
+  log "replaced the unactivated install record on ${OTHER_SLOT_NAME} (${OTHER_SLOT_INSTALL}); booted slot stays primary"
 }
 
 # Called only after the complete verified mirror. An invalid overlay is evidence
