@@ -709,7 +709,8 @@ class AdmissionBound(Draining):
 
     def test_waited_is_written_again_after_5_s_of_the_same_wait(self):
         self.system.installing = True
-        self.admit('ceralive-button.service')
+        conn, _ = self.admit('ceralive-button.service')
+        self.addCleanup(conn.close)
         request_id = self.broker.committed['id']
         self.pump(lambda: False, rounds=5)
         start = self.clock[0]
@@ -771,7 +772,8 @@ class AdmissionBound(Draining):
 
     def test_a_broker_restart_keeps_the_bound_from_the_admission(self):
         self.system.installing = True
-        self.admit('ceralive-button.service')
+        conn, _ = self.admit('ceralive-button.service')
+        self.addCleanup(conn.close)
         request_id = self.broker.committed['id']
         self.clock[0] += self.BOUND - 60
         self.pump(lambda: False, rounds=5)

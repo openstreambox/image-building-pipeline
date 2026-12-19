@@ -329,9 +329,10 @@ org.freedesktop.DBus.Properties Get`, not `busctl get-property`: on systemd 257
 get-property ignores `--timeout` and waits the 25 s D-Bus default. The image
 11 bench run on a ROCK 3 saw 25 s reads and drain rounds of about 50 s while
 RAUC hung. A Properties.Get call ends at its 5 s timeout, so a read of a hung
-daemon costs 5 s, well inside the 10 s limit the broker puts on every command,
-and counts as unreadable. RAUC's `Operation` reads as idle only when RAUC is
-not on the bus; any other error, a missing property included, counts as busy.
+daemon costs 5 s, inside the 10 s limit the broker puts on each property read,
+and counts as unreadable. RAUC's `Operation` reads as idle when RAUC answers
+`idle` or, among errors, only when RAUC is not on the bus; any other error, a
+missing property included, counts as busy.
 A `Progress` value that isn't `(isi) <percent> "<message>" <depth>` is no
 sample.
 
