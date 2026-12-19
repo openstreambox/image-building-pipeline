@@ -163,6 +163,16 @@ run_sync; rc=$?
   && ok "a boot.scr that is neither current nor listed in boot.scr.keep is still replaced" \
   || bad "keep list blocked an unrelated selector (rc=${rc}): $(cat "${D}/out")"
 
+# A keep list that exists but cannot be searched (here a directory, so grep fails even
+# as root) must not count as "not listed": the sync writes nothing.
+fixture
+mkdir "${D}/src/boot.scr.keep"
+run_sync; rc=$?
+{ [[ ${rc} -ne 0 ]] && cmp -s "${D}/old.scr" "${D}/boot/boot.scr" && [[ ! -e "${D}/boot/boot.scr.prev" ]] \
+  && [[ ! -e "${D}/boot/boot.scr.new" ]]; } \
+  && ok "a keep list that cannot be searched fails the sync and leaves boot.scr untouched" \
+  || bad "the sync replaced boot.scr although boot.scr.keep could not be searched (rc=${rc}): $(cat "${D}/out")"
+
 echo "== build side: install-boot.sh boot-payload"
 
 BOARD_ENV=(SERIAL_CONSOLE=ttyS2:1500000 DTB_NAME=rockchip/rk3588-rock-5b-plus.dtb
@@ -186,9 +196,95 @@ sed '/^# >>> flashed-images-only$/,/^# <<< flashed-images-only$/d' "${SELECTOR}"
   && ! grep -aq 'gpio \|flashed-images-only' "${PAYLOAD}/boot.scr"; } \
   && ok "the shipped script is the selector without its flashed-images-only regions; the boot partition gets all of it" \
   || bad "payload is not the field selector, or the boot partition lacks the full selector"
-[[ "$(tail -c +65 "${PARTITION}/boot.scr" | sha256sum | awk '{ print $1 }')" == "$(cat "${PAYLOAD}/boot.scr.keep" 2>/dev/null)" ]] \
-  && ok "boot.scr.keep names the body of the boot partition's selector" \
-  || bad "boot.scr.keep does not match the boot partition's selector"
+PART_BODY="$(tail -c +65 "${PARTITION}/boot.scr" | sha256sum | awk '{ print $1 }')"
+[[ "${PART_BODY}" == "$(head -1 "${PAYLOAD}/boot.scr.keep" 2>/dev/null)" ]] \
+  && ok "boot.scr.keep names the body of the boot partition's selector first" \
+  || bad "boot.scr.keep does not start with the boot partition's selector"
+# Cards flashed by earlier images carry earlier selectors. Every body in the committed
+# history goes into boot.scr.keep, each once, so an OTA never gives those cards the
+# field selector either.
+HISTORY="${ROOT}/mkosi/platform/boot/flashed-selector-bodies.txt"
+HIST_BODIES="$(awk '!/^[[:space:]]*(#|$)/ { print $1 }' "${HISTORY}")"
+{ [[ -n "${HIST_BODIES}" ]] \
+  && ! grep -qvxE '[0-9a-f]{64}' "${PAYLOAD}/boot.scr.keep" \
+  && [[ -z "$(sort "${PAYLOAD}/boot.scr.keep" | uniq -d)" ]] \
+  && (while read -r h; do grep -qxF -- "${h}" "${PAYLOAD}/boot.scr.keep" || exit 1; done <<<"${HIST_BODIES}"); } \
+  && ok "boot.scr.keep lists every historical flashed selector body once, and only SHA-256 lines" \
+  || bad "boot.scr.keep lacks a historical flashed selector body, repeats one or has a bad line"
+# The committed selector must itself be recorded before an image with it is flashed;
+# otherwise the next selector change would drop the cards that carry it.
+grep -qxF -- "${PART_BODY}" <<<"${HIST_BODIES}" \
+  && ok "the committed flashed selector's body is recorded in flashed-selector-bodies.txt" \
+  || bad "boot.scr.cmd changed: append ${PART_BODY} to mkosi/platform/boot/flashed-selector-bodies.txt"
+# Bench images (CERALIVE_BENCH_LABELS=1) compile a relabelled selector with its own body;
+# it is recorded too, so bench cards keep their flashed selector across a selector change.
+env "${BOARD_ENV[@]}" CERALIVE_BENCH_LABELS=1 bash "${INSTALL_BOOT}" boot-payload "${WORK}/bench-payload" >/dev/null 2>&1; rc=$?
+BENCH_BODY="$(head -1 "${WORK}/bench-payload/boot.scr.keep" 2>/dev/null)"
+{ [[ ${rc} -eq 0 ]] && [[ -n "${BENCH_BODY}" && "${BENCH_BODY}" != "${PART_BODY}" ]] \
+  && grep -qxF -- "${BENCH_BODY}" <<<"${HIST_BODIES}"; } \
+  && ok "the bench-label flashed selector's body is recorded in flashed-selector-bodies.txt" \
+  || bad "bench selector changed (rc=${rc}): append ${BENCH_BODY:-?} to mkosi/platform/boot/flashed-selector-bodies.txt"
+# The history is append-only: every body an earlier commit of the file listed is still
+# listed. This needs the full Git history (CI checks out with fetch-depth: 0); a shallow
+# clone or a Git error fails the check rather than comparing HEAD with itself. Outside a
+# Git checkout (a source tarball) there is no history to compare, and it says so.
+HIST_REL="mkosi/platform/boot/flashed-selector-bodies.txt"
+if ! git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+  printf '  note not a Git checkout: append-only history check not run\n'
+elif [[ "$(git -C "${ROOT}" rev-parse --is-shallow-repository 2>/dev/null)" != false ]]; then
+  bad "append-only check needs the full Git history (shallow clone; fetch with --unshallow or fetch-depth: 0)"
+elif ! revs="$(git -C "${ROOT}" log --format=%H -- "${HIST_REL}")" || [[ -z "${revs}" ]]; then
+  bad "cannot list the commits of ${HIST_REL}"
+else
+  dropped="" unreadable=""
+  while read -r rev; do
+    if ! old_hist="$(git -C "${ROOT}" show "${rev}:${HIST_REL}" 2>/dev/null)"; then
+      # A commit that deletes the file has no copy to read; anything else is an error.
+      git -C "${ROOT}" cat-file -e "${rev}:${HIST_REL}" 2>/dev/null && unreadable+=" ${rev:0:8}"
+      continue
+    fi
+    while read -r h; do
+      [[ -n "${h}" ]] || continue
+      grep -qxF -- "${h}" <<<"${HIST_BODIES}" || dropped+=" ${h:0:12}@${rev:0:8}"
+    done < <(awk '!/^[[:space:]]*(#|$)/ { print $1 }' <<<"${old_hist}")
+  done <<<"${revs}"
+  [[ -z "${dropped}${unreadable}" ]] \
+    && ok "no body that an earlier commit of flashed-selector-bodies.txt listed has been removed" \
+    || bad "flashed-selector-bodies.txt is append-only; removed:${dropped:- none}; unreadable:${unreadable:- none}"
+fi
+# The recorded body is the one read back from the boot partitions of real flashed cards.
+grep -qxF 'f1433eb3366e5bc323df59f26501b1fcb5c9cdaf276879e653e188f28d6b53f6' <<<"${HIST_BODIES}" \
+  && ok "the c73f08b5 flashed selector stays recorded" \
+  || bad "the c73f08b5 flashed selector body was dropped from the history"
+cp -a "${ROOT}/mkosi/platform/boot" "${WORK}/bootcopy"
+printf 'not-a-hash  broken line\n' >>"${WORK}/bootcopy/flashed-selector-bodies.txt"
+env "${BOARD_ENV[@]}" bash "${WORK}/bootcopy/install-boot.sh" boot-payload "${WORK}/bad-history" >/dev/null 2>&1; rc=$?
+{ [[ ${rc} -ne 0 ]] && [[ ! -e "${WORK}/bad-history" ]]; } \
+  && ok "a malformed history line fails boot-payload before writing anything" \
+  || bad "boot-payload accepted a malformed flashed-selector history (rc=${rc})"
+cp -a "${ROOT}/mkosi/platform/boot" "${WORK}/emptyhist"
+grep '^#' "${ROOT}/mkosi/platform/boot/flashed-selector-bodies.txt" >"${WORK}/emptyhist/flashed-selector-bodies.txt"
+env "${BOARD_ENV[@]}" bash "${WORK}/emptyhist/install-boot.sh" boot-payload "${WORK}/empty-history" >/dev/null 2>&1; rc=$?
+{ [[ ${rc} -ne 0 ]] && [[ ! -e "${WORK}/empty-history" ]]; } \
+  && ok "a history with no selector body fails boot-payload before writing anything" \
+  || bad "boot-payload accepted a comment-only flashed-selector history (rc=${rc})"
+# The case the history exists for: the selector changes in a later image, and a card
+# flashed with today's selector takes that image as an OTA. Its boot.scr stays.
+cp -a "${ROOT}/mkosi/platform/boot" "${WORK}/nextsel"
+printf '# a later selector change\n' >>"${WORK}/nextsel/boot.scr.cmd"
+env "${BOARD_ENV[@]}" bash "${WORK}/nextsel/install-boot.sh" boot-payload "${WORK}/next-payload" >/dev/null 2>&1
+fixture
+cp "${WORK}/next-payload/boot.scr" "${WORK}/next-payload/boot.scr.sha256" "${WORK}/next-payload/boot.scr.keep" "${D}/src/"
+cp "${PARTITION}/boot.scr" "${D}/boot/boot.scr"
+run_sync; rc=$?
+{ [[ ${rc} -eq 0 ]] && ! grep -qxF -- "$(head -1 "${WORK}/next-payload/boot.scr.keep")" <<<"${PART_BODY}" \
+  && cmp -s "${PARTITION}/boot.scr" "${D}/boot/boot.scr" && [[ ! -e "${D}/boot/boot.scr.prev" ]]; } \
+  && ok "after a later selector change, a card flashed with today's selector keeps it" \
+  || bad "a later image would give a card flashed today the field selector (rc=${rc}): $(cat "${D}/out")"
+rm -f "${WORK}/bootcopy/flashed-selector-bodies.txt"
+env "${BOARD_ENV[@]}" bash "${WORK}/bootcopy/install-boot.sh" boot-payload "${WORK}/no-history" >/dev/null 2>&1 \
+  && bad "boot-payload ran without flashed-selector-bodies.txt" \
+  || ok "boot-payload refuses to run without the flashed-selector history"
 # End to end with the real artifacts: a freshly flashed boot partition is not rewritten.
 fixture
 cp "${PAYLOAD}/boot.scr" "${PAYLOAD}/boot.scr.sha256" "${PAYLOAD}/boot.scr.keep" "${D}/src/"

@@ -97,12 +97,23 @@ if same_script "${SRC}" "${DST}"; then
   log "boot.scr is already current ($(sha256sum -- "${DST}" | cut -c1-12))"
   exit 0
 fi
-if [[ -r "${KEEP}" ]]; then
-  dst_body="$(tail -c "+$((HEADER_BYTES + 1))" -- "${DST}" | sha256sum | awk '{ print $1 }')"
-  if grep -qxF -- "${dst_body}" "${KEEP}"; then
-    log "boot.scr is this image's flashed selector (body ${dst_body:0:12}) — kept, not replaced by the field selector"
-    exit 0
-  fi
+# A boot.scr whose body is listed in the keep file is a flashed selector and stays. If
+# the list exists but cannot be checked, write nothing: replacing a flashed selector
+# with the field one drops what its flashed-images-only regions set up.
+if [[ -e "${KEEP}" ]]; then
+  [[ -r "${KEEP}" ]] || fail "cannot read ${KEEP} — ${DST} untouched"
+  dst_body="$(tail -c "+$((HEADER_BYTES + 1))" -- "${DST}" | sha256sum | awk '{ print $1 }')" \
+    || fail "cannot read the body of ${DST} — untouched"
+  [[ "${dst_body}" =~ ^[0-9a-f]{64}$ ]] || fail "cannot hash the body of ${DST} — untouched"
+  grep -qxF -- "${dst_body}" "${KEEP}"; keep_rc=$?
+  case "${keep_rc}" in
+    0)
+      log "boot.scr is a flashed selector (body ${dst_body:0:12}) — kept, not replaced by the field selector"
+      exit 0
+      ;;
+    1) ;;
+    *) fail "cannot search ${KEEP} (grep exit ${keep_rc}) — ${DST} untouched" ;;
+  esac
 fi
 
 cp -f -- "${DST}" "${PREV}" || fail "cannot keep the previous boot.scr as ${PREV}"

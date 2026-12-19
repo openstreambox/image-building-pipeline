@@ -1,0 +1,17 @@
+# Bodies of every A/B selector (boot.scr) that a flashed image has put on a boot
+# partition: the SHA-256 of the bytes after the 64-byte mkimage header, as
+# ceralive-boot-script-sync hashes them. install-boot.sh boot-payload copies these into
+# boot.scr.keep with the current build's own body, so the sync never swaps a selector
+# that a card got at flash time for the field selector, which lacks the
+# flashed-images-only regions (the ROCK 5B+ modem slot power hold).
+#
+# Append lines whenever boot.scr.cmd or the bench label rewrite changes: one for the
+# production selector and one for the bench-label build (CERALIVE_BENCH_LABELS=1),
+# whose selector names xrootfs_a/xrootfs_b and so has its own body. Never remove a
+# line: a card flashed with that selector may still be in use.
+# tests/boot-script-sync.test.sh fails when either committed body is missing here or
+# when a line that an earlier commit of this file listed is gone.
+#
+# <sha256 of body>  <selector source it was compiled from>
+f1433eb3366e5bc323df59f26501b1fcb5c9cdaf276879e653e188f28d6b53f6  boot.scr.cmd as of c73f08b5 (17 Nov 2026)
+42cafe77c3c2335256330366d39972def6ac4436093735e8b6a254f0535dedde  boot.scr.cmd as of c73f08b5 (17 Nov 2026), bench labels
