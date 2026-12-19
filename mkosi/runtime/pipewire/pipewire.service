@@ -26,6 +26,15 @@ After=systemd-tmpfiles-setup.service
 # dependency would tie a working ALSA-arm board's stream engine to a daemon it does
 # not use.
 Before=cerastream.service
+# WirePlumber comes back with the daemon. wireplumber.service is BindsTo= this
+# unit, so when the daemon crashes and Restart= brings it back 2 s later,
+# WirePlumber has already been stopped cleanly and its own Restart=on-failure
+# never fires: the graph is left with only the Dummy and Freewheel drivers and no
+# sound device until a reboot. Upholds= starts WirePlumber again whenever this
+# unit is active and WirePlumber is not, whatever stopped it. While the daemon
+# runs, `systemctl stop wireplumber` therefore does not stick; stop
+# pipewire.socket and pipewire.service to take the whole stack down.
+Upholds=wireplumber.service
 ConditionPathExists=/usr/bin/pipewire
 
 [Service]

@@ -5167,8 +5167,8 @@ installs the whole stack from `mkosi/runtime/pipewire/`:
 | Artifact | Lands at | Job |
 |---|---|---|
 | `pipewire.socket` | `/etc/systemd/system/` | binds `/run/pipewire/pipewire-0` **before** the daemon execs — the only ordering edge that genuinely means "connectable" |
-| `pipewire.service` | `/etc/systemd/system/` | the daemon, as the `pipewire` user |
-| `wireplumber.service` | `/etc/systemd/system/` | the session manager, `BindsTo=pipewire.service` |
+| `pipewire.service` | `/etc/systemd/system/` | the daemon, as the `pipewire` user; `Upholds=wireplumber.service` brings WirePlumber back after a daemon crash |
+| `wireplumber.service` | `/etc/systemd/system/` | the session manager, `BindsTo=pipewire.service`, at most 5 starts a minute |
 | `10-ceralive-system.conf` | `/etc/pipewire/pipewire.conf.d/` | `core.name`, 48 kHz pin, `support.dbus = false` |
 | `10-ceralive-headless.conf` | `/etc/wireplumber/wireplumber.conf.d/` | the headless profile |
 | `ceralive-pipewire.tmpfiles.conf` | `/etc/tmpfiles.d/` | `d /run/pipewire 0750 pipewire pipewire` |
