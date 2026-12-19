@@ -21,8 +21,8 @@ finish() {
 trap 'finish; exit $?' EXIT
 if [[ "${1:-}" != --in-container ]]; then
   command -v docker >/dev/null || { printf 'Docker is required for the local override pin test\n' >&2; exit 1; }
-  docker image inspect debian:trixie-slim >/dev/null || { printf 'offline Debian trixie image missing\n' >&2; exit 1; }
-  exec docker run --rm --network none -e CERALIVE_APT_FIXTURE_CONTAINER=1 -v "${ROOT}:${ROOT}:ro" debian:trixie-slim bash "${ROOT}/tests/first-party-local-override-pin.test.sh" --in-container
+  python3 "${ROOT}/ci/container-engine.py" docker image inspect debian:trixie-slim >/dev/null || { printf 'offline Debian trixie image missing\n' >&2; exit 1; }
+  exec python3 "${ROOT}/ci/container-engine.py" docker run --rm --cpus=1 --memory=1g --network none -e CERALIVE_APT_FIXTURE_CONTAINER=1 -v "${ROOT}:${ROOT}:ro" debian:trixie-slim bash "${ROOT}/tests/first-party-local-override-pin.test.sh" --in-container
 fi
 [[ "${CERALIVE_APT_FIXTURE_CONTAINER:-}" == 1 ]] || { printf 'APT fixture must run in a disposable offline container\n' >&2; exit 1; }
 work="$(mktemp -d)"; chmod 0755 "$work"  # the _apt sandbox reads the file: archive
