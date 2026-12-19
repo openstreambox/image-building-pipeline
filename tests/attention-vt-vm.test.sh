@@ -149,6 +149,8 @@ timeout 120 python3 ci/kernel-runner/qemu_launch.py "$CERALIVE_ATTENTION_QEMU" "
 exec {serial_out}<>"$work/serial.out" {serial_out}>&- {serial_in}>&-
 wait "$reader" || true
 (( status == 0 )) || echo "emulator exited with status $status" >&2
+# The evidence below is still extracted after a failed or timed-out run, but the
+# guest powers off on its own once it passes, so any nonzero emulator status fails.
 python3 - "$CERALIVE_ATTENTION_VM_OUTPUT" <<'PY'
 import base64
 import json
@@ -163,5 +165,7 @@ for line in log.splitlines():
         for key in ('vcs1','vcs8'):
             (root/(item['stage']+'-'+key+'.txt')).write_bytes(base64.b64decode(item[key]))
         (root/(item['stage']+'.json')).write_text(json.dumps(item))
-print('real VT/getty startup race, reachable login, text/font hand-back: PASS')
+print('serial evidence captured')
 PY
+(( status == 0 )) || exit "$status"
+echo 'real VT/getty startup race, reachable login, text/font hand-back: PASS'
