@@ -6,6 +6,7 @@ answered by a fake command runner. The real-logind behaviour is covered by the
 opt-in tests/real-power-admission.sh.
 """
 import atexit
+import errno
 import fcntl
 import json
 import importlib.util
@@ -1167,6 +1168,27 @@ class DrainBound(Drain):
         self.assertIn('install fence', self.walls()[-1])
 
     def test_a_package_install_that_starts_during_the_last_readings_is_waited_for(self):
+        self.race_dpkg_during_the_last_readings()
+
+    def test_a_lock_the_drain_cant_open_for_writing_is_still_probed(self):
+        self.race_dpkg_during_the_last_readings(eio=True)
+
+    def test_a_writer_that_first_shows_up_in_the_last_check_gets_its_window(self):
+        fences = os.path.join(self.scratch_dir(), 'fence.d')
+        Path(fences).write_text('not a directory')
+        self.system.progress = 40
+        self.io('rauc.service', 1)
+        take = broker.hold_dpkg_lock
+        def hold():
+            self.system.installing = True  # RAUC starts between the two writer checks
+            return take()
+        with patch.object(broker, 'FENCE_DIR', fences), patch.object(broker, 'hold_dpkg_lock', hold), \
+                patch.object(broker, 'DPKG_LOCK', self.scratch_path()):
+            done = self.run_drain(lambda t: None)
+        self.assertEqual(done, 2 * broker.STALL_S + 1, 'the new install got its own window')
+        self.assertIn('os-install', self.walls()[-1])
+
+    def race_dpkg_during_the_last_readings(self, eio=False):
         lock = self.scratch_path()
         Path(lock).write_text('')
         self.system.installing = True
@@ -1192,8 +1214,13 @@ class DrainBound(Drain):
                 os.waitpid(holder[0], 0)
                 holder[0] = None
             self.assertLess(self.clock[0], 4000, 'the drain still waits')
+        parent, real_open = os.getpid(), os.open
+        def open_(path, flags, *args):
+            if eio and path == lock and flags & os.O_RDWR and os.getpid() == parent:
+                raise OSError(errno.EIO, 'Input/output error')  # only the drain's write open fails
+            return real_open(path, flags, *args)
         try:
-            with patch.object(broker, 'DPKG_LOCK', lock):
+            with patch.object(broker, 'DPKG_LOCK', lock), patch.object(broker.os, 'open', open_):
                 broker.drain(sleep=sleep, now=lambda: self.clock[0], runner=runner)
         finally:
             if holder and holder[0]:

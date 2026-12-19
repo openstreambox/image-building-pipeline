@@ -218,9 +218,10 @@ carry `Before=ceralive-write-drain.service`. The drain never names a transient u
 that reference would keep systemd from unloading it after it stops, and a unit by
 that name couldn't start again until the next boot. Stop order is the reverse, so during
 any shutdown its `ExecStop` runs first. It writes its own fence,
-`fence.d/shutdown`, and doesn't continue until that write has succeeded (until
-then it counts as busy and retries). Then it returns when no write runs (the same
-checks as above, plus dpkg's lock holder), or when the only writers left are ones
+`fence.d/shutdown`. Until that write has succeeded the missing fence counts as a
+writer and the drain retries it; like the other writers it may cut, it gives up
+after 10 minutes (next section). It returns when no write runs (the same checks
+as above, plus dpkg's lock holder), or when the only writers left are ones
 it may cut and they have stalled (next section). That
 covers paths that don't use the broker: logind's own power-key handling (the
 daemon-down fallback, where a short tap powers off) and a plain root `poweroff` on
@@ -270,15 +271,19 @@ appeared. That is the trade: a cut costs one more install or sync.
 **The rule.** The drain returns when nothing runs. It also returns when every
 remaining item is cuttable and none has made progress for 600 s (`STALL_S`).
 Before it lets go it takes dpkg's frontend lock without waiting and checks the
-writers once more: a package install that started during the last readings
-holds that lock or shows up in the check, and the drain then waits for it.
-Otherwise it writes a wall message naming them, releases the lock and returns,
-and systemd stops them like any other unit. The stall clock keeps running while
-a protected writer is busy, so a RAUC install that stalled during a package
-install is let go as soon as dpkg is done, not 10 minutes later. A protected writer is never cut by the drain, however long
-it is silent. The broker's fence stays in place, so no new install starts. After
-15 minutes the drain writes one wall message saying what it waits for and what
-happens next.
+writers once more. A package install that started during the last readings holds
+that lock or shows up in the check, and the drain then waits for it. A lock file
+the drain can't open for writing is probed read-only instead, as on every other
+pass. A writer that first shows up in this check gets its own 10-minute window.
+Otherwise the drain writes a wall message naming them, releases the lock and
+returns, and systemd stops them like any other unit. The stall clock keeps
+running while a protected writer is busy, so a RAUC install that stalled during
+a package install is let go as soon as dpkg is done, not 10 minutes later. A
+protected writer is never cut by the drain, however long it is silent. Once the
+drain's fence is written it stays in place, so no new install starts; while it
+can't be written, a new install that starts anyway is a new writer with its own
+window. After 15 minutes the drain writes one wall message saying what it waits
+for and what happens next.
 
 **The backstop.** systemd's stock `poweroff`, `reboot` and `halt` targets force
 the action after 30 minutes (`JobTimeoutSec=30min`, `JobTimeoutAction=*-force`).
@@ -339,8 +344,10 @@ unreadable state waits like a shutdown.
   signal, a new writer getting its own window, dpkg and the other protected
   writers never cut (three hours of silence), a stalled install beside dpkg let
   go when dpkg ends, an unwritable fence, a package install that takes dpkg's
-  lock during the last readings (waited for), a missed reading, a writer whose
-  detail text changes, and a writer that leaves and comes back.
+  lock during the last readings (waited for, also when the drain can't open the
+  lock for writing), a writer that first shows up in that last check, a missed
+  reading, a writer whose detail text changes, and a writer that leaves and
+  comes back.
 - `CERALIVE_POWER_TEST_CONTAINER=<name> tests/real-power-admission.sh [--shutdown]`
   runs against real systemd 257, logind, polkit, OpenSSH and RAUC in a disposable
   container. It covers every origin, the raw `-i` refusal, a missing logind or

@@ -660,9 +660,9 @@ class Progress:
 def hold_dpkg_lock():
     """Take dpkg's frontend lock for the moment the drain lets go, so no package
     install starts between its last check and its return. Returns the open fd
-    (close it to release), None when there is no lock to take (no dpkg
-    database, or one that can't be written, where dpkg can't run either), or
-    False when a package install holds it."""
+    (close it to release), None when the lock file can't be opened for
+    writing (the caller then probes it read-only), or False when a package
+    install holds it."""
     try:
         fd = os.open(DPKG_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
     except OSError:
@@ -731,19 +731,24 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
         if len(cuttable) == len(busy) and stalled >= STALL_S:
             # The checks above and the progress readings take time; a package
             # install that started meanwhile must not be let go. Hold dpkg's lock
-            # and look again (without the dpkg probe, which would drop that lock).
+            # and look again. Only while the lock is held is the dpkg probe left
+            # out (it would drop that lock); a lock that can't be opened is
+            # probed read-only like on every other pass. A writer that first
+            # shows up now has had no window of its own yet.
             held = hold_dpkg_lock()
-            again = [] if held is False else busy_writers(runner=runner, check_dpkg=False)
-            if held is not False and all(stall_cuttable(item) for item in again):
+            holding = held is not None and held is not False
+            again = [] if held is False else busy_writers(runner=runner, check_dpkg=not holding)
+            fresh = {writer_identity(item) for item in again} - progress.seen
+            if held is not False and not fresh and all(stall_cuttable(item) for item in again):
                 wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
                      'These writes are stopped now; an interrupted OS install or slot sync leaves the other '
                      'slot marked bad, and the next update writes it again.')
-                if held is not None:
+                if holding:
                     os.close(held)
                 return 0
-            if held:
+            if holding:
                 os.close(held)
-            log('A protected write started while the drain was about to let go; it waits for it.')
+            log('A write started while the drain was about to let go; it waits for it.')
         if waited >= ESCALATE_S and not escalated:
             escalated = True
             wall(runner, 'Power-off is still waiting for a system write (' + ', '.join(busy) + '). '
