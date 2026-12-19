@@ -257,3 +257,20 @@ PY
   grep -q -- '--timeout=5 call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.DBus.Properties Get ss org.freedesktop.login1.Manager PreparingForShutdown$' "$BATS_TEST_TMPDIR/calls"
   ! grep -q get-property "$BATS_TEST_TMPDIR/calls"
 }
+
+# A SIGSTOPped RAUC makes every Operation and Progress read end at its 5 s
+# timeout, so a drain round takes about 11 s. The contract fakes those reads on
+# a fake clock across several round phases.
+@test "power admission: with RAUC hung the drain still prints a status line about every 30 s" {
+  run env TMPDIR="$BATS_TEST_TMPDIR" timeout 60 python3 "$ROOT/tests/power-admission-contract.py" \
+    DrainHungRauc.test_status_lines_come_about_every_30_s_with_11_s_rounds
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "power admission: with RAUC hung the drain cuts the stalled install 600 to 615 s after it starts" {
+  run env TMPDIR="$BATS_TEST_TMPDIR" timeout 60 python3 "$ROOT/tests/power-admission-contract.py" \
+    DrainHungRauc.test_a_hung_install_is_cut_within_615_s_of_the_drain_start
+  echo "$output"
+  [ "$status" -eq 0 ]
+}

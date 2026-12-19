@@ -2565,5 +2565,87 @@ class Parsing(unittest.TestCase):
                 self.assertEqual(broker.system_unit(3), expected, data)
 
 
+
+class DrainHungRauc(unittest.TestCase):
+    """The drain against a RAUC whose daemon hangs (SIGSTOPped mid-install):
+    every Operation and Progress read ends at its 5 s timeout, so a round is
+    two 5 s reads, the owner lookups and the 1 s sleep. The status lines keep
+    their cadence and the cut lands inside STALL_S + 15 s of the drain's
+    start, whatever the round's phase. A fake clock; nothing sleeps."""
+
+    READ_S = 5
+
+    def setUp(self):
+        proc = tempfile.mkdtemp(prefix='drain-proc-')
+        self.addCleanup(shutil.rmtree, proc)
+        os.makedirs(os.path.join(proc, '4242'))
+        Path(proc, '4242', 'cmdline').write_bytes(b'/usr/bin/rauc\0service\0')
+        Path(proc, '4242', 'mountinfo').write_text('')
+        Path(proc, '4242', 'stat').write_text('4242 (rauc) S 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 3 0 777 1 1\n')
+        self.cgroups = tempfile.mkdtemp(prefix='drain-cg-')
+        self.addCleanup(shutil.rmtree, self.cgroups)
+        fences = tempfile.mkdtemp(prefix='drain-fence-')
+        self.addCleanup(shutil.rmtree, fences)
+        unit = Path(self.cgroups, 'system.slice', 'rauc.service')
+        unit.mkdir(parents=True)
+        (unit / 'io.stat').write_text('179:0 rbytes=0 wbytes=1048576 rios=1 wios=1 dbytes=0 dios=0\n')
+        for p in (patch.object(broker, 'PROC_ROOT', proc),
+                  patch.object(broker, 'CGROUP_ROOT', self.cgroups),
+                  patch.object(broker, 'DPKG_LOCK', '/nonexistent/lock-frontend'),
+                  patch.object(broker, 'FENCE_DIR', fences),
+                  patch.object(broker, 'ACTIVATION_LOCK', os.path.join(fences, 'activate.lock'))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def hung_drain(self, lookup_s=0.0, start=81.0):
+        """Run the drain with RAUC hung. lookup_s is what one bus-owner lookup
+        costs (it shifts the round's phase). Returns the drain's start, the
+        time of each status line and the time and text of the cut's wall."""
+        clock = [start]
+        system = FakeSystem()
+        system.rauc_pid, system.rauc_unit, system.system_state = 4242, 'active', 'stopping'
+        lines, walls = [], []
+        def runner(argv, timeout):
+            if property_get(argv) in ('Operation', 'Progress'):
+                clock[0] += self.READ_S
+                return subprocess.CompletedProcess(argv, 1, '', 'Call failed: Connection timed out\n')
+            if argv[:1] == ['busctl'] and 'GetConnectionUnixProcessID' in argv:
+                clock[0] += lookup_s
+            if argv[:1] == ['wall']:
+                walls.append((clock[0], argv[1]))
+            return system(argv, timeout)
+        def sleep(s):
+            clock[0] += s
+            if clock[0] > start + 4 * 3600:
+                raise AssertionError(f'the drain still waits at {clock[0]} s')
+        def log(message):
+            if message.startswith('Shutdown waits for:'):
+                lines.append(clock[0])
+        with patch.object(broker, 'log', log):
+            self.assertEqual(broker.drain(sleep=sleep, now=lambda: clock[0], runner=runner), 0)
+        return start, lines, walls
+
+    PHASES = (0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
+
+    def test_status_lines_come_about_every_30_s_with_11_s_rounds(self):
+        for lookup_s in self.PHASES:
+            started, lines, _ = self.hung_drain(lookup_s)
+            round_s = 2 * self.READ_S + 2 * lookup_s + 1
+            gaps = [b - a for a, b in zip(lines, lines[1:])]
+            self.assertGreaterEqual(len(lines), 15, (lookup_s, lines))
+            for gap in gaps:
+                self.assertGreaterEqual(gap, 30 - 1e-6, (lookup_s, gaps))
+                self.assertLess(gap, 30 + round_s, (lookup_s, gaps))
+
+    def test_a_hung_install_is_cut_within_615_s_of_the_drain_start(self):
+        for lookup_s in self.PHASES:
+            started, _, walls = self.hung_drain(lookup_s)
+            self.assertEqual(len(walls), 1, (lookup_s, walls))
+            at, text = walls[0]
+            self.assertIn('Shutdown stops waiting for os-install (rauc.service)', text)
+            self.assertGreaterEqual(at - started, broker.STALL_S, (lookup_s, at - started, text))
+            self.assertLessEqual(at - started, broker.STALL_S + 15, (lookup_s, at - started, text))
+
+
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1] + sys.argv[1:], verbosity=1)

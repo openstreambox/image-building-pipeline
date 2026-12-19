@@ -168,8 +168,10 @@ agree:
   `requests[<id>]`, so newer requests can't hide its result.
 
 States: `admitted`, `waiting` (with what it waits for and `waited`, the
-seconds since admission, recorded again about every 5 s of the same wait
-and when a restarted broker resumes it), `submitting`,
+seconds since admission, recorded again at the first admission step at least
+5 s after the last record of the same wait, and when a restarted broker resumes
+it; a step with RAUC hung is a 5 s `Operation` read and a 1 s pause, so
+`waited` then moves in steps of about 6 s), `submitting`,
 `submitted`, `failed`, `uncertain`. A request that went ahead at the bound
 carries `went_ahead` (what it still waited for), `waited` (seconds) and a
 `detail` that says so in its `submitting` and `submitted` records. Brokers
@@ -286,7 +288,11 @@ its 90 s stop timeout. Shutdown activation itself
 own 60 s stop timeout. Boot-time dpkg recovery (`ceralive-dpkg-recover`) bounds
 its `dpkg --configure -a` at 600 s and re-runs on the next boot.
 
-**Progress.** The drain samples once per second. Progress is a writer of the
+**Progress.** The drain samples once per round: its checks and readings, then a
+1 s pause. With RAUC hung a round takes about 11 s (two 5 s property reads).
+It journals what it waits for when that changes, and otherwise at the first
+round at least 30 s after its last such line (about every 33 s with RAUC hung).
+Progress is a writer of the
 first five kinds that wasn't there before, a change in the summed `rbytes` and
 `wbytes` of its cgroup's `io.stat` (rauc.service, the slot sync, the boot.scr sync),
 or a change in RAUC's `Installer.Progress`. A writer is known by its name
@@ -300,13 +306,20 @@ one that appears for the first time, is not progress; the drain logs once per
 unit that it can't see its I/O. A missed reading keeps the last good one, so
 the next reading is compared with that. Without readings, a RAUC install is still seen
 through its progress text, and the others are cut 10 minutes after they
-appeared. That is the trade: a cut costs one more install or sync.
+appeared. That is the trade: a cut costs one more install or sync. The stall
+clock starts when the drain starts: the writers it finds then are not
+progress. Each round compares it after that round's readings.
 
 **The rule.** The drain returns when nothing runs. It also returns when every
 remaining item is cuttable and none has made progress for 600 s (`STALL_S`).
+That is noticed at most one round late, so a writer stalled since the drain
+started is let go 600 to about 611 s after the drain starts with RAUC hung
+(at most 615 s for rounds up to 15 s).
 Before it lets go it takes dpkg's frontend lock without waiting and checks the
-writers once more. A package install that started during the last readings holds
-that lock or shows up in the check, and the drain then waits for it. If the lock
+writers once more. That check doesn't read RAUC while the drain's fence is in
+place: no install can start writing then, so it costs no further 5 s read. A
+package install that started during the last readings holds that lock or shows
+up in the check, and the drain then waits for it. If the lock
 can't be taken for another reason (an I/O error, a read-only file system), the
 drain doesn't let go and tries again a second later (the 2 h backstop still
 applies), so it never returns without the lock while dpkg could run; only with

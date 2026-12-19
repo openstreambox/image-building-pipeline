@@ -112,8 +112,13 @@ WRITER_UNIT_PATTERNS = ('ceralive-kernel-stage-*.service', 'ceralive-rauc-arm@*.
 # The shutdown drain warns once after this long (a wall message naming what it
 # waits for).
 ESCALATE_S = 900
-# A waiting request's record is written again this often, so its `waited`
-# (seconds since admission) stays current for a reader of state.json.
+# The drain journals what it waits for when that changes and otherwise at the
+# first round at least this long after its last such line.
+STATUS_S = 30
+# A waiting request's record is written again at the first admission step at
+# least this long after the last write, so its `waited` (seconds since
+# admission) stays current for a reader of state.json. A step with RAUC hung is
+# a 5 s Operation read and a 1 s sleep, so `waited` then moves in ~6 s steps.
 WAITED_REFRESH_S = 5
 # A deliberate request still waiting this long after its admission goes on to
 # logind anyway (docs/power-admission.md, "How long a deliberate request
@@ -497,9 +502,9 @@ def shutdown_in_flight(runner=run):
     return seen
 
 
-def busy_writers(runner=run, check_dpkg=True):
+def busy_writers(runner=run, check_dpkg=True, check_rauc=True):
     busy = []
-    rauc = rauc_busy(runner)
+    rauc = rauc_busy(runner) if check_rauc else ''
     if rauc:
         busy.append(rauc)
     busy.extend(executing_writer_units(runner))
@@ -715,12 +720,18 @@ class Progress:
     progress. Each signal is compared with its last successful reading, so a
     missed reading neither counts as progress nor erases the one before it. A
     reading that can't be taken is no progress: the cut costs only a rewrite of
-    the inactive slot, and a slow writer that does move keeps its window."""
+    the inactive slot, and a slow writer that does move keeps its window.
 
-    def __init__(self, runner, now):
+    The clock starts at `since` (the drain's start): the writers of the first
+    observation were there then, so they are not progress. Each observation is
+    timed after its readings, which on a hung RAUC take 5 s each: a reading
+    that shows no change says nothing moved up to its answer."""
+
+    def __init__(self, runner, now, since=None):
         self.runner, self.now = runner, now
         self.seen, self.samples, self.cgroups = set(), {}, {}
-        self.moved_at = now()
+        self.moved_at = now() if since is None else since
+        self.first = True
         self.unreadable = set()
 
     def cgroup(self, unit):
@@ -751,10 +762,10 @@ class Progress:
 
     def observe(self, cuttable):
         """Seconds since the cuttable writers last made progress."""
-        t = self.now()
         writers = {writer_identity(item) for item in cuttable}
         units = {measured_unit(item) for item in cuttable} - {None}
-        moved = bool(writers - self.seen)
+        moved = bool(writers - self.seen) and not self.first
+        self.first = False
         self.seen |= writers
         keys = set(units)
         if 'os-install' in writers:
@@ -771,6 +782,7 @@ class Progress:
             del self.samples[key]
         for unit in set(self.cgroups) - units:
             del self.cgroups[unit]
+        t = self.now()
         if moved:
             self.moved_at = t
         return t - self.moved_at
@@ -832,16 +844,22 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
     are left (stall_cuttable) and none has made progress for STALL_S, the drain
     names them and returns, and systemd stops them like any other unit. A
     writer that isn't cuttable keeps the drain waiting as long as it runs; the
-    power targets' JobTimeoutSec backstop is the only bound on that."""
+    power targets' JobTimeoutSec backstop is the only bound on that.
+
+    The stall clock starts with the drain, and each round compares it after its
+    readings, so a writer that stalled before the shutdown is let go one round
+    after STALL_S at the latest (about 611 s with RAUC hung: two 5 s reads and
+    the 1 s sleep). The last check before letting go reads no RAUC state: with
+    the drain's fence in place no install can start writing."""
     try:
         state = runner(['systemctl', 'is-system-running'], 10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         state = ''
     if state in ('running', 'degraded', 'starting', 'initializing', 'maintenance'):
         return 0
-    started, last, escalated, fenced = now(), None, False, False
+    started, last, last_print, escalated, fenced = now(), None, None, False, False
     lease = StageLease(runner, now, shutdown=True)
-    progress = Progress(runner, now)
+    progress = Progress(runner, now, since=started)
     while True:
         unfenced = []
         if not fenced:
@@ -863,9 +881,9 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
                 log('All writes finished; shutdown continues.')
             return 0
         waited = now() - started
-        if busy != last or int(waited) % 30 == 0:
+        if busy != last or waited - last_print >= STATUS_S:
             log(f'Shutdown waits for: {", ".join(busy)} ({int(waited)} s)')
-            last = busy
+            last, last_print = busy, waited
         cuttable = [item for item in busy if stall_cuttable(item)]
         stalled = progress.observe(cuttable)
         if len(cuttable) == len(busy) and stalled >= STALL_S:
@@ -874,10 +892,14 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             # and look again. Only while the lock is held is the dpkg probe left
             # out (it would drop that lock); without a dpkg database it is
             # probed read-only like on every other pass. A writer that first
-            # shows up now has had no window of its own yet.
+            # shows up now has had no window of its own yet. RAUC isn't read
+            # again while the fence is in place: an install that hadn't started
+            # writing can't start now, and one that had is a writer seen before
+            # (a read of a hung RAUC would only add 5 s to the cut).
             held = hold_dpkg_lock()
             holding = held is not None and held is not False
-            again = [] if held is False else busy_writers(runner=runner, check_dpkg=not holding)
+            again = [] if held is False else busy_writers(runner=runner, check_dpkg=not holding,
+                                                          check_rauc=not fenced)
             fresh = {writer_identity(item) for item in again} - progress.seen
             if held is not False and not fresh and all(stall_cuttable(item) for item in again):
                 wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
