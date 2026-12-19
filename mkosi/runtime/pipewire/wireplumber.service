@@ -11,16 +11,20 @@ Documentation=https://pipewire.pages.freedesktop.org/wireplumber/
 # unit exists specifically so nobody re-adds a context.exec entry to "simplify" it.
 After=pipewire.service
 # BindsTo=, not Wants=: WirePlumber is a client of the daemon and has nothing to
-# manage without it. If pipewire.service dies, this must go with it rather than sit
-# alive holding stale state against a socket that no longer exists. BindsTo= only
-# stops it; coming back is the Upholds= on pipewire.service, because this unit's
-# own Restart=on-failure does not fire after a clean stop.
+# manage without it. Starting this unit pulls the daemon in, and if
+# pipewire.service dies this must go with it rather than sit alive holding stale
+# state against a socket that no longer exists. BindsTo= alone cannot bring it
+# back after the daemon's automatic restart: the stop it causes is a clean one, so
+# this unit's own Restart=on-failure does not fire. The Upholds= on
+# pipewire.service does that.
 BindsTo=pipewire.service
 Before=cerastream.service
 # Upholds= on pipewire.service starts this unit again whenever it is down, so a
 # WirePlumber that cannot start would otherwise be retried at the default start
-# limit (5 starts in 10 s) for as long as the daemon runs. Five starts a minute
-# still brings it back within a minute of a burst of daemon crashes.
+# limit (5 starts per 10 s window) for as long as the daemon runs. With a 60 s
+# window it gets five starts per window; after a burst of daemon crashes uses
+# them up, the next start comes once the window has passed (about a minute on
+# systemd 257).
 StartLimitIntervalSec=60
 StartLimitBurst=5
 ConditionPathExists=/usr/bin/wireplumber

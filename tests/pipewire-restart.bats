@@ -49,8 +49,9 @@ teardown() {
   [ "$status" -ne 0 ]
 }
 
-@test "unit: a WirePlumber that cannot start is retried at most five times a minute" {
+@test "unit: a WirePlumber that cannot start gets five starts per 60 s start-limit window" {
   # Upholds= retries after every start-limit window, so the window sets the pace.
+  # The behavioural case below checks the value the manager actually applies.
   grep -qx 'StartLimitIntervalSec=60' "$SRC/wireplumber.service"
   grep -qx 'StartLimitBurst=5' "$SRC/wireplumber.service"
 }
@@ -79,7 +80,7 @@ teardown() {
 stub_service() {
   {
     printf '[Unit]\nDefaultDependencies=no\n'
-    grep -E '^(After|Before|BindsTo|Requires|Requisite|Wants|PartOf|Upholds|Conflicts)=' "$1"
+    grep -E '^(After|Before|BindsTo|Requires|Requisite|Wants|PartOf|Upholds|Conflicts|StartLimitIntervalSec|StartLimitBurst)=' "$1"
     printf '[Service]\nType=simple\nExecStart=/bin/sleep infinity\n'
     grep -E '^(Restart|RestartSec)=' "$1"
   } >"$2"
@@ -100,6 +101,11 @@ mgr_up() {
   [ -n "$manager" ] || skip "no systemd binary"
 
   MGR_RT="$BATS_TEST_TMPDIR/rt"
+  # The manager's control socket is $MGR_RT/systemd/private, and a Unix socket
+  # path has 107 usable bytes. A deep TMPDIR would only show up as a timeout.
+  local sock="$MGR_RT/systemd/private"
+  [ "${#sock}" -le 107 ] \
+    || skip "socket path too long (${#sock} > 107 bytes): set a shorter TMPDIR"
   MGR_UNITS="$BATS_TEST_TMPDIR/units"
   mkdir -p "$MGR_RT" "$MGR_UNITS"
   chmod 0700 "$MGR_RT"
@@ -183,6 +189,12 @@ start_stack() {
   wait_new_pid pipewire.service "$PW_PID" 10 || { show_stack; false; }
   wait_new_pid wireplumber.service "$WP_PID" 5 || { show_stack; false; }
   [ "$(pctl show -p NRestarts --value pipewire.service)" -ge 1 ]
+}
+
+@test "behaviour: the manager applies WirePlumber's start limit as shipped" {
+  mgr_up
+  [ "$(pctl show -p StartLimitIntervalUSec --value wireplumber.service)" = 1min ]
+  [ "$(pctl show -p StartLimitBurst --value wireplumber.service)" = 5 ]
 }
 
 @test "behaviour: WirePlumber stopped cleanly while the daemon runs is started again" {
