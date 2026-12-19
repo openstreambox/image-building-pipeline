@@ -36,15 +36,22 @@ TAP_GAP_US = (130_000, 350_000)
 # on the box tells apart from a hold. Such a switch almost never loses its
 # edges in exact pairs, so between presses the PMIC's fall and rise counts
 # drift apart: once they do, the daemon refuses every hold until it restarts.
+# A lost rise and a lost fall that come in exact pairs still merge two
+# presses into a hold with balanced counts. Until the box has a held-key
+# signal of its own (the RK806's pin-level long-press interrupt), the hold is
+# therefore off by default: the daemon only acts on a hold when started with
+# --hold-poweroff. Without it a press never arms, at any length.
 HOLD_S = 3
 HOLD_MAX_S = 10
 PMIC_IRQS = ('rk805_pwrkey_fall', 'rk805_pwrkey_rise')
 # Key up and no key event for this long: the PMIC counts must be balanced.
 EDGE_QUIET_S = 1.0
 # Every request that ends unconfirmed (timeout, disconnect, input failure)
-# closes the slot for twice the time it was open, doubling with each further
-# unconfirmed request: a requester that re-asks in a loop keeps a request open
-# at most a third of the time, then less, waiting for a stray or split press.
+# closes the slot for the time it was open (at least COOLDOWN_MIN_S), doubled
+# once per unconfirmed request in the run, so the first cooldown is at least
+# 10 s and each further one doubles again: a requester that re-asks in a loop
+# keeps a request open at most a third of the time, then less, waiting for a
+# stray or split press.
 # A confirmation, or COOLDOWN_MAX_S of quiet after the last cooldown, clears it.
 COOLDOWN_MIN_S = 5
 COOLDOWN_MAX_S = 300
@@ -150,9 +157,11 @@ def indicate_request(pending, ttl, path=ATTENTION, clock=time.time):
 
 
 class Gestures:
-    def __init__(self, light, poweroff, edges=lambda: None, indicate=lambda pending, ttl: None):
+    def __init__(self, light, poweroff, edges=lambda: None, indicate=lambda pending, ttl: None,
+                 hold_poweroff=False):
         self.light, self.poweroff, self.edges = light, poweroff, edges
         self.indicate = indicate
+        self.hold_poweroff = hold_poweroff
         self.down = self.tap = self.observed_down = None
         self.spent = self.armed = False  # spent: this press can no longer act
         self.press_edges = None
@@ -234,8 +243,8 @@ class Gestures:
     def tick(self, now, authorize=lambda: True):
         self.expire(now)
         self.watch_edges(now)
-        if self.down is None or self.spent:
-            return
+        if not self.hold_poweroff or self.down is None or self.spent:
+            return  # without the switch no press ever arms: a long one ends as a cancel
         elapsed = now - self.observed_down
         if elapsed >= HOLD_MAX_S:
             # Longer than any hold: most likely a release that never arrived.
@@ -283,7 +292,8 @@ class Gestures:
             self.down, self.spent, self.armed = now, False, False
             self.press_edges = self.edges()
             self.observed_down = max(now, current_time())
-            self.light('countdown', HOLD_S)
+            if self.hold_poweroff:
+                self.light('countdown', HOLD_S)
         elif value == 0 and self.down is not None:
             pressed = self.down
             duration = now - pressed
@@ -362,8 +372,8 @@ def power_key_down(fd):
 
 def serve(device, path, light, poweroff, configure_input=monotonic_input,
           key_state=power_key_down, release_ownership=lambda: None, edges=pmic_edges,
-          indicate=lambda pending, ttl: None):
-    g = Gestures(light, poweroff, edges, indicate)
+          indicate=lambda pending, ttl: None, hold_poweroff=False):
+    g = Gestures(light, poweroff, edges, indicate, hold_poweroff)
     decoder = Input(g, event_clock=True)
     sel = selectors.DefaultSelector()
     # No EVIOCGRAB: logind must still receive events for its fallback policy.
@@ -550,18 +560,27 @@ class PowerKeyOwnership:
         self.process.stdout.close()
 
 
-def main():
+def arguments(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', help='explicit evdev path; otherwise discover RK80x')
-    args = parser.parse_args()
+    parser.add_argument('--hold-poweroff', action='store_true',
+                        help='power off after a 3 s hold, ended by its release (default: off; '
+                             'a switch that loses a release and the next press fakes a hold)')
+    return parser.parse_args(argv)
+
+
+def main():
+    args = arguments()
     device = args.device or discover()
+    logging.warning('Power-off hold %s', 'on (--hold-poweroff)' if args.hold_poweroff else
+                    'off: holding the button does nothing in software')
     indicate_request(False, 0)  # a condition left by a crashed daemon
     ownership = PowerKeyOwnership()
     try:
         serve(device, '/run/ceralive-button/control.sock', light_stub,
               request_poweroff, release_ownership=ownership.release,
-              indicate=indicate_request)
+              indicate=indicate_request, hold_poweroff=args.hold_poweroff)
     finally:
         ownership.release()
 

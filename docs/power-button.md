@@ -7,12 +7,18 @@ KEY_POWER (116) without grabbing the input device. It offers:
 | --- | --- |
 | Tap under 500 ms | Status hook only |
 | Two taps, the second pressed 130 to 350 ms after the first release | One confirmation, only for an active request |
-| Continuous hold for 3 s, then release before 10 s | Power-off on the release, through the power admission broker (`power-admission.md`): passes CeraUI's stream lock, waits for a running update; release before 3 s cancels, and a key still down at 10 s is ignored until released. A refused or unanswered request is logged and shown as `failed`; the daemon keeps running and the next hold asks again |
-| Hardware hold around 10 s | Existing PMIC behaviour; no registers or firmware changed |
+| Hold of any length (default) | Nothing in software: the press ends as a `cancel`. The PMIC's hardware hold below still applies |
+| With `--hold-poweroff` only: continuous hold for 3 s, then release before 10 s | Power-off on the release, through the power admission broker (`power-admission.md`): passes CeraUI's stream lock, waits for a running update; release before 3 s cancels, and a key still down at 10 s is ignored until released (a key really held that long has already met the 6 s hardware hold). A refused or unanswered request is logged and shown as `failed`; the daemon keeps running and the next hold asks again |
+| Hardware hold, 6 s on ROCK 5B+ | The RK806 cuts power by itself: a hard off with no clean shutdown, whatever Linux is doing. Existing PMIC behaviour; no registers or firmware changed (below) |
 
-While the daemon owns the key there is **no shorter shutdown path**, including
-when live. The same full three-second hold, ended by its release, is required in both states (once it
-has handed the key back, logind's fallback below applies). Repeat events do not extend a
+The software hold is **off by default** (see "Why the hold is off by default"
+below). Without `--hold-poweroff`, while the daemon owns the key, the button has
+no software shutdown path at any length, live or not. The box is powered off
+with CeraUI's power-off (after its own dialog), `ceralive-poweroff` on a
+terminal (`power-admission.md`), or, as a last resort, the 6 s hardware hold.
+With the switch on, the same full three-second hold, ended by its release, is
+required whether live or not; there is no shorter shutdown path. Once the
+daemon has handed the key back, logind's fallback below applies. Repeat events do not extend a
 hold. Lost events cancel it and require release before rearming. Unplugging the
 input device fails the service, so systemd retries discovery. The timer uses a
 monotonic clock. Evdev is explicitly switched to CLOCK_MONOTONIC; physical
@@ -34,10 +40,16 @@ or more apart. The margins are small, so timing alone does not prove intent:
 treat the double tap as presence on the box, not as the only check on a handover.
 `test_recorded_traces` replays these recorded edges.
 
-### A lost release never powers the box off
+### Why the hold is off by default
 
-The power-off fires on the hold's release, not while the key is down. The
-RK806 reports each edge of the key as its own interrupt (`rk805_pwrkey_fall`,
+The checks in this section narrow the ways a lost release can fake a hold,
+but they cannot exclude one (the merged pair below). The daemon therefore acts
+on a hold only when started with `--hold-poweroff`; without it a press never
+arms, at any length, and the checks below never run. Turn the switch on only
+once the box has a held-key signal of its own, or for a bench test.
+
+With the switch on, the power-off fires on the hold's release, not while the
+key is down. The RK806 reports each edge of the key as its own interrupt (`rk805_pwrkey_fall`,
 `rk805_pwrkey_rise`). On a marginal switch an edge can be missed before it
 reaches the PMIC: one recorded round of about 15 clicks produced 8 falls and
 10 rises. When a release is missed, the input core still thinks the key is
@@ -75,28 +87,64 @@ one board (3.4 to 4.9 s merged) and for none on the other, whose one
 candidate (3.002 s) ends before the hold arms
 (`Replays.test_merged_presses_before_the_pmic`). Two of those three are
 refused when the switch had already lost a single edge earlier with quiet
-after it. Only the RK806's pin-level long-press interrupt closes the case.
+after it. Only the RK806's pin-level long-press interrupt closes the case;
+until a kernel exposes it, this case is why the switch is off by default
+(`Replays.test_switch_off_replays`: with the switch off no variant of either
+board powers off, the merged pairs included).
 
 `Replays.test_lost_release_replay` replays both recorded boards with each
-release, each pair of consecutive releases, and each press removed. Before
-this change 5 of 23 single-loss variants of one board and 5 of 8 of the other
-powered off; none do now. Without the interrupt counts, 3 and 0 of them still
-would. A real hold after a trace with one lost edge is refused.
+release, each pair of consecutive releases, and each press removed, with the
+switch on. Without the edge checks 5 of 23 single-loss variants of one board
+and 5 of 8 of the other powered off; none do with them. Without the interrupt
+counts, 3 and 0 of them still would. A real hold after a trace with one lost edge is refused.
 
 A release queued while the service is stopped or not scheduled for more than
 250 ms after the hold armed is not decoded as that hold's release: the hold is
 cancelled before any queued event is read (`Socket.test_stall_after_arming`).
 
-Costs: the gesture is "hold 3 s, then let go", and a long hold whose own
-release is lost has to be repeated. On a switch that has lost an edge, the
+Costs with the switch on: the gesture is "hold 3 s, then let go", and a long
+hold whose own release is lost has to be repeated. A release has to come
+before the PMIC's 6 s hardware hold, which otherwise cuts power first, so the
+usable window is 3 to 6 s, not 3 to 10 s. On a switch that has lost an edge, the
 software hold stays off until the service restarts (`systemctl restart
 ceralive-button` or a reboot); the error is logged once. The PMIC's hardware hold (above) is
 untouched and still cuts power when Linux is stuck. A kernel change exposing
 the RK806's own long-press interrupt (`PWRON_LP`, timed on the pin level by the
-PMIC) would let the hold fire while the key is down again; it is not part of
-this image.
+PMIC) would give the daemon the independent held-key signal that the default
+waits for; it is not part of this image.
 The final check is a userspace decision, not an atomic guarantee against a key
 release or scheduler pause after that decision.
+
+### Turning the hold on
+
+The service is started without the switch. To turn the hold on, override the
+command line with a drop-in and restart the service:
+
+```ini
+# /etc/systemd/system/ceralive-button.service.d/hold.conf
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 /usr/local/lib/ceralive-button/button.py --hold-poweroff
+```
+
+`/etc` belongs to the A/B slot (`ssh-hardening.md`), so the drop-in does not
+follow an update to the other slot; the hold falls back to off there. The
+daemon logs at start whether the hold is on.
+
+### The hardware hold
+
+The RK806's `PWRON_KEY` register (0x76) sets the long-press behaviour. Read on
+one ROCK 5B+ it held 0x86: the chip's reset value plus the on-time bit taken
+from its OTP. The datasheet (Rev 1.2) decodes that as: a 1 s long-press
+interrupt (`PWRON_LP`), a 20 ms debounce, and, after the key has been held low
+for 6 s, the PMIC turns itself off (`PWRON_LP_ACT` 0, `PWRON_LP_OFF_TIME` 6 s)
+and pulls RESETB low. Neither the mainline RK8xx driver nor the board's device
+tree writes this register, and the image changes no PMIC setting, so the
+6 s hold is the hardware default, not a configured choice. It is a hard off:
+no clean shutdown and no write drain. The datasheet notes that with USB/VDC
+present the PMIC may start again; whether a ROCK 5B+ on its supply stays off
+after the hold, and the actual duration, are bench checks below. The Orange Pi
+5 Plus register has not been read.
 
 ## logind and dependencies
 
@@ -155,8 +203,9 @@ application authenticates/authorizes its caller before opening a request.
   These freshness checks preserve version 1 commands and replies.
 - A request that ends without a confirmation (timeout, disconnect, input
   failure) starts a cooldown during which every `CONFIRM` receives `BUSY\n`:
-  twice the time the request was open (at least 5 s), doubling with each
-  further unconfirmed request, at most 300 s. A confirmation, or 300 s without
+  the time the request was open, raised to at least 5 s, then doubled once per
+  unconfirmed request in the run, at most 300 s. The first cooldown is
+  therefore at least 10 s, the second at least 20 s. A confirmation, or 300 s without
   requests after a cooldown ends, clears it. A client that re-asks after every
   timeout therefore holds an open request for a shrinking share of the time
   (`Replays.test_takeover_loop_cooldown`, from a recorded loop: 98 % before,
@@ -216,20 +265,24 @@ name, `/proc/bus/input/devices` entry, stable udev path and measured timings:
 - [ ] Measure double-tap acceptance either side of 130 and 350 ms, with no client,
   pending client, expired request, disconnect and concurrent clients. Only the
   current owner gets one confirmation; no pairing/reset occurs by itself.
-- [ ] Measure release at 0.5, 1, 2.9, 3.5 and 9.5 s and a hold past 10 s, idle
-  and during a real test stream/recording. Cancelled holds keep the stream
-  alive; only a release between 3 and 10 s requests a clean shutdown, and a
-  hold past 10 s does nothing in software. Record light countdown timing.
+- [ ] Default (no switch): release at 0.5, 1, 3.5 and 5.5 s, idle and during a
+  real test stream/recording; none powers off and the stream stays up.
+- [ ] With `--hold-poweroff`: release at 0.5, 1, 2.9, 3.5 and 5.5 s. Cancelled
+  holds keep the stream alive; only a release from 3 s requests a clean
+  shutdown. Record light countdown timing.
 - [ ] Compare `rk805_pwrkey_fall` and `rk805_pwrkey_rise` in `/proc/interrupts`
-  with the evdev log over a round of clicks; a lost release must never be
-  followed by a power-off, and a lost edge must show `failed` on the next hold.
+  with the evdev log over a round of clicks, with the switch on; a single lost
+  release must not be followed by a power-off, and a lost edge must show
+  `failed` on the next hold.
 - [ ] Open a request and watch the status LED switch to the fast blink within
   two seconds and return when the request ends.
 - [ ] Test key down across daemon crash/restart and logind restart; confirm no
   accidental tap shutdown and record the fallback deadline.
-- [ ] Confirm the hardware long hold still cuts power around its original
-  deadline, including when Linux is stuck. Record actual duration; don't infer
-  it from the software tests. Use a disposable card and check the next boot.
+- [ ] Confirm the hardware long hold cuts power at about 6 s (from register
+  0x76), including when Linux is stuck, and whether the box stays off or starts
+  again with the supply still connected. Record actual duration and read 0x76
+  on each board; don't infer them from the software tests. Use a disposable
+  card and check the next boot.
 
 Host contracts: `bats tests/power-button.bats`; included in default `./run-tests`.
 Evdev is synthetic and shutdown/LED callbacks are faked. No host power command

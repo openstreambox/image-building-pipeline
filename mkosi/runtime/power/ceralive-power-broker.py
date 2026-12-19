@@ -565,7 +565,7 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             escalated = True
             message = ('Power-off is still waiting for a system write ('
                        + ', '.join(busy) + '). It will continue when the write finishes. '
-                       'Holding the power button for about 10 s cuts power and may damage the update.')
+                       'Holding the power button for about 6 s cuts power and may damage the update.')
             log(message)
             try:
                 runner(['wall', message], 10)

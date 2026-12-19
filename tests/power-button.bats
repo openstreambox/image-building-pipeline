@@ -16,11 +16,15 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_double_tap_gap Gestures.test_gap_bounds_in_event_time Gestures.test_recorded_traces
   [ "$status" -eq 0 ]
 }
-@test "power button: a full hold powers off on its release, never while the key is down" {
+@test "power button: by default no hold of any length powers off; with --hold-poweroff a full hold does on its release" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_hold_switch Replays.test_switch_off_replays Socket.test_observed_hold_switch_off
+  [ "$status" -eq 0 ]
+}
+@test "power button: with --hold-poweroff a full hold powers off on its release, never while the key is down" {
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_holds Gestures.test_releasable_inhibitor_child Gestures.test_hold_needs_its_release
   [ "$status" -eq 0 ]
 }
-@test "power button: a lost release cannot power off (recorded traces, PMIC edge counters)" {
+@test "power button: with --hold-poweroff a single lost release or edge drift is refused; a merged pair still fires (recorded traces, PMIC edge counters)" {
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_hold_refused_after_a_second_pmic_fall Gestures.test_switch_losing_edges_refuses_holds Replays.test_lost_release_replay Replays.test_merged_presses_before_the_pmic Replays.test_pmic_edges_parser
   [ "$status" -eq 0 ]
 }

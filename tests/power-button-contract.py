@@ -32,9 +32,13 @@ class Pmic:
                      for count in (self.falls, self.rises))
 
 
-def gestures(light, poweroff, edges=None, indicate=None):
-    """Gestures whose PMIC counts every edge it is given, unless a test models one."""
+def gestures(light, poweroff, edges=None, indicate=None, hold=True):
+    """Gestures whose PMIC counts every edge it is given, unless a test models one.
+
+    hold is the --hold-poweroff switch; the hold tests below turn it on."""
     kwargs = {}
+    if supports(b.Gestures, 'hold_poweroff'):
+        kwargs['hold_poweroff'] = hold
     pmic = None
     if edges is None:
         pmic = Pmic()
@@ -164,6 +168,50 @@ class Gestures(unittest.TestCase):
         self.g.tick(5003)
         self.g.key(0, 5009.9)
         self.assertEqual(self.off, [True])
+
+    def test_hold_switch(self):
+        """Off by default: no hold of any length powers off. On: a 3 to 10 s hold does."""
+        self.assertIs(inspect.signature(b.Gestures).parameters['hold_poweroff'].default, False)
+        self.assertIs(inspect.signature(b.serve).parameters['hold_poweroff'].default, False)
+        self.assertIs(b.arguments([]).hold_poweroff, False)
+        self.assertIs(b.arguments(['--hold-poweroff']).hold_poweroff, True)
+        for switch in (False, True):
+            for live in (False, True):
+                lights, off, replies = [], [], []
+                pmic = Pmic()
+                kwargs = {'hold_poweroff': True} if switch else {}  # off: the default
+                g = b.Gestures(lambda *x: lights.append(x), lambda: off.append(True),
+                               edges=pmic.snapshot, **kwargs)
+                g.live = live
+                start = 0
+                for duration in (.2, 1, 2.999, 3.5, 4.932, 6, 9.9, 10, 15, 3600):
+                    pmic.falls += 1
+                    g.key(1, start)
+                    at = start
+                    while at < start + duration:
+                        g.tick(at)
+                        at += .025
+                    pmic.rises += 1
+                    g.key(0, start + duration)
+                    g.tick(start + duration + .1)
+                    start += duration + 20
+                # Taps and a confirming double tap behave the same either way.
+                self.assertTrue(g.request_confirm(start, 10, replies.append))
+                for at in (start + 1, start + 1.2):
+                    pmic.falls += 1
+                    g.key(1, at)
+                    pmic.rises += 1
+                    g.key(0, at + .05)
+                self.assertEqual(replies, ['CONFIRMED'])
+                self.assertEqual(len([x for x in lights if x[0] == 'status']), 3)
+                events = {x[0] for x in lights}
+                if switch:
+                    # 3.5, 4.932, 6 and 9.9 s: each powers off on its release.
+                    self.assertEqual(off, [True] * 4, live)
+                    self.assertTrue({'countdown', 'release'} <= events)
+                else:
+                    self.assertEqual(off, [], live)
+                    self.assertFalse({'countdown', 'release', 'shutdown', 'failed'} & events)
 
     def test_hold_refused_after_a_second_pmic_fall(self):
         """Only this press's fall and this release's rise may reach the PMIC."""
@@ -447,12 +495,12 @@ class InputCore:
 
 
 class Replays(unittest.TestCase):
-    def drive(self, trace, lost=(), lost_falls=(), tail=15, step=.025):
+    def drive(self, trace, lost=(), lost_falls=(), tail=15, step=.025, hold=True):
         """Replay a trace; the PMIC never latched the rises at the indexes in
-        lost or the falls at the indexes in lost_falls."""
+        lost or the falls at the indexes in lost_falls. hold: --hold-poweroff."""
         off = []
         pmic = Pmic()
-        g = gestures(lambda *x: None, lambda: off.append(now), edges=pmic.snapshot)
+        g = gestures(lambda *x: None, lambda: off.append(now), edges=pmic.snapshot, hold=hold)
         core = InputCore(g, pmic)
         edges = sorted([(down / 1000, True) for i, (down, _) in enumerate(trace) if i not in lost_falls] +
                        [(up / 1000, False) for i, (_, up) in enumerate(trace) if i not in lost])
@@ -501,6 +549,21 @@ class Replays(unittest.TestCase):
         # A lone lost fall with quiet after it marks the switch first.
         self.assertEqual(self.drive(BOARD_A, lost=(13,), lost_falls=(11, 14)), [])
         self.assertEqual(self.drive(BOARD_A, lost=(19,), lost_falls=(17, 20)), [])
+
+    def test_switch_off_replays(self):
+        """Without --hold-poweroff no recorded trace powers off, whatever edges are lost."""
+        for name, trace in (('A', BOARD_A), ('B', BOARD_B)):
+            last = trace[-1][1]
+            held = trace + ((last + 2000, last + 6000),)
+            self.assertEqual(len(self.drive(held)), 1, name)  # the switch on: it fires
+            cases = [{}, {'trace': held}]
+            cases += [{'lost': (i,)} for i in range(len(trace))]
+            cases += [{'lost': (i, i + 1)} for i in range(len(trace) - 1)]
+            cases += [{'lost_falls': (i,)} for i in range(len(trace))]
+            cases += [{'lost': (i,), 'lost_falls': (i + 1,)} for i in range(len(trace) - 1)]
+            for case in cases:
+                replay = case.pop('trace', trace)
+                self.assertEqual(self.drive(replay, hold=False, **case), [], (name, case))
 
     def test_takeover_loop_cooldown(self):
         """A client that re-asks after every timeout, against board B's presses."""
@@ -596,7 +659,8 @@ class Replays(unittest.TestCase):
 
 
 class Socket(unittest.TestCase):
-    def run_queued_release(self, pause=False, split=False, state=True, hold=False, stall=False):
+    def run_queued_release(self, pause=False, split=False, state=True, hold=False, stall=False,
+                           switch=True):
         with tempfile.TemporaryDirectory() as directory:
             fifo, path = directory + '/events', directory + '/control.sock'
             os.mkfifo(fifo)
@@ -628,6 +692,8 @@ class Socket(unittest.TestCase):
                         kwargs['key_state'] = lambda fd: state
                     if supports(b.serve, 'edges'):
                         kwargs['edges'] = lambda: ((('CPU0', 1),), (('CPU0', rises.value),))
+                    if switch and supports(b.serve, 'hold_poweroff'):
+                        kwargs['hold_poweroff'] = True  # switch off: serve's default
                     b.serve(fifo, path, light, off.set, lambda fd: None, **kwargs)
             process = multiprocessing.get_context('fork').Process(target=child)
             process.start()
@@ -651,7 +717,8 @@ class Socket(unittest.TestCase):
                         os.write(writer, release)
                         time.sleep(3.1)
                         resume.set()
-                self.assertTrue(ready.wait(2))
+                # Without the switch a press lights nothing; its release lights the cancel.
+                self.assertEqual(ready.wait(2), switch)
                 self.assertFalse(off.wait(.2), 'short/stale/uncertain hold powered off')
                 if not pause and not split:
                     if hold:
@@ -661,6 +728,9 @@ class Socket(unittest.TestCase):
                         os.write(writer, b.EVENT.pack(int(now), int((now % 1) * 1000000), 1, 116, 0))
                         if stall:
                             self.assertFalse(off.wait(1.5), 'a release decoded after a stall powered off')
+                        elif not switch:
+                            self.assertTrue(ready.wait(1), 'the release was not decoded')
+                            self.assertFalse(off.wait(1.5), 'a hold powered off with the switch off')
                         else:
                             self.assertTrue(off.wait(1), 'continuous observed hold did not fire on release')
                     else:
@@ -690,6 +760,9 @@ class Socket(unittest.TestCase):
     def test_stall_after_arming(self):
         self.run_queued_release(hold=True, stall=True)
 
+    def test_observed_hold_switch_off(self):
+        self.run_queued_release(hold=True, switch=False)
+
     def test_persistent_ioctl_failure_relinquishes_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
             fifo, path = directory + '/events', directory + '/control.sock'
@@ -699,10 +772,12 @@ class Socket(unittest.TestCase):
             def child():
                 def broken(fd):
                     raise OSError('input query failed')
-                b.serve(fifo, path, lambda *x: None, off.set, lambda fd: None,
-                        **({"key_state": broken, "release_ownership": released.set}
-                           if "release_ownership" in inspect.signature(b.serve).parameters
-                           else {"key_state": broken}))
+                kwargs = {"key_state": broken}
+                if "release_ownership" in inspect.signature(b.serve).parameters:
+                    kwargs["release_ownership"] = released.set
+                if supports(b.serve, 'hold_poweroff'):
+                    kwargs["hold_poweroff"] = True  # the key-state query runs for a hold
+                b.serve(fifo, path, lambda *x: None, off.set, lambda fd: None, **kwargs)
             process = multiprocessing.get_context('fork').Process(target=child)
             process.start()
             def query(command):
