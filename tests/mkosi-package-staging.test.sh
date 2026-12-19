@@ -43,12 +43,7 @@ printf 'authenticated package payload\n' >"${RUN_DIR}/private-download/demo_1.0_
 chmod 600 "${RUN_DIR}/private-download/demo_1.0_arm64.deb"
 
 unprivileged_index() {
-	local dir="$1"
-	if [[ "$(id -u)" == "0" ]]; then
-		runuser -u nobody -- find "${dir}" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' 2>/dev/null
-	else
-		sudo -n -u nobody -- find "${dir}" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' 2>/dev/null
-	fi
+	as_nobody find "$1" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' 2>/dev/null
 }
 
 # The index probes below need GENUINE privilege separation — the `find` has to run
@@ -73,21 +68,37 @@ case "${PRIVILEGE_DROP_CONTRACT}" in
 		;;
 esac
 
-privilege_drop_available() {
+as_nobody() {
 	if [[ "$(id -u)" == "0" ]]; then
-		return 0
+		runuser -u nobody -- "$@"
+	else
+		sudo -n -u nobody -- "$@"
 	fi
-	sudo -n -u nobody true 2>/dev/null
 }
 
-if privilege_drop_available; then
-	PRIVILEGE_DROP=1
-elif [[ "${PRIVILEGE_DROP_CONTRACT}" == "required" ]]; then
-	printf 'FAIL unprivileged package-index probe requires root or passwordless sudo\n' >&2
-	exit 1
-else
+privilege_drop_available() {
+	[[ "$(id -u)" == "0" ]] || sudo -n -u nobody true 2>/dev/null
+}
+
+# The probe also needs nobody to reach RUN_DIR at all. A TMPDIR under a mode-0700
+# ancestor (a per-user scratch tree) hides every directory from nobody, so the
+# consumer index reads empty and the blocked-dir check passes without testing
+# anything. That is a property of the host's TMPDIR, not of the helper.
+if ! privilege_drop_available; then
 	PRIVILEGE_DROP=0
-	echo "== SKIP real privilege-drop contract (set CERALIVE_RUN_REAL_PRIVILEGE_DROP_CONTRACT=required) =="
+	privilege_drop_gap="requires root or passwordless sudo"
+elif ! as_nobody test -x "${RUN_DIR}" 2>/dev/null; then
+	PRIVILEGE_DROP=0
+	privilege_drop_gap="requires a TMPDIR that nobody can traverse (${RUN_DIR} is not)"
+else
+	PRIVILEGE_DROP=1
+fi
+if [[ "${PRIVILEGE_DROP}" -eq 0 ]]; then
+	if [[ "${PRIVILEGE_DROP_CONTRACT}" == "required" ]]; then
+		printf 'FAIL unprivileged package-index probe %s\n' "${privilege_drop_gap}" >&2
+		exit 1
+	fi
+	echo "== SKIP real privilege-drop contract: probe ${privilege_drop_gap} (set CERALIVE_RUN_REAL_PRIVILEGE_DROP_CONTRACT=required to fail instead) =="
 fi
 
 for class in bsp firstparty; do
