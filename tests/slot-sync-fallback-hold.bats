@@ -293,6 +293,8 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   [ "$status" -eq 75 ]
   [[ "$output" == *boot-unstable* ]]
   [ ! -e "${FIXTURE}/mirror-writes" ]
+  # Kernel staging rechecks after its synced staging record: a refusal there
+  # removes the record and leaves the other slot as it is.
   rm -f "${FIXTURE}/app-samples"
   APP_REPLACED_AFTER=1 run stage_run
   [ "$status" -eq 75 ]
@@ -303,4 +305,36 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   run stage_run
   [ "$status" -eq 0 ]
   [ "$(jq -r .state "${FIXTURE}/state/kernel-state.json")" = staged ]
+  # An earlier finished attempt's record comes back byte for byte.
+  jq -c '.state = "succeeded"' "${FIXTURE}/state/kernel-state.json" >"${FIXTURE}/previous-state.json"
+  cp "${FIXTURE}/previous-state.json" "${FIXTURE}/state/kernel-state.json"
+  : >"${FIXTURE}/events"
+  rm -f "${FIXTURE}/app-samples"
+  APP_REPLACED_AFTER=1 run stage_run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  cmp "${FIXTURE}/previous-state.json" "${FIXTURE}/state/kernel-state.json"
+  [ -z "$(grep 'mark-bad' "${FIXTURE}/events")" ]
+}
+
+@test "the stability sample uses uptime read after systemd answered" {
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  # Pulse at 695 s against a 90 s watchdog (limit 55 s). The uptime read before
+  # the query says 700 s; the query itself returns at 780 s.
+  printf '695000000\n' >"${FIXTURE}/app-pulse"
+  APP_WATCHDOG="1min 30s" APP_SAMPLE_UPTIME=780 run mirror observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* && "$output" == *"missed its watchdog pulse"* ]]
+  [ "$(counted)" -eq 0 ]
+  # check never waits for the next pulse: one 25 s old is pending, not stable.
+  uptime_at 700
+  APP_WATCHDOG="1min 30s" APP_SAMPLE_UPTIME=720 run mirror check
+  [ "$status" -eq 0 ]
+  jq -e '(.boot_stable | not) and .refuse_reason == "boot-stability-pending"' <<<"$output"
+  uptime_at 700
+  printf '699000000\n' >"${FIXTURE}/app-pulse"
+  APP_WATCHDOG="1min 30s" run mirror check
+  [ "$status" -eq 0 ]
+  jq -e '.boot_stable' <<<"$output"
 }

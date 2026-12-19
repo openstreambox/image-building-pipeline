@@ -727,6 +727,30 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   grep -Fxq 'invocation a1b2c3d4e5f60718293a4b5c6d7e8f90' "$CERALIVE_HEALTHCHECK_MARKER"
 }
 
+@test "a reconfirmation later in the same boot keeps the first confirmed invocation" {
+  printf 'HEALTHCHECK_TIMEOUT=30\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  first="$(sed -n 's/^invocation //p' "$CERALIVE_HEALTHCHECK_MARKER")"
+  [[ "$first" =~ ^[0-9a-f]{32}$ ]]
+  # A package change restarts the app and invalidates the receipt, so a rerun
+  # confirms again in full; the receipt follows the new package state, the
+  # marker still names the app start that was confirmed first.
+  printf 'Package: ceralive-device\nStatus: install ok installed\nVersion: 2\n' > "$CERALIVE_DPKG_STATUS_FILE"
+  : > "$TEST_CALLS"
+  TEST_SVC_INVOCATION=ffffffffffffffffffffffffffffffff TEST_SVC_ENTER="$(uptime_now)" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'no-op'* ]]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+  sha="$(sha256sum "$CERALIVE_DPKG_STATUS_FILE" | cut -d' ' -f1)"
+  grep -Fq "\"dpkg_status_sha256\":\"$sha\"" "$CERALIVE_HEALTHY_STATE_FILE"
+  grep -Fxq "invocation $first" "$CERALIVE_HEALTHCHECK_MARKER"
+  [ -z "$(grep -F 'invocation ffffffffffffffffffffffffffffffff' "$CERALIVE_HEALTHCHECK_MARKER")" ]
+}
+
 @test "no confirmation before 60 s of boot uptime, past the stream start decision" {
   printf '45.00 90.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
   export TEST_SVC_ENTER=10

@@ -51,6 +51,7 @@ case "${tool}" in
     # restarted (tests override fields). The pulse comes from APP_PULSE or the
     # app-pulse file the pulse-sleep stub advances. After APP_REPLACED_AFTER
     # samples the app reports another invocation, as after a restart.
+    # APP_SAMPLE_UPTIME sets the boot uptime as the query returns.
     if [[ "$1" == show ]]; then
       case "$2" in
         ceralive-mark-good.service)
@@ -58,6 +59,9 @@ case "${tool}" in
         ceralive.service)
           samples=$(( $(cat "${FIXTURE}/app-samples" 2>/dev/null || echo 0) + 1 ))
           printf '%s\n' "${samples}" >"${FIXTURE}/app-samples"
+          # A slow query: uptime has moved on by the time systemd answers.
+          [[ -z "${APP_SAMPLE_UPTIME:-}" ]] ||
+            printf '%s.00 1.00\n' "${APP_SAMPLE_UPTIME}" >"${CERALIVE_SLOT_SYNC_UPTIME_FILE}"
           invocation="${APP_INVOCATION:-0123456789abcdef0123456789abcdef}"
           [[ -n "${APP_REPLACED_AFTER:-}" ]] && (( samples > APP_REPLACED_AFTER )) &&
             invocation=fedcba9876543210fedcba9876543210

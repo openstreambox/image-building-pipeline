@@ -329,13 +329,29 @@ stage_main() {
   # Staging overwrites the other slot: only from a boot that proved stable.
   gate_boot_stable || die "${REFUSE_REASON}"
   gate_fallback_hold run || die "${REFUSE_REASON}"
-  # Recheck before the first destructive step; nothing is staged yet to unwind.
-  gate_boot_stable || die "${REFUSE_REASON}"
 
   mkdir -p "${UPDATE_STATE_DIR}" || die state_directory_failed
+  local previous_state="" had_state=0
+  if [[ -e "${STATE}" ]]; then
+    previous_state="$(<"${STATE}")" || die staging_state_failed
+    had_state=1
+  fi
   STATE_TIMESTAMPS=()
   TRANSACTION=1
   write_state staging "" || die staging_state_failed
+  # Recheck after the synced state write, right before the first change to the
+  # other slot. A refusal here has changed nothing but the state file: restore
+  # it and leave the other slot as it is. Only if that fails does the exit
+  # handler unwind as for any interrupted staging.
+  if ! gate_boot_stable; then
+    local refusal="${REFUSE_REASON}"
+    if (( had_state )); then
+      kernel_atomic_write "${STATE}" "${previous_state}" && TRANSACTION=0
+    else
+      rm -f -- "${STATE}" && "${SYNC_BIN}" "${UPDATE_STATE_DIR}" && TRANSACTION=0
+    fi
+    die "${refusal}"
+  fi
   "${RAUC_BIN}" status mark-bad other >/dev/null || die mark_bad_failed
   rm -f -- "${SYNC_RECEIPT_FILE}" || die receipt_retirement_failed
   delete_adaptive_index "${OTHER_SLOT_NAME}" || die index_retirement_failed

@@ -1619,7 +1619,8 @@ boot log:
   reboots must replenish the attempt budget just as A/B swaps do; install-time
   marker removal alone cannot provide that guarantee.
 - The marker also names the `ceralive.service` invocation the final sample
-  confirmed. Slot-sync observe, mirror and kernel staging count or overwrite the
+  confirmed first in this boot; a later confirmation in the same boot refreshes
+  the receipt but keeps that invocation. Slot-sync observe, mirror and kernel staging count or overwrite the
   other slot only after ten minutes of uptime, while that same invocation still
   runs unrestarted with a fresh watchdog pulse; any later app start waits for the
   next boot's confirmation.

@@ -685,7 +685,8 @@ read_app_sample() {
 # re-sampled PULSE_POLL_SEC apart until the next one arrives, and refused once it
 # is older than WatchdogSec/2 + MAX_PULSE_AGE_SEC: a frozen main loop never
 # passes. InvocationIDs are random per start, so a stale marker never matches.
-# check samples once, logs nothing and does not wait. Sets BOOT_STABLE.
+# check samples once, logs nothing and does not wait: a pulse that is not yet
+# fresh reports boot-stability-pending. Sets BOOT_STABLE.
 gate_boot_stable() {
   local mode="${1:-run}" out key val mg_state="" confirmed wd_us age_us limit_us polls=0
   BOOT_STABLE=0
@@ -710,6 +711,9 @@ gate_boot_stable() {
   while :; do
     REFUSE_REASON="boot-stability-unreadable"
     read_app_sample || return 1
+    # Uptime after the sample, as in the healthcheck: a slow systemd query must
+    # not make an old pulse look fresh.
+    read_uptime_us || return 1
     REFUSE_REASON="boot-unstable"
     if [[ "${SVC_ACTIVE}" != active || "${SVC_SUB}" != running ||
           "${SVC_INVOCATION}" != "${confirmed}" ]] || (( SVC_RESTARTS != 0 )); then
@@ -730,12 +734,13 @@ gate_boot_stable() {
       return 1
     fi
     (( age_us <= MAX_PULSE_AGE_SEC * 1000000 )) && break
-    # check reports a pulse inside the missed-pulse limit without waiting for it.
-    [[ "${mode}" == check ]] && break
+    # check does not wait for the next pulse: until it arrives the boot is pending.
+    if [[ "${mode}" == check ]]; then
+      REFUSE_REASON="boot-stability-pending"
+      return 1
+    fi
     polls=$(( polls + 1 ))
     "${SLEEP_BIN}" "${PULSE_POLL_SEC}"
-    REFUSE_REASON="boot-stability-unreadable"
-    read_uptime_us || return 1
   done
   BOOT_STABLE=1
   REFUSE_REASON=""

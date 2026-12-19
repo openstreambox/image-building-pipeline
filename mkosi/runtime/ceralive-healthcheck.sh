@@ -803,13 +803,19 @@ mark_good() {
   fi
   final_sample "${confirmed}" || return 1
   # The marker names the invocation confirmed here; slot-sync and kernel staging
-  # count or overwrite only while that same invocation still runs. A no-op rerun
-  # keeps it, so a later app start is never confirmed by restarting this unit.
+  # count or overwrite only while that same invocation still runs. The first
+  # invocation confirmed in a boot stays pinned: a later confirmation in the
+  # same boot (a no-op rerun, or a receipt refresh after a package change)
+  # refreshes the receipt but never names a restarted app as the stable one.
+  local pinned=""
+  if marker_matches_boot; then
+    pinned="$(sed -n 's/^invocation //p' "${MARKER}" | head -n 1)"
+  fi
   log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
   if "${RAUC_BIN}" status mark-good; then
     local temporary="${MARKER}.tmp.$$"
     if ! { mkdir -p "$(dirname "${MARKER}")" &&
-      printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${confirmed}" >"${temporary}" &&
+      printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${pinned:-${confirmed}}" >"${temporary}" &&
       mv -f "${temporary}" "${MARKER}"; }; then
       rm -f "${temporary}"
       fail "slot marked good but boot marker could not be written"
