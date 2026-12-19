@@ -55,6 +55,9 @@ printf '%s.47 %s\n' "$(( ${up%%.*} + $1 ))" "$idle" > "$CERALIVE_HEALTHCHECK_UPT
 SH
   cat > "$SYSTEMCTL_BIN" <<'SH'
 #!/bin/bash
+# A test can change the app mid-run by writing TEST_SVC_* lines here.
+# shellcheck disable=SC1091
+[[ ! -e "$BATS_TEST_TMPDIR/svc-override" ]] || . "$BATS_TEST_TMPDIR/svc-override"
 up="$(cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE")"
 enter="${TEST_SVC_ENTER:-12}"
 enter_us=$(( enter * 1000000 + 250000 ))
@@ -700,6 +703,8 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
 }
 
 @test "a new app invocation after the assessment must serve its own 60 s before confirmation" {
+  # 30 s of budget: with none, the window would end at the deadline itself.
+  printf 'HEALTHCHECK_TIMEOUT=30\n' > "$CERALIVE_HEALTHCHECK_CONF"
   run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
   [ "$status" -eq 0 ]
   : > "$TEST_CALLS"
@@ -892,14 +897,16 @@ SH
   grep -q '^sleep ' "$TEST_CALLS"
 }
 
-# Data-ready helper whose second call (the re-check after the wait) takes 30 s.
+# Data-ready helper whose second call (the re-check after the wait) takes $1 s
+# (default 30).
 slow_second_data_ready() {
+  local secs="${1:-30}"
   mkdir -p "$BATS_TEST_TMPDIR/bin"
   cat > "$BATS_TEST_TMPDIR/bin/data-ready" <<SH
 #!/bin/bash
 if [ -e "$BATS_TEST_TMPDIR/data-ready.seen" ] && [ ! -e "$BATS_TEST_TMPDIR/data-ready.slow" ]; then
   read -r up idle < "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
-  printf '%s.47 %s\n' "\$(( \${up%%.*} + 30 ))" "\$idle" > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  printf '%s.47 %s\n' "\$(( \${up%%.*} + $secs ))" "\$idle" > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
   touch "$BATS_TEST_TMPDIR/data-ready.slow"
 fi
 touch "$BATS_TEST_TMPDIR/data-ready.seen"
@@ -960,4 +967,129 @@ SH
   [ "$status" -eq 0 ]
   (( $(uptime_now) >= 259 ))
   grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+# Data-ready helper that takes $1 seconds on every call: the boot assessment and
+# the guard pass of the confirmation alike.
+slow_data_ready_every() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/data-ready" <<SH
+#!/bin/bash
+printf 'data-ready\\n' >> "$TEST_CALLS"
+read -r up idle < "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+printf '%s.47 %s\\n' "\$(( \${up%%.*} + $1 ))" "\$idle" > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/bin/data-ready"
+  export CERALIVE_DATA_READY_BIN="$BATS_TEST_TMPDIR/bin/data-ready"
+}
+
+# The r3 case: an older backend pulsing every 45 s (WatchdogSec=90) and guards
+# that take 12 s on every pass, so the pulse is always stale after them.
+older_backend_slow_guards() {
+  printf 'HEALTHCHECK_TIMEOUT=60\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s' TEST_SVC_PULSE_EVERY=45
+  slow_data_ready_every 12
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  : > "$TEST_CALLS"
+}
+
+@test "an older backend with 45 s pulses and 12 s guards is confirmed without repeating the guards" {
+  older_backend_slow_guards
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'pulse went stale while the guards ran'* ]]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+  # Data readiness runs at entry and in the one guard pass; the wait after the
+  # guards re-samples the app only, 1 s apart.
+  [ "$(grep -c '^data-ready$' "$TEST_CALLS")" -eq 2 ]
+  grep -Fxq 'sleep 1' "$TEST_CALLS"
+  # The wait saw the pulse at 110.3 s; the guards left it 12 s old; confirmed
+  # on the next one, at 155.3 s, within a second of it.
+  (( $(uptime_now) >= 155 && $(uptime_now) <= 156 ))
+}
+
+@test "a main loop that freezes after the confirmation wait is refused at its missed pulse" {
+  # Last pulse at 110.3 s, seen fresh by the wait; the next one (155.3 s) never
+  # comes. Refused once the pulse is 45 + 10 s old, before the 90 s watchdog
+  # would kill the app at 200.3 s.
+  older_backend_slow_guards
+  export TEST_SVC_PULSE_STOP=150
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'pulse went stale while the guards ran'* ]]
+  [[ "$output" == *'missed its watchdog pulse'*'main loop not progressing'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  (( $(uptime_now) >= 165 && $(uptime_now) <= 166 ))
+  # A 1 s pulser whose last pulse (84.3 s) is the one the wait sees, so it
+  # freezes as the guards start, is refused the same way.
+  : > "$TEST_CALLS"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_PULSE_EVERY=1 TEST_SVC_PULSE_STOP=84
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  : > "$TEST_CALLS"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'missed its watchdog pulse'* ]]
+  [[ "$output" == *'pulse went stale while the guards ran'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  (( $(uptime_now) >= 139 && $(uptime_now) <= 141 ))
+}
+
+@test "a backend that restarts while the last sample waits for its pulse is refused" {
+  # A new invocation (manual restart, NRestarts still 0) pulses at once.
+  older_backend_slow_guards
+  TEST_ON_SLEEP="[[ \$(tail -n1 '$TEST_CALLS') == 'sleep 1' ]] || exit 0
+    up=\$(cut -d. -f1 '$CERALIVE_HEALTHCHECK_UPTIME_FILE')
+    printf 'TEST_SVC_INVOCATION=a1b2c3d4e5f60718293a4b5c6d7e8f90\\nTEST_SVC_ENTER=%s\\nTEST_SVC_PULSE_EVERY=1\\n' \$up > '$BATS_TEST_TMPDIR/svc-override'" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [ -e "$BATS_TEST_TMPDIR/svc-override" ]
+  [[ "$output" == *'changed after the confirmation wait'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  # NRestarts going up with the same invocation id is refused as well.
+  rm -f "$BATS_TEST_TMPDIR/svc-override" "$CERALIVE_HEALTHCHECK_ASSESSMENT"
+  older_backend_slow_guards
+  TEST_ON_SLEEP="[[ \$(tail -n1 '$TEST_CALLS') == 'sleep 1' ]] || exit 0
+    printf 'TEST_SVC_RESTARTS=1\\n' > '$BATS_TEST_TMPDIR/svc-override'" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'restarted 1 time(s) this boot'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "a final sample past CONFIRM_DEADLINE is refused" {
+  # The r3 case: confirmation from 110.47 s, deadline 230 s, a 125 s guard and
+  # an app that keeps pulsing. Without the check it was confirmed at 235.47 s.
+  printf 'HEALTHCHECK_TIMEOUT=60\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '110.00 200.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s'
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  slow_second_data_ready 125
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [ -e "$BATS_TEST_TMPDIR/data-ready.slow" ]
+  (( $(uptime_now) >= 230 ))
+  [[ "$output" == *'past its 230s deadline'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  # The wait for an older backend's next pulse stops at the deadline too.
+  # Deadline 250 s: the pulse at 145.3 s ends the wait, a 100 s guard leaves it
+  # stale at 245.47 s, and the next one (280.3 s) is past the deadline.
+  : > "$TEST_CALLS"
+  unset CERALIVE_DATA_READY_BIN
+  rm -f "$BATS_TEST_TMPDIR/data-ready.seen" "$BATS_TEST_TMPDIR/data-ready.slow"
+  printf '130.00 200.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_PULSE_EVERY=45 TEST_SVC_ENTER=55
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  slow_second_data_ready 100
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'pulse went stale while the guards ran'* ]]
+  [[ "$output" == *'not stable for confirmation in time'* ]]
+  (( $(uptime_now) >= 250 && $(uptime_now) <= 251 ))
+  run ! grep -q mark-good "$TEST_CALLS"
 }
