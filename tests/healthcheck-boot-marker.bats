@@ -891,3 +891,73 @@ SH
   [[ "$output" == *'active for 29s, needs 30s'* ]]
   grep -q '^sleep ' "$TEST_CALLS"
 }
+
+# Data-ready helper whose second call (the re-check after the wait) takes 30 s.
+slow_second_data_ready() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/data-ready" <<SH
+#!/bin/bash
+if [ -e "$BATS_TEST_TMPDIR/data-ready.seen" ] && [ ! -e "$BATS_TEST_TMPDIR/data-ready.slow" ]; then
+  read -r up idle < "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  printf '%s.47 %s\n' "\$(( \${up%%.*} + 30 ))" "\$idle" > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  touch "$BATS_TEST_TMPDIR/data-ready.slow"
+fi
+touch "$BATS_TEST_TMPDIR/data-ready.seen"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/bin/data-ready"
+  export CERALIVE_DATA_READY_BIN="$BATS_TEST_TMPDIR/bin/data-ready"
+}
+
+@test "a pulse that goes stale while slow guards run refuses at the last sample" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s' TEST_SVC_PULSE_STOP=80
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  slow_second_data_ready
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [ -e "$BATS_TEST_TMPDIR/data-ready.slow" ]
+  [[ "$output" == *'pulse went stale while the guards ran'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "slow guards do not refuse an app that keeps pulsing" {
+  printf 'HEALTHCHECK_TIMEOUT=90\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '20.00 40.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s'
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  slow_second_data_ready
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  [ -e "$BATS_TEST_TMPDIR/data-ready.slow" ]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "a long retry interval still finds an older backend's 45 s pulse" {
+  printf 'HEALTHCHECK_TIMEOUT=60\nHEALTHCHECK_RETRY_INTERVAL=15\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '76.00 90.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s' TEST_SVC_PULSE_EVERY=45
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  : > "$TEST_CALLS"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  run ! grep -Eq '^sleep ([6-9]|[1-9][0-9])' "$TEST_CALLS"
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
+@test "a replacement invocation must serve a raised assessment window before confirmation" {
+  printf 'HEALTHCHECK_TIMEOUT=200\nHEALTHCHECK_MIN_ACTIVE_SEC=120\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '140.00 200.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=12
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  : > "$TEST_CALLS"
+  TEST_SVC_INVOCATION=a1b2c3d4e5f60718293a4b5c6d7e8f90 TEST_SVC_ENTER=139 \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  (( $(uptime_now) >= 259 ))
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}

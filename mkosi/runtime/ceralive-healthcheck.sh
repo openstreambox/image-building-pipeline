@@ -41,10 +41,12 @@
 # the slot, and three such boots would otherwise abandon a good slot.
 #
 # CONFIRMATION (--mark-good) first waits (bounded) until the app's current
-# invocation has run for HEALTHCHECK_CONFIRM_ACTIVE_SEC (at least 60 s) without a
-# restart and the boot is past HEALTHCHECK_MIN_UPTIME_SEC (at least 60 s), then
-# re-runs the storage, dpkg and kernel guards and samples the app once more right
-# before `rauc mark-good`. A restart is final. The 60 s app window covers a
+# invocation has run for HEALTHCHECK_CONFIRM_ACTIVE_SEC (at least 60 s, and never
+# less than HEALTHCHECK_MIN_ACTIVE_SEC) without a restart and the boot is past
+# HEALTHCHECK_MIN_UPTIME_SEC (at least 60 s), then re-runs the storage, dpkg and
+# kernel guards and samples the app once more right before `rauc mark-good`; if
+# that sample is stale it waits and repeats the guards, within one deadline. A
+# restart is final. The 60 s app window covers a
 # release that dies 45 s after READY; the uptime floor sits past the stream start
 # decision (about 25 s), so a box that hangs soon after it starts streaming spends
 # its attempts and falls back instead of refilling its budget on every watchdog
@@ -52,11 +54,13 @@
 #
 # PROGRESS: when the app runs under a systemd watchdog, it must have sent
 # WATCHDOG=1 since it became active, and the last one must be at most
-# MAX_PULSE_AGE_SEC old before the confirmation wait ends. A frozen main loop keeps the unit active/running with
+# MAX_PULSE_AGE_SEC old, at the end of the confirmation wait and again at the
+# sample right before RAUC. A frozen main loop keeps the unit active/running with
 # NRestarts=0 until WatchdogSec expires; without this it could be confirmed in
 # that gap. CeraUI pulses at least every second; an older backend that pulses
-# every WatchdogSec/2 is sampled until a fresh pulse is seen, within the
-# deadline. The boot assessment does not check pulses.
+# every WatchdogSec/2 is polled (at most MAX_CONFIRM_POLL_SEC apart) until a
+# fresh pulse is seen, within the deadline. The boot assessment does not check
+# pulses.
 #
 # TIME: every deadline and age uses boot uptime (/proc/uptime, CLOCK_BOOTTIME),
 # compared with systemd's CLOCK_MONOTONIC stamps in microseconds. The two agree
@@ -126,6 +130,11 @@ MIN_UPTIME_FLOOR=60
 CONFIRM_ACTIVE_FLOOR=60
 # Oldest accepted watchdog pulse of a watchdog-supervised app (not configurable).
 MAX_PULSE_AGE_SEC=10
+# Confirmation polls at most this far apart, whatever HEALTHCHECK_RETRY_INTERVAL
+# says, so it cannot keep missing a WatchdogSec/2 pulse cadence.
+MAX_CONFIRM_POLL_SEC=5
+# Set by mark_good: one deadline for the whole confirmation, in boot uptime.
+CONFIRM_DEADLINE=0
 UPTIME_FILE="${CERALIVE_HEALTHCHECK_UPTIME_FILE:-/proc/uptime}"
 SLEEP_BIN="${CERALIVE_HEALTHCHECK_SLEEP_BIN:-sleep}"
 # Set by check_service_active: the app restarted this boot (terminal), or it is
@@ -376,6 +385,10 @@ enforce_limits() {
     (( HEALTHCHECK_CONFIRM_ACTIVE_SEC < CONFIRM_ACTIVE_FLOOR )); then
     HEALTHCHECK_CONFIRM_ACTIVE_SEC="${CONFIRM_ACTIVE_FLOOR}"
   fi
+  # Confirmation never asks less of an invocation than the assessment did.
+  if (( HEALTHCHECK_CONFIRM_ACTIVE_SEC < HEALTHCHECK_MIN_ACTIVE_SEC )); then
+    HEALTHCHECK_CONFIRM_ACTIVE_SEC="${HEALTHCHECK_MIN_ACTIVE_SEC}"
+  fi
 }
 
 # Step 1 — the primary health signal: the app that loads the streaming stack,
@@ -451,16 +464,33 @@ check_service_active() {
   return 0
 }
 
-# Confirmation phase: wait until the app's invocation has served the
-# confirmation window and the boot is past the uptime floor. Bounded; a restart
-# is final. The deadline starts at the floor, so raising the floor in update.conf
-# cannot leave a healthy box too little time to confirm.
-wait_confirmable() {
-  local assessed="$1" deadline start
+# One deadline for the whole confirmation. It starts at the uptime floor, so
+# raising the floor in update.conf cannot leave a healthy box too little time.
+set_confirm_deadline() {
+  local start
   read_uptime || { fail 'boot uptime unreadable'; return 1; }
   start="${UPTIME_NOW}"
   (( start >= HEALTHCHECK_MIN_UPTIME_SEC )) || start="${HEALTHCHECK_MIN_UPTIME_SEC}"
-  deadline=$(( start + HEALTHCHECK_TIMEOUT + HEALTHCHECK_CONFIRM_ACTIVE_SEC ))
+  CONFIRM_DEADLINE=$(( start + HEALTHCHECK_TIMEOUT + HEALTHCHECK_CONFIRM_ACTIVE_SEC ))
+}
+
+# Sleep one confirmation poll, or fail once CONFIRM_DEADLINE has passed.
+confirm_poll() {
+  local poll="${HEALTHCHECK_RETRY_INTERVAL}"
+  (( poll <= MAX_CONFIRM_POLL_SEC )) || poll="${MAX_CONFIRM_POLL_SEC}"
+  read_uptime || { fail 'boot uptime unreadable'; return 1; }
+  if (( UPTIME_NOW >= CONFIRM_DEADLINE )); then
+    fail "${CERALIVE_SERVICE} not stable for confirmation in time — slot left unconfirmed"
+    return 1
+  fi
+  "${SLEEP_BIN}" "${poll}"
+}
+
+# Confirmation phase: wait until the app's invocation has served the
+# confirmation window with a fresh pulse and the boot is past the uptime floor.
+# Bounded by CONFIRM_DEADLINE; a restart is final.
+wait_confirmable() {
+  local assessed="$1"
   while :; do
     if check_service_active "${HEALTHCHECK_CONFIRM_ACTIVE_SEC}" pulse; then
       if [[ -n "${assessed}" && "${SVC_INVOCATION}" != "${assessed}" ]]; then
@@ -475,12 +505,7 @@ wait_confirmable() {
     elif (( SERVICE_FLAPPED )); then
       return 1
     fi
-    read_uptime || { fail 'boot uptime unreadable'; return 1; }
-    if (( UPTIME_NOW >= deadline )); then
-      fail "${CERALIVE_SERVICE} not stable for confirmation in time — slot left unconfirmed"
-      return 1
-    fi
-    "${SLEEP_BIN}" "${HEALTHCHECK_RETRY_INTERVAL}"
+    confirm_poll || return 1
   done
 }
 
@@ -636,39 +661,47 @@ data_ready_ok() {
 
 mark_good() {
   # Wait first: everything below is re-validated after the wait, right before
-  # RAUC, so storage or dpkg state that changes during it still refuses.
-  local assessed confirmed
+  # RAUC, so storage or dpkg state that changes during it still refuses. The
+  # last sample needs a fresh pulse too; if the guards took long enough for it
+  # to go stale, wait again and repeat the guards, within the same deadline.
+  local assessed confirmed slot build_id status_sha
   assessed="$(sed -n 's/^invocation //p' "${ASSESSMENT}" 2>/dev/null | head -n1)"
-  wait_confirmable "${assessed}" || return 1
-  confirmed="${SVC_INVOCATION}"
-  grep -Fxq "${BOOT_ID}" "${ASSESSMENT}" 2>/dev/null || {
-    fail 'the assessment for this boot is gone — slot left unconfirmed'
-    return 1
-  }
-   data_ready_ok || return 1
-   partlabel_guard_ok && dpkg_integrity_ok && drill_guard_ok || return 1
-   if [[ "${KERNEL_CONFIRM_PENDING:-0}" == 1 ]]; then
-     kernel_running_identity_matches || { fail 'kernel identity mismatch'; return 1; }
-   fi
-   local slot build_id status_sha
-   if ! slot="$(boot_slot)" || ! build_id="$(current_build_id)" ||
+  set_confirm_deadline || return 1
+  while :; do
+    wait_confirmable "${assessed}" || return 1
+    confirmed="${SVC_INVOCATION}"
+    assessed="${confirmed}"
+    grep -Fxq "${BOOT_ID}" "${ASSESSMENT}" 2>/dev/null || {
+      fail 'the assessment for this boot is gone — slot left unconfirmed'
+      return 1
+    }
+    data_ready_ok || return 1
+    partlabel_guard_ok && dpkg_integrity_ok && drill_guard_ok || return 1
+    if [[ "${KERNEL_CONFIRM_PENDING:-0}" == 1 ]]; then
+      kernel_running_identity_matches || { fail 'kernel identity mismatch'; return 1; }
+    fi
+    if ! slot="$(boot_slot)" || ! build_id="$(current_build_id)" ||
       ! status_sha="$(sha256sum "${DPKG_STATUS_FILE}" | cut -d' ' -f1)"; then
-     fail 'cannot establish slot, image build or dpkg status digest'
-     return 1
-   fi
-  if ! command -v "${RAUC_BIN}" >/dev/null 2>&1; then
-    fail "rauc ('${RAUC_BIN}') not found — cannot mark the slot good"
-    return 1
-  fi
-  # Last sample, no wait: the app must still be the invocation the wait saw
-  # progressing, without a restart. Its pulse was fresh seconds ago, at the end
-  # of the wait; a pulse check here would refuse an older backend between its
-  # WatchdogSec/2 pulses.
-  if ! check_service_active "${HEALTHCHECK_CONFIRM_ACTIVE_SEC}" ||
-    [[ "${SVC_INVOCATION}" != "${confirmed}" ]]; then
-    fail "${CERALIVE_SERVICE} changed after the confirmation wait — slot left unconfirmed"
-    return 1
-  fi
+      fail 'cannot establish slot, image build or dpkg status digest'
+      return 1
+    fi
+    if ! command -v "${RAUC_BIN}" >/dev/null 2>&1; then
+      fail "rauc ('${RAUC_BIN}') not found — cannot mark the slot good"
+      return 1
+    fi
+    # Last sample, no wait: the invocation the wait approved, still progressing.
+    if check_service_active "${HEALTHCHECK_CONFIRM_ACTIVE_SEC}" pulse &&
+      [[ "${SVC_INVOCATION}" == "${confirmed}" ]]; then
+      break
+    fi
+    if (( SERVICE_FLAPPED || ! SERVICE_YOUNG )) ||
+      [[ "${SVC_INVOCATION}" != "${confirmed}" ]]; then
+      fail "${CERALIVE_SERVICE} changed after the confirmation wait — slot left unconfirmed"
+      return 1
+    fi
+    log "pulse went stale while the guards ran; waiting again"
+    confirm_poll || return 1
+  done
   log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
   if "${RAUC_BIN}" status mark-good; then
     local temporary="${MARKER}.tmp.$$"
