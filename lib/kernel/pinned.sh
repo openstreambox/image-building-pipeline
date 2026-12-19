@@ -338,8 +338,9 @@ PY
 
 # kernel_pin_builder_id — the image id of the builder the producer just used.
 kernel_pin_builder_id() {
-  # The producer ran in a subshell; derive its builder tag the same way it does.
-  "$(select_container_runtime)" image inspect --format '{{.Id}}' \
+  # The producer ran in a subshell; derive its builder tag the same way it does, and
+  # ask the same admitted daemon it used (container_engine pins the Docker host).
+  container_engine "$(select_container_runtime)" image inspect --format '{{.Id}}' \
     "${KERNEL_BUILDER_IMAGE_TAG:-$(resolve_kernel_builder_tag "${builder_image}")}" 2>/dev/null || :
 }
 
