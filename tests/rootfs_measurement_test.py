@@ -212,10 +212,14 @@ source "$1/lib/disk/slot.sh"
 assert_free_space() { :; }; register_scratch() { :; }; discard_scratch() { rm -- "$1"; }
 part_field() { if [[ "$3" == 'First sector' ]]; then printf 0; else printf 8388608; fi; }
 make_slot_image() { printf POPULATED >"$2"; }
+# The 9-byte stub image cannot fill the 4 GiB slot write_slot_region requires;
+# land it whole instead (write_slot_region has its own tests).
+write_slot_region() { cat -- "$1" >"$2"; }
 SECTOR=512; CERALIVE_BUILD_PURPOSE=rootfs-measurement
 CERALIVE_RETAIN_SLOT_DIR="$2/retained"
 mkdir "$2/tree" "$CERALIVE_RETAIN_SLOT_DIR"
 populate_rootfs_slot "$2/raw" "$2/tree" 2 rootfs_a
+[[ "$( <"$2/raw" )" == POPULATED ]]
 [[ "$( <"$2/retained/rootfs_a.ext4" )" == POPULATED ]]
 ( cd "$2/retained"; sha256sum -c rootfs_a.ext4.sha256 )
 '''
