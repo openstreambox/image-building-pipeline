@@ -161,5 +161,5 @@ else
 fi
 assert_eq 'no pin: the CeraLive build is the candidate again' 3.0 "$(candidate ceralive-device)"
 
-# The build calls it once the staged debs are installed.
-check grep -Pzq 'install_first_party_apps\n\s+keep_ceraui_build_stamps\n\s+pin_first_party_local_overrides\n' "${ROOT}/mkosi/mkosi.images/app/mkosi.postinst.chroot"
+# The build calls it once the staged debs are installed (upstream's stamp step takes the root).
+check grep -Pzq 'install_first_party_apps\n\s+keep_ceraui_build_stamps /\n\s+pin_first_party_local_overrides\n' "${ROOT}/mkosi/mkosi.images/app/mkosi.postinst.chroot"
