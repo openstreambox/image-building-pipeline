@@ -120,6 +120,13 @@ ESCALATE_S = 900
 # wait (a slot sync, a package install, an install nearly done) ends well
 # before it.
 ADMISSION_BOUND_S = 900
+# A package install the broker sees through dpkg's lock alone (the update lock
+# is already the broker's, so it is no update unit: dpkg by hand in a login
+# session, boot-time dpkg recovery) is not ordered before the drain, and a
+# shutdown would stop it beside the drain. Such a wait, or one where dpkg's lock
+# can't be opened, goes ahead only after the 2 h every package install gets
+# from the power targets' backstop.
+PACKAGE_BOUND_S = 7200
 # The shutdown drain's bound (docs/power-admission.md, "How long a shutdown
 # waits"). Writers whose cut costs at most a rewrite of the inactive slot are
 # let go after STALL_S without progress: a RAUC install (a cut slot is never
@@ -463,6 +470,9 @@ def drop_fence(owner):
         os.unlink(os.path.join(FENCE_DIR, owner))
     except FileNotFoundError:
         pass
+    except OSError as error:
+        # Logged, not raised: a failure must still be recorded and let go.
+        log(f'could not remove the {owner} fence: {error}')
 
 
 # --- CeraUI's OS-stage lease ----------------------------------------------------
@@ -1021,9 +1031,16 @@ class Committer(threading.Thread):
         self.stop_requested = False
 
     def take_update(self):
+        self.update_lock_error = None
         if 'update' in self.locks:
             return True
-        fd = os.open(UPDATE_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fd = os.open(UPDATE_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        except OSError as error:
+            # Waited for like a holder, so the bound applies: every unit that
+            # takes this lock is ordered before the shutdown drain.
+            self.update_lock_error = f'update lock ({error.strerror or error})'
+            return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1051,18 +1068,24 @@ class Committer(threading.Thread):
         file again while it is held."""
         if 'dpkg' in self.locks:
             return True
+        self.dpkg_holder = 'package-install (dpkg)'
         try:
             fd = os.open(DPKG_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
         except FileNotFoundError:
             self.locks['dpkg'] = None
             return True
+        except OSError as error:
+            # A read-only or failing file system: whether dpkg runs is unknown,
+            # so this is waited for like dpkg (PACKAGE_BOUND_S).
+            self.dpkg_holder = f'package-install (dpkg lock: {error.strerror or error})'
+            return False
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             os.close(fd)
-            if error.errno in (errno.EACCES, errno.EAGAIN):
-                return False
-            raise
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                self.dpkg_holder = f'package-install (dpkg lock: {error.strerror or error})'
+            return False
         self.locks['dpkg'] = fd
         return True
 
@@ -1096,12 +1119,14 @@ class Committer(threading.Thread):
                 with broker.lock:
                     if broker.committed is c:
                         c['stage'] = 'drain'
+        bound = ADMISSION_BOUND_S
         if waiting:
             pass  # no locks are taken before the fence is in place
-        elif not self.take_update() and not self.update_lock_freed():
-            waiting.append(self.update_lock_holder)
+        elif not self.take_update() and (self.update_lock_error or not self.update_lock_freed()):
+            waiting.append(self.update_lock_error or self.update_lock_holder)
         elif not self.take_dpkg():
-            waiting.append('package-install (dpkg)')
+            waiting.append(self.dpkg_holder)
+            bound = PACKAGE_BOUND_S
         else:
             # The broker holds dpkg's lock, so dpkg isn't probed (probing would
             # open the lock file and drop that lock).
@@ -1113,7 +1138,7 @@ class Committer(threading.Thread):
             if waiting:
                 waited = self.clock() - c['since']
                 detail = ', '.join(waiting)
-                if waited < ADMISSION_BOUND_S:
+                if waited < bound:
                     if c.get('detail') != detail:
                         broker.publish('waiting', detail=detail, waited=int(waited))
                     c['detail'] = detail
@@ -1127,9 +1152,17 @@ class Committer(threading.Thread):
                                         'forced action 2 hours after the shutdown starts)'}
             # Durable before logind is asked: a restart after the call must find
             # "submitting" (reported uncertain, never resubmitted).
-            before, c['stage'] = c['stage'], 'submitting'
+            c['stage'] = 'submitting'
             if not broker.publish('submitting', **went_ahead):
-                c['stage'] = before
+                if went_ahead:
+                    # Never submitted unrecorded (a restart must find it), and
+                    # never waited on past the bound: a definite failure.
+                    self.release()
+                    drop_fence('broker')
+                    broker.fail(f'not submitted: the submission could not be recorded after waiting '
+                                f'{went_ahead["waited"]} s for {went_ahead["went_ahead"]}')
+                    return True
+                c['stage'] = 'drain'
                 log('could not record the submission; not submitting yet')
                 return False
         outcome, detail = submit_to_logind(c['action'], self.runner)
@@ -1215,7 +1248,7 @@ class Committer(threading.Thread):
 
 
 class Broker:
-    def __init__(self, listener, sel=None, runner=run, clock=time.monotonic, start_committer=True):
+    def __init__(self, listener, sel=None, runner=run, clock=boot_clock, start_committer=True):
         self.listener = listener
         self.sel = sel or selectors.DefaultSelector()
         self.runner = runner
@@ -1317,6 +1350,9 @@ class Broker:
                 # a broker that keeps restarting must not wait forever.
                 self.committed['admitted'] = admitted
                 self.committed['since'] -= max(0.0, boot_clock() - admitted)
+            else:
+                # Counted from now, and recorded, so the next restart keeps it.
+                self.committed['admitted'] = round(boot_clock(), 3)
             if state in ('admitted', 'waiting', 'stuck'):
                 self.committed['stage'] = 'fence'
                 self.publish('waiting', detail='resumed after a broker restart')

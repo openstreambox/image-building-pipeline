@@ -10,6 +10,7 @@ import errno
 import fcntl
 import json
 import importlib.util
+import inspect
 import os
 import pty
 import select
@@ -652,8 +653,10 @@ class AdmissionBound(Draining):
         self.assertIn(writer, walls[0])
         if conn is not None:
             lines = list(got)
-            self.pump(lambda: lines.extend(self.lines(conn)) or any(l.startswith('SUBMITTED') for l in lines))
+            self.assertTrue(self.pump(lambda: lines.extend(self.lines(conn)) or
+                                      any(l.startswith('SUBMITTED') for l in lines)), lines)
             self.assertTrue(any(l.startswith('SUBMITTING went ahead after 900 s') for l in lines), lines)
+            self.assertTrue(any(l.startswith('SUBMITTED went ahead after 900 s') for l in lines), lines)
 
     def test_button_poweroff_goes_ahead_at_the_bound(self):
         self.system.installing = True  # a RAUC install that never ends
@@ -720,6 +723,153 @@ class AdmissionBound(Draining):
                 self.broker.release()
                 self.broker = self.new_broker()
                 self.assertEqual(self.broker.committed['since'], self.clock[0])
+
+    def scratch_dir(self):
+        path = tempfile.mkdtemp(prefix='bound-')
+        self.addCleanup(shutil.rmtree, path)
+        return path
+
+    def hold_dpkg_elsewhere(self):
+        """dpkg's lock held by another process, as by dpkg in a login session."""
+        ready_r, ready_w = os.pipe()
+        done_r, done_w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            fd = os.open(self.paths['lock-frontend'], os.O_RDWR)
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            os.write(ready_w, b'x')
+            os.read(done_r, 1)
+            os._exit(0)
+        os.read(ready_r, 1)
+        def let_go():
+            os.write(done_w, b'x')
+            os.waitpid(pid, 0)
+            for fd in (ready_r, ready_w, done_r, done_w):
+                os.close(fd)
+        self.addCleanup(let_go)
+
+    def test_dpkg_outside_the_update_units_waits_the_package_bound(self):
+        self.hold_dpkg_elsewhere()
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.pump(lambda: False, rounds=5)
+        self.clock[0] += self.BOUND + 60
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [], 'a login-session dpkg would be stopped beside the drain')
+        self.clock[0] += broker.PACKAGE_BOUND_S - self.BOUND - 61
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [])
+        self.clock[0] += 1
+        self.assertTrue(self.pump(lambda: self.system.submissions()))
+        record = self.persisted(request_id)
+        self.assertEqual((record['state'], record['went_ahead'], record['waited']),
+                         ('submitted', 'package-install (dpkg)', broker.PACKAGE_BOUND_S))
+
+    def test_a_dpkg_lock_that_cannot_be_opened_waits_the_package_bound(self):
+        unopenable = self.scratch_dir()  # a directory: opening it for writing fails with EISDIR
+        with patch.object(broker, 'DPKG_LOCK', unopenable):
+            self.admit('ceralive-button.service')
+            request_id = self.broker.committed['id']
+            self.pump(lambda: False, rounds=5)
+            self.assertIn('package-install (dpkg lock: Is a directory)', self.persisted(request_id)['detail'])
+            self.clock[0] += self.BOUND + 60
+            self.pump(lambda: False, rounds=5)
+            self.assertEqual(self.system.submissions(), [])
+            self.clock[0] += broker.PACKAGE_BOUND_S - self.BOUND - 60
+            self.assertTrue(self.pump(lambda: self.system.submissions()), 'the step raised instead of waiting')
+            self.assertEqual(self.persisted(request_id)['state'], 'submitted')
+
+    def test_a_dpkg_lock_that_cannot_be_taken_waits_the_package_bound(self):
+        real = fcntl.lockf
+        refused = []
+        def lockf(fd, op, *args):
+            if isinstance(fd, int) and os.path.exists(self.paths['lock-frontend']):
+                held, frontend = os.fstat(fd), os.stat(self.paths['lock-frontend'])
+                if (held.st_dev, held.st_ino) == (frontend.st_dev, frontend.st_ino):
+                    refused.append(fd)
+                    raise OSError(errno.ENOLCK, 'No locks available')
+            return real(fd, op, *args)
+        with patch.object(broker.fcntl, 'lockf', lockf):
+            self.admit('ceralive-button.service')
+            request_id = self.broker.committed['id']
+            self.pump(lambda: False, rounds=5)
+            self.assertTrue(refused, 'the dpkg lock was never tried')
+            self.assertIn('package-install (dpkg lock: No locks available)', self.persisted(request_id)['detail'])
+            self.clock[0] += self.BOUND + 60
+            self.pump(lambda: False, rounds=5)
+            self.assertEqual(self.system.submissions(), [])
+            self.clock[0] += broker.PACKAGE_BOUND_S - self.BOUND - 60
+            self.assertTrue(self.pump(lambda: self.system.submissions()))
+
+    def test_an_update_lock_that_cannot_be_opened_goes_ahead_at_the_bound(self):
+        missing = os.path.join(self.scratch_dir(), 'gone', 'ceralive-update.lock')
+        with patch.object(broker, 'UPDATE_LOCK', missing):
+            self.admit('ceralive.service', b'REBOOT\n')
+            request_id = self.broker.committed['id']
+            self.wait_until_just_before_the_bound()
+            self.assertIn('update lock (No such file or directory)', self.persisted(request_id)['detail'])
+            self.assertNotIn('dpkg', self.broker.locks, 'dpkg taken without the update lock')
+            self.assert_went_ahead(request_id, 'update lock', 'org.freedesktop.login1.Manager.RebootWithFlags')
+
+    def test_a_submission_that_cannot_be_recorded_at_the_bound_fails(self):
+        self.system.installing = True
+        conn, got = self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        real_put = broker.put_fence
+        def put_fence(owner, content):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        def replace(*args):
+            raise OSError(errno.ENOSPC, 'No space left on device')  # /run is full
+        with patch.object(broker, 'put_fence', put_fence), patch.object(broker.os, 'replace', replace):
+            self.broker.committed['stage'] = 'fence'  # the fence write fails too
+            self.clock[0] += 1
+            lines = list(got)
+            self.assertTrue(self.pump(lambda: lines.extend(self.lines(conn)) or
+                                      any(l.startswith('FAILED') for l in lines)), lines)
+            self.assertEqual(self.system.submissions(), [], 'submitted without a record')
+            self.assertEqual(self.broker.committed['stage'], 'failing')
+            self.assertEqual(self.broker.locks, {})
+            self.assertTrue(any('could not be recorded after waiting 900 s' in l for l in lines), lines)
+        self.assertTrue(self.pump(lambda: self.broker.committed is None), 'the failure was never recorded')
+        record = self.persisted(request_id)
+        self.assertEqual(record['state'], 'failed')
+        self.assertEqual(self.system.submissions(), [])
+
+    def test_a_refusal_is_recorded_when_the_fence_cannot_be_removed(self):
+        fences = os.path.join(self.scratch_dir(), 'fence.d')
+        Path(fences).write_text('')  # a regular file: writing and removing a fence fail with ENOTDIR
+        self.system.logind = 'refuse'
+        with patch.object(broker, 'FENCE_DIR', fences):
+            self.admit('ceralive-button.service')
+            request_id = self.broker.committed['id']
+            self.wait_until_just_before_the_bound()
+            self.clock[0] += 1
+            self.assertTrue(self.pump(lambda: self.broker.committed is None), 'left in submitting')
+        self.assertEqual(self.persisted(request_id)['state'], 'failed')
+
+    def test_a_restored_record_without_its_admission_time_keeps_the_first_restart(self):
+        record = {'state': 'stuck', 'id': 'abcabcabcabc', 'action': 'poweroff', 'origin': 'button',
+                  'boot_id': broker.boot_id(), 'detail': 'os-install (rauc.service)'}
+        Path(self.state).write_text(json.dumps(dict(record, requests={'abcabcabcabc': record})))
+        self.system.installing = True
+        self.broker.release()
+        self.broker = self.new_broker()  # an older broker's record: no `admitted`; counted from here
+        self.clock[0] += self.BOUND - 100
+        self.pump(lambda: False, rounds=3)
+        self.broker.release()
+        self.broker = self.new_broker()  # a second restart keeps the first one's count
+        self.clock[0] += 99
+        self.pump(lambda: False, rounds=3)
+        self.assertEqual(self.system.submissions(), [])
+        self.clock[0] += 1
+        self.assertTrue(self.pump(lambda: self.system.submissions()), 'the second restart restarted the bound')
+        self.assertEqual(self.persisted('abcabcabcabc')['state'], 'submitted')
+
+    def test_the_broker_counts_in_boot_time(self):
+        # A live request and a restarted broker measure on the same clock, so
+        # a suspend doesn't stretch the bound until the next restart.
+        self.assertIs(inspect.signature(broker.Broker).parameters['clock'].default, self.boot.temp_original)
 
     def test_a_normal_admission_is_unchanged(self):
         self.admit('ceralive-button.service')  # nothing runs: submitted at once
@@ -1509,6 +1659,19 @@ class StageLease(Harness):
         self.assertIsNone(self.system.guard)
         self.assertEqual(self.system.kills(), [], 'the token is enough for the packaged guard')
         self.assertTrue(self.pump(lambda: self.system.submissions()))
+
+    def test_an_update_lock_that_cannot_be_opened_does_not_release_the_lease(self):
+        """An open error says nothing about who holds the lock: the lease is
+        not let go on it, and the request still goes ahead at the bound."""
+        missing = os.path.join(self.dir, 'gone', 'ceralive-update.lock')
+        with patch.object(broker, 'UPDATE_LOCK', missing):
+            self.admit_button()
+            self.advance(broker.LEASE_SETTLE_S + 4)
+            self.assertIsNone(self.release_file(), 'lease let go over a lock the broker cannot open')
+            self.assertIn('update lock (No such file or directory)', self.state_json())
+            self.clock[0] += broker.ADMISSION_BOUND_S
+            self.assertTrue(self.pump(lambda: self.system.submissions()))
+        self.assertIsNone(self.release_file())
 
     def test_a_lease_is_kept_while_rauc_installs(self):
         self.system.installing = True
