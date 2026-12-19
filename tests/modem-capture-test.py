@@ -243,6 +243,39 @@ class Box:
             raise AssertionError(f'capture exited {p.returncode}: {p.stderr}')
         return p.stdout
 
+    def pad_ring(self, pads):
+        """Replace the ring with copies of its last sample, one per entry of `pads`,
+        each carrying that many bytes of random hex (which gzip cannot shrink much)."""
+        path = os.path.join(self.run_dir, 'ring.json')
+        last = jload(path)[-1]
+        ring = [dict(last, pad=os.urandom(n // 2).hex()) for n in pads]
+        with open(path, 'w') as fh:
+            json.dump(ring, fh)
+
+    def seed(self, seq, size=1, stamp='20261201T000000Z'):
+        """An older snapshot file of `size` bytes with sequence number `seq`."""
+        path = os.path.join(self.log, f'{seq:06d}-{stamp}-trigger-old.json.gz')
+        with open(path, 'wb') as fh:
+            fh.write(b'x' * size)
+        return path
+
+    def fill_hour(self):
+        """Four incidents, eight files: the hourly cap is full afterwards. Returns
+        the mono time of the first file, which ages out 3600 s later."""
+        self.tick()
+        first = None
+        for _ in range(4):
+            self.dell(reg='home', state='connected')
+            self.tick(seconds=610)
+            self.dell(reg='searching', state='enabled')
+            out = self.tick()
+            assert 'capture ' in out, out
+            first = first or self.mono
+            for _ in range(4):
+                self.tick()
+        assert len(self.snapshots()) == 8, self.snapshots()
+        return first
+
     def snapshots(self, kind=None):
         names = sorted(n for n in os.listdir(self.log) if n.endswith('.json.gz'))   # sequence order
         return [n for n in names if kind is None or f'-{kind}-' in n]
@@ -557,6 +590,165 @@ class CaptureTest(unittest.TestCase):
         Box.write(os.path.join(self.box.proc, '4242/comm'), 'srtla_send')
         self.assertIn('streaming=True', self.box.tick())
 
+    # The hourly cap.
+
+    def test_hourly_cap_refusal_logs_one_line(self):
+        first = self.box.fill_hour()
+        self.box.dell(reg='home', state='connected')
+        self.box.tick(seconds=610)
+        self.box.dell(reg='searching', state='enabled')
+        out = self.box.tick()
+        self.assertEqual(len(self.box.snapshots()), 8)
+        refused = [ln for ln in out.splitlines() if ln.startswith('capture refused')]
+        self.assertEqual(refused, ['capture refused, hourly cap of 8 files reached (8 written, 0 follow-up pending): '
+                                   '3-1.4:registration_lost 3-1.4:data_lost'])
+        # The same drop again inside RATE_PER_KEY_S: no second line for it.
+        self.box.dell(reg='home', state='connected')
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.assertNotIn('capture refused', self.box.tick())
+        # Another modem refused in the same stretch gets its own line, naming only itself.
+        self.box.fm(reg='searching', state='enabled')
+        out = self.box.tick()
+        self.assertIn('refused', out)
+        self.assertTrue(out.rstrip().endswith(': 3-1.3:registration_lost 3-1.3:data_lost'), out)
+        # Once both files of the first incident have aged out, the next drop is written.
+        self.box.dell(reg='home', state='connected')
+        self.box.fm(reg='home', state='connected')
+        self.box.tick(seconds=first + 120 + 3600 - self.box.mono)
+        self.box.dell(reg='searching', state='enabled')
+        out = self.box.tick()
+        self.assertNotIn('refused', out)
+        self.assertIn('capture 000009-', out)
+
+    def test_refusal_line_names_a_key_again_after_the_cooldown(self):
+        mod = load_module()
+        state = {'refused': {}, 'writes': [0] * 8, 'followups': []}
+        key = [('3-1.4', 'usb_gone')]
+        self.assertIn('3-1.4:usb_gone', mod.refusal_line(state, key, 100))
+        self.assertIsNone(mod.refusal_line(state, key, 100 + mod.RATE_PER_KEY_S - 1))
+        self.assertIsNone(mod.refusal_line(state, [], 100 + mod.RATE_PER_KEY_S))
+        self.assertIn('3-1.4:usb_gone', mod.refusal_line(state, key, 100 + mod.RATE_PER_KEY_S + 1))
+
+    # Size caps and retention, against the shipped values.
+
+    def test_shipped_limits(self):
+        mod = load_module()
+        self.assertEqual((mod.SNAP_BYTES, mod.KEEP_BYTES, mod.KEEP_FILES), (1024 * 1024, 4 * 1024 * 1024, 30))
+
+    def test_snapshot_over_one_mib_drops_journal_and_older_ring_samples(self):
+        self.box.tick()
+        self.box.pad_ring([24 * 1024] * 119)       # about 1.4 MiB of gzip for the full ring
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        name = self.box.snapshots('trigger')[0]
+        self.assertLessEqual(os.path.getsize(os.path.join(self.box.log, name)), 1024 * 1024)
+        snap = json.loads(self.box.read(name))
+        self.assertEqual(snap['trimmed'], 'over the size cap')
+        self.assertEqual((snap['journal'], len(snap['ring'])), ({}, 6))
+        self.assertEqual(sorted(snap['triggers']), ['3-1.4:data_lost', '3-1.4:registration_lost'])
+        self.assertIn('3-1.4', snap['modems'])              # the modem record stays
+        self.assertNotIn('pad', snap['ring'][-1])           # the newest sample is this run's
+
+    def test_snapshot_still_over_one_mib_leaves_a_stub(self):
+        self.box.tick()
+        self.box.pad_ring([16] * 114 + [512 * 1024] * 5)   # the last six alone are over 1 MiB of gzip
+        self.box.dell(reg='searching', state='enabled')
+        out = self.box.tick()
+        name = self.box.snapshots('trigger')[0]
+        self.assertIn(f'capture {name}:', out)
+        self.assertLessEqual(os.path.getsize(os.path.join(self.box.log, name)), 1024 * 1024)
+        snap = json.loads(self.box.read(name))
+        self.assertEqual(set(snap), {'kind', 'triggers', 't', 'trimmed'})
+        self.assertEqual((snap['kind'], snap['trimmed']), ('trigger', 'over the size cap'))
+        self.assertEqual(sorted(snap['triggers']), ['3-1.4:data_lost', '3-1.4:registration_lost'])
+        # The stub still takes its slot and its follow-up is written on time.
+        for _ in range(4):
+            self.box.tick()
+        self.assertEqual(len(self.box.snapshots('followup')), 1)
+
+    def test_directory_over_four_mib_drops_oldest_by_sequence(self):
+        # Five 900 KiB files (4.4 MiB). The oldest by sequence carries the newest
+        # date and mtime, so only the sequence can put it first.
+        paths = [self.box.seed(i, 900 * 1024, stamp=f'2026120{9 - i}T000000Z') for i in range(1, 6)]
+        for i, p in enumerate(paths):
+            os.utime(p, (2_000_000_000 - i, 2_000_000_000 - i))
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        names = self.box.snapshots()
+        self.assertEqual([n[:6] for n in names], ['000002', '000003', '000004', '000005', '000006'])
+        total = sum(os.path.getsize(os.path.join(self.box.log, n)) for n in names)
+        self.assertLessEqual(total, 4 * 1024 * 1024)
+
+    def test_keep_files_boundary(self):
+        for i in range(1, 30):
+            self.box.seed(i)
+        self.box.tick()
+        self.box.dell(reg='searching', state='enabled')
+        self.box.tick()
+        names = self.box.snapshots()
+        self.assertEqual((len(names), names[0][:6], names[-1][:6]), (30, '000001', '000030'))
+        self.box.fm(reg='searching', state='enabled')
+        self.box.tick()
+        names = self.box.snapshots()
+        self.assertEqual((len(names), names[0][:6], names[-1][:6]), (30, '000002', '000031'))
+
+    def test_prune_keeps_the_newest_file_even_alone_over_the_cap(self):
+        mod = load_module()
+        mod.LOG_DIR = self.box.log
+        old = self.box.seed(1, 10)
+        new = self.box.seed(2, mod.KEEP_BYTES + 1)
+        mod.prune()
+        self.assertEqual((os.path.exists(old), os.path.exists(new)), (False, True))
+
+    # modem_missing: a known modem on USB that ModemManager does not list.
+
+    def test_modem_missing_fires_once_on_the_fourth_sample(self):
+        self.box.set_list(0)                                # the FM350 on 3-1.3 never shows up
+        outs = [self.box.tick() for _ in range(9)]
+        # The first sample has no previous one, so counting starts on the second.
+        self.assertEqual([i for i, o in enumerate(outs) if '3-1.3:modem_missing' in o], [4])
+        self.assertIn('capture 000001-', outs[4])
+        snap = json.loads(self.box.read(self.box.snapshots('trigger')[0]))
+        self.assertEqual(snap['triggers'], ['3-1.3:modem_missing'])
+        self.assertEqual(snap['modems']['3-1.3']['deep'], {})
+        self.assertEqual(snap['modems']['3-1.3']['usb_tree']['device']['id'], '0e8d:7127')
+        self.assertEqual(set(snap['modems']), {'3-1.3'})
+
+    def test_modem_missing_count_restarts_when_listed_or_mm_down(self):
+        self.box.tick()
+        self.box.set_list(0)
+        outs = [self.box.tick() for _ in range(3)]
+        self.box.set_list(0, 1)                             # listed again before the 4th sample
+        outs.append(self.box.tick())
+        self.box.set_list(0)
+        outs += [self.box.tick() for _ in range(3)]
+        open(os.path.join(self.box.mm, 'down'), 'w').close()
+        outs.append(self.box.tick())                        # ModemManager down: no count
+        os.unlink(os.path.join(self.box.mm, 'down'))
+        outs += [self.box.tick() for _ in range(4)]         # first sample back has no mm_ok before it
+        self.assertEqual([i for i, o in enumerate(outs) if '3-1.3:modem_missing' in o], [])
+        outs.append(self.box.tick())
+        self.assertIn('3-1.3:modem_missing', outs[-1])
+
+    def test_modem_missing_waits_for_boot_probing(self):
+        self.box.set_list(0)
+        uptime = os.path.join(self.box.proc, 'uptime')
+        outs = []
+        for up in (90, 120, 150, 179, 180, 210, 240, 270):
+            Box.write(uptime, f'{up}.00 100.00')
+            outs.append(self.box.tick())
+        self.assertEqual([i for i, o in enumerate(outs) if '3-1.3:modem_missing' in o], [7])
+
+    def test_no_modem_missing_for_a_modem_in_an_abnormal_usb_mode(self):
+        self.box.tick()
+        self.box.set_list(0)
+        self.box.usb('3-1.3', '0e8d', '7101', devnum='6')
+        outs = [self.box.tick() for _ in range(8)]
+        self.assertIn('3-1.3:abnormal_usb_mode', outs[0])
+        self.assertFalse(any('3-1.3:modem_missing' in o for o in outs))
+
 
 class Rates:
     """main()'s order of work, without the box: plan, write the trigger file,
@@ -568,7 +760,7 @@ class Rates:
         self.files = []
 
     def run(self, t, fired=(), followup_after=None):
-        got = self.mod.plan(self.state, list(fired), t)
+        got, _ = self.mod.plan(self.state, list(fired), t)
         if got:
             self.files.append(t)
             self.state['writes'].append(t)
@@ -629,7 +821,7 @@ class RateTest(unittest.TestCase):
         state = {'last': {}, 'writes': [], 'followups': []}
         plan(state, [('3-1.4', 'data_lost')], 0)
         self.assertEqual(plan(state, [('3-1.4', 'data_lost'), ('3-1.4', 'connect_error')], 30),
-                         [('3-1.4', 'connect_error')])
+                         ([('3-1.4', 'connect_error')], []))
 
     def test_errors_compared_per_bearer_and_apn(self):
         new_errors = load_module().new_errors
@@ -704,6 +896,53 @@ class RedactTest(unittest.TestCase):
         }
         for given, want in cases.items():
             self.assertEqual(r(given), want, given)
+
+    def test_ten_digit_quantities_stay_and_phone_numbers_go(self):
+        r = load_module().redact
+        kept = [
+            # mbimcli on a DW5821e: a 10-digit downlink speed.
+            "\t        Downlink speed: '1200000000 bps'",
+            "\t          Uplink speed: '150000000 bps'",
+            'rate 2500000000 bit/s',
+            'link 1000000000bps',
+            'counter 12345678901 bytes',
+            'rx_bytes=12345678901 tx_packets: 2025550123',
+            '"downlink_speed": 2025550123',
+            'bitrate 4294967296',
+            # NetworkManager stamps each line with epoch seconds and a fraction.
+            '<info>  [1766129334.4562] device (ttyUSB7): state change',
+        ]
+        for text in kept:
+            self.assertEqual(r(text), text, text)
+        redacted = {
+            'own number 5125550123': 'own number <redacted>',
+            'callback 2025550123.': 'callback <redacted>.',
+            'msisdn: 15125550123': 'msisdn: <redacted>',
+            'from +15125550123 bps': 'from <redacted> bps',      # a + always means a number
+            'sim 89012601234567890123F bytes': 'sim <redacted> bytes',
+            'number 310260123456789 then': 'number <redacted> then',
+            'peer 2025550123 at speed 1200000000 bps': 'peer <redacted> at speed 1200000000 bps',
+            'call (202) 555-0123 at 1200000000 bps': 'call <redacted> at 1200000000 bps',
+            'imsi 310260123456789 bytes': 'imsi <redacted> bytes',
+            'phone 2025550123 bps': 'phone <redacted> bps',
+        }
+        for given, want in redacted.items():
+            self.assertEqual(r(given), want, given)
+
+    def test_snapshot_keeps_the_speed_and_masks_the_number(self):
+        box = Box(tempfile.mkdtemp(prefix='modem-capture.'))
+        self.addCleanup(shutil.rmtree, box.root)
+        with open(os.path.join(box.bin, 'mbimcli'), 'a') as fh:
+            fh.write("print(\"          Downlink speed: '1200000000 bps'\")\n"
+                     "print('       Callback number: 5125550123')\n")
+        box.tick()
+        box.dell(reg='searching', state='enabled')
+        box.tick()
+        deep = json.loads(box.read(box.snapshots('trigger')[0]))['modems']['3-1.4']['deep']
+        text = deep['query-packet-service-state']
+        self.assertIn("Downlink speed: '1200000000 bps'", text)
+        self.assertIn('Callback number: <redacted>', text)
+        self.assertNotIn('5125550123', json.dumps(deep))
 
     def test_parse_kv(self):
         kv = load_module().parse_kv(textwrap.dedent('''\

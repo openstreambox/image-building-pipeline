@@ -31,7 +31,9 @@ ceralive-modem-capture.timer runs this script every 30 s. Each run:
 Limits: one snapshot per port and trigger per RATE_PER_KEY_S, and at most
 RATE_GLOBAL_PER_H files in any hour counting follow-ups: files are counted when
 they are written, and a trigger snapshot only goes ahead when it and every
-pending follow-up, its own included, still fit. One file is at most SNAP_BYTES
+pending follow-up, its own included, still fit. A trigger the cap refuses gets
+a `capture refused` journal line instead, naming each port and trigger at most
+once per RATE_PER_KEY_S. One file is at most SNAP_BYTES
 (journal excerpts and older ring samples go first), and at most KEEP_FILES
 files and KEEP_BYTES stay on disk, oldest by sequence number removed first. Cooldowns and
 follow-ups run on the monotonic clock, so a wall-clock jump at NTP sync changes
@@ -39,7 +41,8 @@ nothing. Every command has a timeout and the whole run a RUN_BUDGET_S budget;
 journal reads hold at most JOURNAL_KEEP bytes, and excerpts and query outputs
 are capped in bytes. Identifiers are masked
 before anything is cut or written (IMEI, IMSI, ICCID, phone numbers, cell and
-area ids, public addresses).
+area ids, public addresses); long digit runs that are clearly quantities (a
+speed with its unit, a byte counter, a fractional timestamp) stay.
 
 `touch /data/ceralive/modem-capture.disabled` stops sampling and snapshots.
 """
@@ -212,7 +215,17 @@ def as_list(kv, key):
     return [v] if v else []
 
 
+# Ten or more digits in a row: an IMSI, IMEI, ICCID, or a phone number written
+# without separators (a bare North American 2025550123). Kept when the context
+# shows a quantity instead (QUANTITY_* below, see _mask_digits).
 IMSI_LIKE = re.compile(r'(?<![0-9A-Za-z])\+?\d{10,}[Ff]?(?![0-9A-Za-z])')
+# A unit right after the digits ("Downlink speed: '1200000000 bps'").
+QUANTITY_UNIT = re.compile(r"\s*(?:[kKMG]i?)?(?:bps|bit/s|b/s|bits|bytes|octets|packets|pkts|Hz)\b")
+# A speed, rate or counter label right before them ("rx_bytes=12345678901").
+QUANTITY_LABEL = re.compile(r'(?<![A-Za-z])(?:speed|(?:bit|baud)?rate|bandwidth|throughput|bytes|octets|packets)'
+                            r'[^\w\n]{0,4}$', re.I)
+# An identifier label right before them wins over any unit ("imsi 310260123456789 bytes").
+ID_LABEL = re.compile(r'\b(?:imsi|imei|iccid|eid|msisdn|phone|number|tel)\b[^\w\n]{0,4}$', re.I)
 PHONE = re.compile(r'\+\d[\d ().-]{7,}\d')
 # North American numbers without a country code: (202) 555-0123, 202-555-0123, 202.555.0123.
 PHONE_NANP = re.compile(r'(?<![\w.:/-])(?:\(\d{3}\) ?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w:/-]|\.\w)')
@@ -244,12 +257,27 @@ def _mask_v6(m):
     return ':'.join(groups[:2]).lower() + ':x'
 
 
+def _mask_digits(m):
+    """A long digit run goes unless it is clearly a quantity: a unit follows it,
+    a speed, rate or counter label precedes it, or it has a decimal fraction
+    (NetworkManager's `[1766129334.4562]` timestamps). Identifiers have none of
+    these; a leading + or a trailing F (ICCID filler) always means an identifier,
+    and so does an identifier label right before the digits."""
+    digits, text, end = m.group(0), m.string, m.end()
+    before = text[max(0, m.start() - 40):m.start()]
+    if not digits.startswith('+') and digits[-1].isdigit() and not ID_LABEL.search(before) and (
+            QUANTITY_UNIT.match(text, end) or re.match(r'\.\d', text[end:end + 2])
+            or QUANTITY_LABEL.search(before)):
+        return digits
+    return '<redacted>'
+
+
 def redact(text):
     text = CELL_KEY.sub(r'\1 <redacted>', text)
     text = CELL_WORDS.sub(r'\1\2<redacted>', text)
     text = PHONE.sub('<redacted>', text)
     text = PHONE_NANP.sub('<redacted>', text)
-    text = IMSI_LIKE.sub('<redacted>', text)
+    text = IMSI_LIKE.sub(_mask_digits, text)
     text = IPV4.sub(_mask_v4, text)
     return IPV6.sub(_mask_v6, text)
 
@@ -471,16 +499,35 @@ def room(state, t, files):
 
 
 def plan(state, fired, t):
-    """The triggers that get a snapshot now, or []. A trigger snapshot needs room
-    for itself and its follow-up, so one incident is two files, however many
-    triggers it fired. Any hour then holds at most RATE_GLOBAL_PER_H files,
-    whenever the follow-ups are actually written."""
+    """(taken, refused): the triggers that get a snapshot now, and the cooled
+    triggers the hourly cap turned away. A trigger snapshot needs room for itself
+    and its follow-up, so one incident is two files, however many triggers it
+    fired. Any hour then holds at most RATE_GLOBAL_PER_H files, whenever the
+    follow-ups are actually written."""
     fresh = [f for f in fired if cooled(state, f[0], f[1], t)]
-    if not fresh or not room(state, t, 2):
-        return []
+    if not fresh:
+        return [], []
+    if not room(state, t, 2):
+        return [], fresh
     for port, trig in fired:
         state['last'][f'{port}:{trig}'] = t
-    return fresh
+    return fresh, []
+
+
+def refusal_line(state, refused, t):
+    """The journal line for triggers the hourly cap refused, or None. Each port
+    and trigger is named at most once per RATE_PER_KEY_S, so a flapping modem
+    cannot flood the journal while the cap holds."""
+    logged = state['refused']
+    for key in [k for k, v in logged.items() if not 0 <= t - v < RATE_PER_KEY_S]:
+        del logged[key]
+    new = [k for k in dict.fromkeys(f'{p}:{tr}' for p, tr in refused) if k not in logged]
+    if not new:
+        return None
+    for key in new:
+        logged[key] = t
+    return (f"capture refused, hourly cap of {RATE_GLOBAL_PER_H} files reached "
+            f"({len(state['writes'])} written, {len(state['followups'])} follow-up pending): {' '.join(new)}")
 
 
 def excerpt(argv, since, filt=None):
@@ -627,7 +674,7 @@ def main():
         state, ring = {'boot': cur['boot']}, []      # counters, cooldowns and ring are per boot
     state.pop('recent', None)                          # reservation times of an earlier build
     for k, v in (('unreg', {}), ('missing', {}), ('last', {}), ('writes', []), ('followups', []),
-                 ('tuples', {})):
+                 ('tuples', {}), ('refused', {})):
         state.setdefault(k, v)
     prev = ring[-1] if ring and ring[-1].get('boot') == cur['boot'] else None
     carry_unknown(prev, cur)
@@ -647,7 +694,10 @@ def main():
         del state['tuples'][port]
         print(f'modem {port}: gone from ModemManager', flush=True)
 
-    fired = plan(state, detect(prev, cur, state), mt)
+    fired, refused = plan(state, detect(prev, cur, state), mt)
+    line = refusal_line(state, refused, mt)
+    if line:
+        print(line, flush=True)
     if fired:
         name = snapshot('trigger', fired, cur, ring, prev, t)
         state['writes'].append(mt)
