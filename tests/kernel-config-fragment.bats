@@ -759,9 +759,10 @@ EOF
   local req="$PIPELINE_DIR/manifests/kernel/required-symbols.list"
   local forb="$PIPELINE_DIR/manifests/kernel/forbidden-symbols.list"
   local overlap
-  overlap="$(comm -12 \
-    <(sed -e 's/#.*//' "$req"  | awk 'NF{print $1}' | sed 's/=.*//' | sort -u) \
-    <(sed -e 's/#.*//' "$forb" | awk 'NF{print $1}' | sort -u))"
+  # Byte order: a locale collation ignores '_', and comm then rejects the input.
+  overlap="$(LC_ALL=C comm -12 \
+    <(sed -e 's/#.*//' "$req"  | awk 'NF{print $1}' | sed 's/=.*//' | LC_ALL=C sort -u) \
+    <(sed -e 's/#.*//' "$forb" | awk 'NF{print $1}' | LC_ALL=C sort -u))"
   [ -z "$overlap" ] || { echo "symbol in BOTH manifests: $overlap"; false; }
 }
 

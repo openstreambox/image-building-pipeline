@@ -1914,13 +1914,13 @@ REPRO
   # A duplicate would make "debug == production + exactly this delta" untrue and
   # would silently pull a debug package into the production image.
   local dupes
-  dupes="$(comm -12 <(active_pkgs_of "$(DEV_DELTA_LIST)") \
+  dupes="$(LC_ALL=C comm -12 <(active_pkgs_of "$(DEV_DELTA_LIST)") \
                     <(active_pkgs_of "$PIPELINE_DIR/manifests/packages/shared.list"))"
   [ -z "$dupes" ]
 
   local f
   for f in "$PIPELINE_DIR/manifests/packages"/rk3588.delta.list "$PIPELINE_DIR/manifests/packages"/x86_64.delta.list; do
-    dupes="$(comm -12 <(active_pkgs_of "$(DEV_DELTA_LIST)") <(active_pkgs_of "$f"))"
+    dupes="$(LC_ALL=C comm -12 <(active_pkgs_of "$(DEV_DELTA_LIST)") <(active_pkgs_of "$f"))"
     [ -z "$dupes" ]
   done
 }
@@ -1949,13 +1949,14 @@ REPRO
 
 @test "dev delta: the resolved debug package SET equals production plus exactly the delta" {
   local prod debug
-  prod="$(CERALIVE_DEBUG_IMAGE=0 runtime_pkg_lists | xargs sed -e 's/#.*//' | awk 'NF{print $1}' | sort -u)"
-  debug="$(CERALIVE_DEBUG_IMAGE=1 runtime_pkg_lists | xargs sed -e 's/#.*//' | awk 'NF{print $1}' | sort -u)"
+  # Byte order throughout: comm and the literal expected list assume LC_ALL=C.
+  prod="$(CERALIVE_DEBUG_IMAGE=0 runtime_pkg_lists | xargs sed -e 's/#.*//' | awk 'NF{print $1}' | LC_ALL=C sort -u)"
+  debug="$(CERALIVE_DEBUG_IMAGE=1 runtime_pkg_lists | xargs sed -e 's/#.*//' | awk 'NF{print $1}' | LC_ALL=C sort -u)"
 
   # Nothing may be REMOVED by the debug branch.
-  [ -z "$(comm -23 <(printf '%s\n' "$prod") <(printf '%s\n' "$debug"))" ]
+  [ -z "$(LC_ALL=C comm -23 <(printf '%s\n' "$prod") <(printf '%s\n' "$debug"))" ]
   # What it ADDS is exactly the delta.
-  run diff <(dev_delta_expected) <(comm -13 <(printf '%s\n' "$prod") <(printf '%s\n' "$debug"))
+  run diff <(dev_delta_expected) <(LC_ALL=C comm -13 <(printf '%s\n' "$prod") <(printf '%s\n' "$debug"))
   [ "$status" -eq 0 ]
 }
 
