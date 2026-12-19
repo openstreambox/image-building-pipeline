@@ -445,6 +445,17 @@ class CaptureTest(unittest.TestCase):
         self.box.dell(reg='home', state='connected', bearer_ok=False)
         self.assertIn('3-1.4:data_lost', self.box.tick())
 
+    def test_unreadable_bearer_keeps_its_last_status(self):
+        self.box.tick()
+        os.unlink(os.path.join(self.box.mm, 'b0.kv'))      # still listed, query fails
+        out = self.box.tick()
+        self.assertNotIn('data_lost', out)
+        ring = jload(os.path.join(self.box.run_dir, 'ring.json'))
+        b = ring[-1]['modems']['3-1.4']['bearers'][0]
+        self.assertEqual((b['connected'], b['unread']), (True, True))
+        self.box.dell(reg='home', state='connected', bearer_ok=False)
+        self.assertIn('3-1.4:data_lost', self.box.tick())
+
     def test_bearer_replaced_between_samples_is_a_drop(self):
         self.box.tick()
         self.box.dell(reg='home', state='connected', bearer=3)
@@ -547,22 +558,75 @@ class CaptureTest(unittest.TestCase):
         self.assertIn('streaming=True', self.box.tick())
 
 
+class Rates:
+    """main()'s order of work, without the box: plan, write the trigger file,
+    queue its follow-up, then write every due follow-up as one file."""
+
+    def __init__(self):
+        self.mod = load_module()
+        self.state = {'last': {}, 'writes': [], 'followups': []}
+        self.files = []
+
+    def run(self, t, fired=(), followup_after=None):
+        got = self.mod.plan(self.state, list(fired), t)
+        if got:
+            self.files.append(t)
+            self.state['writes'].append(t)
+            self.state['followups'].append({'due': t + (followup_after or 120), 'fired': got})
+        due = [f for f in self.state['followups'] if f['due'] <= t]
+        self.state['followups'] = [f for f in self.state['followups'] if f['due'] > t]
+        if due:
+            self.files.append(t)
+            self.state['writes'].append(t)
+        return got
+
+    def busiest_hour(self):
+        return max(sum(1 for x in self.files if s <= x < s + 3600) for s in self.files)
+
+
 class RateTest(unittest.TestCase):
     def test_per_key_window_and_hourly_file_budget(self):
-        plan = load_module().plan
-        state = {'last': {}, 'recent': []}
+        r = Rates()
         three = [('3-1.4', 'registration_lost'), ('3-1.4', 'data_lost'), ('*', 'all_unregistered')]
-        self.assertEqual(plan(state, three, 0), three)
-        self.assertEqual(len(state['recent']), 2)            # one file plus its follow-up
-        self.assertEqual(plan(state, [('3-1.4', 'data_lost')], 599), [])
-        self.assertEqual(plan(state, [('3-1.4', 'data_lost')], 600), [('3-1.4', 'data_lost')])
-        got = [bool(plan(state, [(f'3-1.{i}', 'usb_gone')], 700 + i)) for i in range(4)]
+        self.assertEqual(r.run(0, three), three)
+        self.assertEqual(len(r.state['followups']), 1)       # one file plus its follow-up
+        r.run(120)
+        self.assertEqual(r.run(599, [('3-1.4', 'data_lost')]), [])
+        self.assertEqual(r.run(600, [('3-1.4', 'data_lost')]), [('3-1.4', 'data_lost')])
+        got = [bool(r.run(700 + i, [(f'3-1.{i}', 'usb_gone')])) for i in range(4)]
         self.assertEqual(got, [True, True, False, False])
-        self.assertTrue(plan(state, [('3-1.9', 'usb_gone')], 3601))   # the first incident aged out
+        for t in (720, 820, 821):                            # each follow-up on its own run
+            r.run(t)
+        self.assertEqual(len(r.files), 8)
+        self.assertFalse(r.run(3601, [('3-1.9', 'usb_gone')]))   # 120 and 600 to 900 still count
+        self.assertTrue(r.run(3721, [('3-1.9', 'usb_gone')]))    # the first incident aged out
+
+    def test_late_followups_count_when_written(self):
+        # A follow-up written late must still count in the hour after it: a
+        # trigger at 0 whose follow-up comes at 240, then incidents from 3600.
+        r = Rates()
+        r.run(0, [('3-1.4', 'data_lost')], followup_after=240)
+        r.run(240)
+        for i, t in enumerate((3600, 3630, 3660, 3690)):
+            r.run(t, [(f'3-1.{i}', 'usb_gone')])
+        for t in range(3700, 4000, 30):
+            r.run(t)
+        self.assertLessEqual(r.busiest_hour(), 8)
+        self.assertEqual(len(r.files), 8)
+
+    def test_hourly_cap_holds_under_random_incidents(self):
+        import random
+        rnd = random.Random(4404)
+        for _ in range(50):
+            r = Rates()
+            for t in range(0, 4 * 3600, 30):
+                fired = [(f'3-1.{rnd.randrange(4)}', 'usb_gone')] if rnd.random() < 0.3 else []
+                r.run(t, fired, followup_after=rnd.choice((120, 150, 240, 600)))
+            self.assertLessEqual(r.busiest_hour(), 8)
 
     def test_a_cooled_trigger_among_hot_ones_still_snapshots_alone(self):
         plan = load_module().plan
-        state = {'last': {}, 'recent': []}
+        state = {'last': {}, 'writes': [], 'followups': []}
         plan(state, [('3-1.4', 'data_lost')], 0)
         self.assertEqual(plan(state, [('3-1.4', 'data_lost'), ('3-1.4', 'connect_error')], 30),
                          [('3-1.4', 'connect_error')])
@@ -579,6 +643,37 @@ class RateTest(unittest.TestCase):
         rc, out = mod.run(['true'])
         self.assertEqual(rc, 124)
         self.assertIn('budget', out)
+
+    def test_journal_read_holds_only_the_tail(self):
+        mod = load_module()
+        rc, out = mod.run_tail([sys.executable, '-c', 'print("a" * 3000000); print("b" * 50); print("end")'],
+                               10, 4096)
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(out.encode('utf-8')), 4096)
+        self.assertEqual(out, 'b' * 50 + '\nend\n')
+
+    def test_journal_read_stops_at_its_timeout(self):
+        mod = load_module()
+        rc, out = mod.run_tail([sys.executable, '-c', 'import time; print("x", flush=True); time.sleep(30)'],
+                               1, 4096)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, 'x\n')
+
+    def test_a_snapshot_stays_under_its_size_cap(self):
+        mod = load_module()
+        mod.SNAP_BYTES = 4096
+        noise = os.urandom(8192).hex()
+        snap = {'kind': 'trigger', 'triggers': ['3-1.4:data_lost'], 't': 1, 'modems': {},
+                'ring': [{'n': i} for i in range(120)], 'journal': {'kernel': noise}}
+        data = mod.packed(snap)
+        self.assertLessEqual(len(data), 4096)
+        got = json.loads(gzip.decompress(data))
+        self.assertEqual((got['journal'], len(got['ring']), got['trimmed']), ({}, 6, 'over the size cap'))
+        snap['modems'] = {'3-1.4': {'deep': {'signal': noise}}}
+        got = json.loads(gzip.decompress(mod.packed(snap)))
+        self.assertEqual(set(got), {'kind', 'triggers', 't', 'trimmed'})
+        small = dict(snap, modems={}, journal={'kernel': 'usb 3-1.4: reset'})
+        self.assertNotIn('trimmed', json.loads(gzip.decompress(mod.packed(small))))
 
     def test_tail_bytes_counts_utf8_bytes(self):
         tail = load_module().tail_bytes
@@ -599,6 +694,8 @@ class RedactTest(unittest.TestCase):
             'peer 203.0.113.12.': 'peer 203.0.x.x.',
             'TAC=0x4567 Cell ID=0x7654321': 'TAC= <redacted>',
             'call (202) 555-0123 or 202-555-0199': 'call <redacted> or <redacted>',
+            'call (202) 555-0123.': 'call <redacted>.',
+            'number 202.555.0123, then': 'number <redacted>, then',
             'serving cell id changed to 0x1a2b3c': 'serving cell id changed to <redacted>',
             'usb 3-1.4: new high-speed USB device number 4 using xhci-hcd': 'usb 3-1.4: new high-speed USB device number 4 using xhci-hcd',
             'fw 11.617.05.00.00 rev 1.024.0123': 'fw 11.617.05.00.00 rev 1.024.0123',

@@ -29,12 +29,15 @@ ceralive-modem-capture.timer runs this script every 30 s. Each run:
      follow-up snapshot is written FOLLOWUP_S later.
 
 Limits: one snapshot per port and trigger per RATE_PER_KEY_S, and at most
-RATE_GLOBAL_PER_H files per hour counting follow-ups (a trigger snapshot only
-goes ahead when its follow-up also fits). At most KEEP_FILES files and
-KEEP_BYTES on disk, oldest by sequence number removed first. Cooldowns and
+RATE_GLOBAL_PER_H files in any hour counting follow-ups: files are counted when
+they are written, and a trigger snapshot only goes ahead when it and every
+pending follow-up, its own included, still fit. One file is at most SNAP_BYTES
+(journal excerpts and older ring samples go first), and at most KEEP_FILES
+files and KEEP_BYTES stay on disk, oldest by sequence number removed first. Cooldowns and
 follow-ups run on the monotonic clock, so a wall-clock jump at NTP sync changes
 nothing. Every command has a timeout and the whole run a RUN_BUDGET_S budget;
-journal excerpts and query outputs are capped in bytes. Identifiers are masked
+journal reads hold at most JOURNAL_KEEP bytes, and excerpts and query outputs
+are capped in bytes. Identifiers are masked
 before anything is cut or written (IMEI, IMSI, ICCID, phone numbers, cell and
 area ids, public addresses).
 
@@ -46,6 +49,7 @@ import gzip
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -66,10 +70,12 @@ RATE_GLOBAL_PER_H = 8       # files per hour, follow-ups included
 FOLLOWUP_S = 120
 KEEP_FILES = 30
 KEEP_BYTES = 4 * 1024 * 1024
+SNAP_BYTES = KEEP_BYTES // 4   # one compressed snapshot
 EXCERPT_BYTES = 64 * 1024   # per journal excerpt, after masking
 QUERY_BYTES = 4096          # per deep query output, after masking
 EXCERPT_S = 15 * 60
 JOURNAL_LINES = 2000
+JOURNAL_KEEP = 1024 * 1024  # raw journal bytes held while reading, newest kept
 CMD_TIMEOUT_S = 5
 JOURNAL_TIMEOUT_S = 6
 RUN_BUDGET_S = 30           # the unit's TimeoutStartSec is 45
@@ -122,6 +128,44 @@ def run(argv, timeout=CMD_TIMEOUT_S):
         return 127, f'{argv[0]}: {exc.__class__.__name__}'
 
 
+def run_tail(argv, timeout, keep):
+    """Like run(), but holds only the last `keep` bytes of output while reading,
+    so a journal with huge entries cannot fill the unit's memory."""
+    left = DEADLINE - time.monotonic()
+    if left < 1:
+        return 124, f'{argv[0]}: skipped, run time budget spent'
+    end = time.monotonic() + min(timeout, left)
+    try:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        return 127, f'{argv[0]}: {exc.__class__.__name__}'
+    buf, cut = bytearray(), False
+    with p:
+        try:
+            while True:
+                wait = end - time.monotonic()
+                if wait <= 0:
+                    break
+                ready, _, _ = select.select([p.stdout], [], [], wait)
+                if not ready:
+                    continue
+                chunk = os.read(p.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > keep:
+                    del buf[:len(buf) - keep]
+                    cut = True
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+    if cut:
+        nl = buf.find(b'\n')
+        del buf[:nl + 1 if nl >= 0 else 0]
+    return p.returncode, buf.decode('utf-8', errors='replace')
+
+
 def tail_bytes(text, limit):
     """The last `limit` UTF-8 bytes of text, starting at a line boundary when one is near."""
     raw = text.encode('utf-8')
@@ -171,7 +215,7 @@ def as_list(kv, key):
 IMSI_LIKE = re.compile(r'(?<![0-9A-Za-z])\+?\d{10,}[Ff]?(?![0-9A-Za-z])')
 PHONE = re.compile(r'\+\d[\d ().-]{7,}\d')
 # North American numbers without a country code: (202) 555-0123, 202-555-0123, 202.555.0123.
-PHONE_NANP = re.compile(r'(?<![\w.:/-])(?:\(\d{3}\) ?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w.:/-])')
+PHONE_NANP = re.compile(r'(?<![\w.:/-])(?:\(\d{3}\) ?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w:/-]|\.\w)')
 # Everything after the FIRST identifier label on a line goes, so a later label
 # (TAC=... Cell ID=...) cannot leave an earlier value behind.
 CELL_KEY = re.compile(r'^(.*?\b(imei|imsi|iccid|equipment-identifier|own-numbers|msisdn|'
@@ -282,6 +326,10 @@ def sample_modem(dbus_path):
     for bpath in as_list(kv, 'modem.generic.bearers'):
         brc, bout = run(['mmcli', '-b', bpath, '-K'])
         if brc:
+            # Still listed but unreadable (timeout, budget, a race): its status is
+            # unknown, not down. main() carries the last known status forward.
+            bearers.append({'path': bpath.rsplit('/', 1)[-1], 'connected': None,
+                            'apn': None, 'error': None, 'error_message': None})
             continue
         b = parse_kv(bout)
         bearers.append({
@@ -331,6 +379,19 @@ def tuple_of(m):
     b = m['bearers']
     return [m['state'], m['reg'], m['ps'], any(x['connected'] for x in b),
             next((x['error'] for x in b if x['error']), None), m['tech'], m['operator']]
+
+
+def carry_unknown(prev, cur):
+    """A bearer whose status could not be read keeps its status from the last
+    sample, so a skipped query neither fires data_lost nor hides a later drop."""
+    pmods = (prev or {}).get('modems', {})
+    for port, m in cur['modems'].items():
+        known = {x.get('path'): x for x in pmods.get(port, {}).get('bearers', [])}
+        for x in m['bearers']:
+            if x['connected'] is None:
+                old = known.get(x['path'], {})
+                x.update(connected=bool(old.get('connected')), apn=old.get('apn'),
+                         error=old.get('error'), error_message=old.get('error_message'), unread=True)
 
 
 def new_errors(before, after):
@@ -403,26 +464,28 @@ def cooled(state, port, trig, t):
 
 
 def room(state, t, files):
-    """True when `files` more snapshots fit in the hourly budget (each file counts once)."""
-    state['recent'] = [x for x in state['recent'] if t - x < 3600]
-    return len(state['recent']) + files <= RATE_GLOBAL_PER_H
+    """True when `files` more snapshots fit: files written in the last hour, plus
+    one for each follow-up still pending (written later, so counted now), plus these."""
+    state['writes'] = [x for x in state['writes'] if t - x < 3600]
+    return len(state['writes']) + len(state['followups']) + files <= RATE_GLOBAL_PER_H
 
 
 def plan(state, fired, t):
-    """The triggers that get a snapshot now, or []. A trigger snapshot reserves its
-    follow-up, so one incident is two files, however many triggers it fired."""
+    """The triggers that get a snapshot now, or []. A trigger snapshot needs room
+    for itself and its follow-up, so one incident is two files, however many
+    triggers it fired. Any hour then holds at most RATE_GLOBAL_PER_H files,
+    whenever the follow-ups are actually written."""
     fresh = [f for f in fired if cooled(state, f[0], f[1], t)]
     if not fresh or not room(state, t, 2):
         return []
     for port, trig in fired:
         state['last'][f'{port}:{trig}'] = t
-    state['recent'] += [t, t]
     return fresh
 
 
 def excerpt(argv, since, filt=None):
-    rc, out = run(argv + [f'--since=@{int(since)}', '--no-pager', '-o', 'short-iso-precise',
-                          '-n', str(JOURNAL_LINES)], timeout=JOURNAL_TIMEOUT_S)
+    rc, out = run_tail(argv + [f'--since=@{int(since)}', '--no-pager', '-o', 'short-iso-precise',
+                               '-n', str(JOURNAL_LINES)], JOURNAL_TIMEOUT_S, JOURNAL_KEEP)
     lines = [ln for ln in out.splitlines() if not filt or filt.search(ln)]
     return tail_bytes(redact('\n'.join(lines)), EXCERPT_BYTES)
 
@@ -483,11 +546,25 @@ def snapshot(kind, fired, cur, ring, prev, t):
     name = (f"{next_seq():06d}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(t))}"
             f"-{kind}-{fired[0][1]}.json.gz")
     tmp = os.path.join(LOG_DIR, f'.{name}.tmp')
-    with gzip.open(tmp, 'wt', encoding='utf-8') as fh:
-        json.dump(redact_obj(snap), fh, separators=(',', ':'))
+    with open(tmp, 'wb') as fh:
+        fh.write(packed(snap))
     os.replace(tmp, os.path.join(LOG_DIR, name))
     prune()
     return name
+
+
+def packed(snap):
+    """The compressed snapshot, at most SNAP_BYTES: journal excerpts and older ring
+    samples go first, and what is still too big leaves only the trigger record."""
+    def gz(obj):
+        return gzip.compress(json.dumps(redact_obj(obj), separators=(',', ':')).encode('utf-8'))
+    data = gz(snap)
+    if len(data) > SNAP_BYTES:
+        snap = dict(snap, journal={}, ring=snap['ring'][-6:], trimmed='over the size cap')
+        data = gz(snap)
+    if len(data) > SNAP_BYTES:
+        data = gz({k: snap[k] for k in ('kind', 'triggers', 't')} | {'trimmed': 'over the size cap'})
+    return data
 
 
 SNAP_NAME = re.compile(r'^(\d{6})-.*\.json\.gz$')
@@ -510,7 +587,8 @@ def next_seq():
 
 def prune():
     """Drop leftovers of an interrupted write, then the oldest files over the caps.
-    The newest file always stays, so the sequence keeps counting."""
+    The newest file always stays, so the sequence keeps counting; packed() keeps
+    it under SNAP_BYTES, so it alone never holds the directory over the caps."""
     for tmp in glob.glob(os.path.join(LOG_DIR, '.*.tmp')):
         try:
             os.unlink(tmp)
@@ -547,10 +625,12 @@ def main():
     cur = take_sample()
     if state.get('boot') != cur['boot']:
         state, ring = {'boot': cur['boot']}, []      # counters, cooldowns and ring are per boot
-    for k, v in (('unreg', {}), ('missing', {}), ('last', {}), ('recent', []), ('followups', []),
+    state.pop('recent', None)                          # reservation times of an earlier build
+    for k, v in (('unreg', {}), ('missing', {}), ('last', {}), ('writes', []), ('followups', []),
                  ('tuples', {})):
         state.setdefault(k, v)
     prev = ring[-1] if ring and ring[-1].get('boot') == cur['boot'] else None
+    carry_unknown(prev, cur)
     ring = (ring + [redact_obj(cur)])[-RING_SAMPLES:]
     t, mt = cur['t'], cur['mono']
 
@@ -570,6 +650,7 @@ def main():
     fired = plan(state, detect(prev, cur, state), mt)
     if fired:
         name = snapshot('trigger', fired, cur, ring, prev, t)
+        state['writes'].append(mt)
         print(f"capture {name}: {' '.join(f'{p}:{tr}' for p, tr in fired)}", flush=True)
         state['followups'].append({'due': mt + FOLLOWUP_S, 'fired': fired})
     # Every follow-up that is due goes into one file; its slot was reserved with the trigger.
@@ -578,6 +659,7 @@ def main():
     if due:
         merged = list(dict.fromkeys(tuple(x) for f in due for x in f['fired']))
         name = snapshot('followup', merged, cur, ring, prev, t)
+        state['writes'].append(mt)
         print(f'capture {name}: follow-up', flush=True)
     # Saved last: a run cut short leaves the previous sample in place, so the
     # next run sees the same transition again instead of losing it.
