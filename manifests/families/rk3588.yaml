@@ -327,8 +327,14 @@ variants:
       # that drops the frames still queued in hardware for a station mac80211
       # removes or de-authorizes, and key removal after a station interface has
       # left its AP takes the same drop. Every other flush keeps the stock wait.
+      # 0062 routes the RK806 power-key long-press interrupt, which mainline
+      # declares but never passes to the power-key cell, and rk805-pwrkey reports
+      # it as a momentary KEY_VENDOR. KEY_POWER and the PMIC's PWRON_KEY setting
+      # (power-off after 6 s) are unchanged; logind ignores KEY_VENDOR.
+      # The pin below is the local fork commit e2b50641, two commits on top of
+      # e2393cb5 (17+osb1). A fresh clone reaches it only once it is pushed.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: e2393cb5c755c5ddd223e2a496a38e036c94f63d
+      patches_commit: e2b50641c71188af3713acc040cbb3ad7a86e82b
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -341,7 +347,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 42-member series applied and the resolved
+      # pinned commit, with this exact 43-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -375,7 +381,8 @@ variants:
       # CERALIVE revision 9). 17+osb1 is the first build of revision 17, on the
       # series rebased onto CERALIVE #35; its pin is
       # manifests/kernel/pins/7.2.0-ceralive17+osb1.json.
-      package_version: 7.2.0-ceralive17+osb1
+      # 17+osb2 is 17+osb1 with 0062, the RK806 power-key long-press report.
+      package_version: 7.2.0-ceralive17+osb2
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -434,6 +441,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive17+osb1+test1
+      package_version: 7.2.0-ceralive17+osb2+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip
