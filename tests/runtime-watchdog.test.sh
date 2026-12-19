@@ -19,6 +19,9 @@
 #     (the failure in the field was a reboot that never finished).
 # Both values must be in a range the RK3588 DesignWare watchdog can hold
 # (dw_wdt max timeout is well above 30 s, and systemd clamps to it).
+# The writer that installs it must run in the runtime image, and both boot
+# scripts must pass watchdog.open_timeout, which bounds how long the kernel
+# feeds a bootloader-armed watchdog before PID 1 takes it over.
 #
 # This suite fails until that drop-in exists. It reads the source tree only.
 #
@@ -116,5 +119,51 @@ for f in "${CANDIDATES[@]}"; do
     ok "RebootWatchdogSec is ${rb}s"
   else
     bad "RebootWatchdogSec in ${f} must be set and not 0/off, got '$(setting_of "${ROOT}/${f}" RebootWatchdogSec)'"
+  fi
+done
+
+echo " installer: setup_hardware_watchdog"
+# Run the real writer against a scratch directory and check the runtime image
+# calls it, so the drop-in cannot sit in the tree unused.
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "${SCRATCH}"; finish; exit $?' EXIT
+if (
+  # shellcheck source=mkosi/customize/postinst.d/services.sh
+  source "${ROOT}/mkosi/customize/postinst.d/services.sh"
+  CERALIVE_RUNTIME_SRC="${ROOT}/mkosi/runtime" CERALIVE_SYSTEM_CONF_DIR="${SCRATCH}/system.conf.d" \
+    setup_hardware_watchdog
+) 2>/dev/null; then
+  installed="${SCRATCH}/system.conf.d/60-ceralive-hardware-watchdog.conf"
+  if [[ -f "${installed}" && "$(stat -c %a "${installed}")" == 644 ]] \
+    && cmp -s "${installed}" "${ROOT}/mkosi/runtime/60-ceralive-hardware-watchdog.conf"; then
+    ok "setup_hardware_watchdog installs the drop-in 0644 into system.conf.d"
+  else
+    bad "setup_hardware_watchdog did not install an identical 0644 drop-in"
+  fi
+else
+  bad "setup_hardware_watchdog failed against the source tree"
+fi
+if (cd "${ROOT}/mkosi/customize/postinst.d" \
+      && CERALIVE_RUNTIME_SRC="${SCRATCH}/missing" bash -c 'source ./services.sh; setup_hardware_watchdog' >/dev/null 2>&1); then
+  bad "setup_hardware_watchdog succeeded without its source file"
+else
+  ok "setup_hardware_watchdog fails closed when the drop-in source is missing"
+fi
+if grep -Eq '^[[:space:]]*setup_hardware_watchdog([[:space:]]|$)' "${ROOT}/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"; then
+  ok "the runtime image postinst calls setup_hardware_watchdog"
+else
+  bad "mkosi.images/runtime/mkosi.postinst.chroot never calls setup_hardware_watchdog"
+fi
+
+echo " kernel command line: watchdog.open_timeout"
+# A watchdog the bootloader armed is fed by the kernel until userspace opens it.
+# open_timeout bounds that, so a boot that never reaches PID 1 still resets.
+for script in boot.scr.cmd recovery.scr.cmd; do
+  line="$(grep -E '^[[:space:]]*setenv bootargs "root=' "${ROOT}/mkosi/platform/boot/${script}")"
+  if [[ "${line}" =~ [[:space:]]watchdog\.open_timeout=([0-9]+)[[:space:]\"] ]] \
+    && (( BASH_REMATCH[1] >= 30 && BASH_REMATCH[1] <= 300 )); then
+    ok "${script} passes watchdog.open_timeout=${BASH_REMATCH[1]} (30–300 s)"
+  else
+    bad "${script} base bootargs lack watchdog.open_timeout=<30–300>: ${line:-<no setenv bootargs line>}"
   fi
 done
