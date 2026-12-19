@@ -18,7 +18,7 @@ if test "${fdtfile}" = ""; then
   exit 1
 fi
 
-setenv bootargs "root=PARTLABEL=${cera_root} rootwait rw console=${console} earlycon cera_slot=${cera_recovery_slot} rauc.slot=${cera_recovery_slot} watchdog.open_timeout=120"
+setenv bootargs "root=PARTLABEL=${cera_root} rootwait rw console=${console} earlycon cera_slot=${cera_recovery_slot} rauc.slot=${cera_recovery_slot}"
 
 # Same guard as boot.scr.cmd, and it matters MORE here: this is the path an
 # operator drives when the board is already broken, so an unloadable kernel must

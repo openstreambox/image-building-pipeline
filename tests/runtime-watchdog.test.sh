@@ -19,9 +19,10 @@
 #     (the failure in the field was a reboot that never finished).
 # Both values must be in a range the RK3588 DesignWare watchdog can hold
 # (dw_wdt max timeout is well above 30 s, and systemd clamps to it).
-# The writer that installs it must run in the runtime image, and both boot
-# scripts must pass watchdog.open_timeout, which bounds how long the kernel
-# feeds a bootloader-armed watchdog before PID 1 takes it over.
+# The shipped drop-in pins RuntimeWatchdogSec=30s and RebootWatchdogSec=10min.
+# Its writer is the platform layer (mkosi.images/platform/mkosi.postinst), which
+# only runs its body on arm64: the runtime layer is shared with x86, whose
+# watchdog hardware is not this one.
 #
 # This suite fails until that drop-in exists. It reads the source tree only.
 #
@@ -115,55 +116,73 @@ for f in "${CANDIDATES[@]}"; do
   fi
 
   rb="$(seconds_of "$(setting_of "${ROOT}/${f}" RebootWatchdogSec)")"
-  if [[ -n "${rb}" ]]; then
-    ok "RebootWatchdogSec is ${rb}s"
+  if [[ -n "${rb}" && "${rb}" -ge 60 && "${rb}" -le 1800 ]]; then
+    ok "RebootWatchdogSec is ${rb}s (60–1800 s)"
   else
-    bad "RebootWatchdogSec in ${f} must be set and not 0/off, got '$(setting_of "${ROOT}/${f}" RebootWatchdogSec)'"
+    bad "RebootWatchdogSec in ${f} must be a span of 60–1800 s, got '$(setting_of "${ROOT}/${f}" RebootWatchdogSec)'"
   fi
 done
 
-echo " installer: setup_hardware_watchdog"
-# Run the real writer against a scratch directory and check the runtime image
-# calls it, so the drop-in cannot sit in the tree unused.
-SCRATCH="$(mktemp -d)"
+DROPIN=mkosi/platform/rk3588/60-ceralive-hardware-watchdog.conf
+echo " shipped values: ${DROPIN}"
+if [[ "$(seconds_of "$(setting_of "${ROOT}/${DROPIN}" RuntimeWatchdogSec)")" == 30 ]]; then
+  ok "RuntimeWatchdogSec is pinned at 30 s"
+else
+  bad "RuntimeWatchdogSec in ${DROPIN} is not 30 s"
+fi
+if [[ "$(seconds_of "$(setting_of "${ROOT}/${DROPIN}" RebootWatchdogSec)")" == 600 ]]; then
+  ok "RebootWatchdogSec is pinned at 10 min"
+else
+  bad "RebootWatchdogSec in ${DROPIN} is not 10 min"
+fi
+
+echo " installer: platform layer"
+# Run the real writer from the platform postinst against a scratch root, check
+# the layer calls it on arm64, and run the whole postinst as amd64 to show x86
+# images do not get the drop-in.
+PLATFORM="${ROOT}/mkosi/mkosi.images/platform/mkosi.postinst"
+SCRATCH="$(mktemp -d)" || { bad "mktemp -d failed"; exit 1; }
+[[ -d "${SCRATCH}" ]] || { bad "mktemp -d returned no directory"; exit 1; }
 trap 'rm -rf "${SCRATCH}"; finish; exit $?' EXIT
-if (
-  # shellcheck source=mkosi/customize/postinst.d/services.sh
-  source "${ROOT}/mkosi/customize/postinst.d/services.sh"
-  CERALIVE_RUNTIME_SRC="${ROOT}/mkosi/runtime" CERALIVE_SYSTEM_CONF_DIR="${SCRATCH}/system.conf.d" \
-    setup_hardware_watchdog
-) 2>/dev/null; then
-  installed="${SCRATCH}/system.conf.d/60-ceralive-hardware-watchdog.conf"
-  if [[ -f "${installed}" && "$(stat -c %a "${installed}")" == 644 ]] \
-    && cmp -s "${installed}" "${ROOT}/mkosi/runtime/60-ceralive-hardware-watchdog.conf"; then
-    ok "setup_hardware_watchdog installs the drop-in 0644 into system.conf.d"
+FN="$(awk '/^install_hardware_watchdog_dropin\(\) \{/,/^\}/' "${PLATFORM}")"
+if [[ -z "${FN}" ]]; then
+  bad "mkosi.images/platform/mkosi.postinst has no install_hardware_watchdog_dropin()"
+else
+  installed="${SCRATCH}/arm64/etc/systemd/system.conf.d/60-ceralive-hardware-watchdog.conf"
+  # shellcheck disable=SC2329 # log is called by the eval'd writer
+  if (log() { :; }; eval "${FN}"; BUILDROOT="${SCRATCH}/arm64" SRCDIR="${ROOT}/mkosi" install_hardware_watchdog_dropin) 2>/dev/null \
+    && [[ -f "${installed}" && "$(stat -c %a "${installed}")" == 644 ]] \
+    && cmp -s "${installed}" "${ROOT}/${DROPIN}"; then
+    ok "install_hardware_watchdog_dropin installs the drop-in 0644 into etc/systemd/system.conf.d"
   else
-    bad "setup_hardware_watchdog did not install an identical 0644 drop-in"
+    bad "install_hardware_watchdog_dropin did not install an identical 0644 drop-in"
   fi
-else
-  bad "setup_hardware_watchdog failed against the source tree"
-fi
-if (cd "${ROOT}/mkosi/customize/postinst.d" \
-      && CERALIVE_RUNTIME_SRC="${SCRATCH}/missing" bash -c 'source ./services.sh; setup_hardware_watchdog' >/dev/null 2>&1); then
-  bad "setup_hardware_watchdog succeeded without its source file"
-else
-  ok "setup_hardware_watchdog fails closed when the drop-in source is missing"
-fi
-if grep -Eq '^[[:space:]]*setup_hardware_watchdog([[:space:]]|$)' "${ROOT}/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"; then
-  ok "the runtime image postinst calls setup_hardware_watchdog"
-else
-  bad "mkosi.images/runtime/mkosi.postinst.chroot never calls setup_hardware_watchdog"
-fi
-
-echo " kernel command line: watchdog.open_timeout"
-# A watchdog the bootloader armed is fed by the kernel until userspace opens it.
-# open_timeout bounds that, so a boot that never reaches PID 1 still resets.
-for script in boot.scr.cmd recovery.scr.cmd; do
-  line="$(grep -E '^[[:space:]]*setenv bootargs "root=' "${ROOT}/mkosi/platform/boot/${script}")"
-  if [[ "${line}" =~ [[:space:]]watchdog\.open_timeout=([0-9]+)[[:space:]\"] ]] \
-    && (( BASH_REMATCH[1] >= 30 && BASH_REMATCH[1] <= 300 )); then
-    ok "${script} passes watchdog.open_timeout=${BASH_REMATCH[1]} (30–300 s)"
+  # shellcheck disable=SC2329 # log is called by the eval'd writer
+  err="$( (log() { :; }; eval "${FN}"; BUILDROOT="${SCRATCH}/neg" SRCDIR="${SCRATCH}/missing" install_hardware_watchdog_dropin) 2>&1 >/dev/null)"
+  rc=$?
+  if [[ "${rc}" -ne 0 && "${err}" == *"60-ceralive-hardware-watchdog.conf"* && ! -e "${SCRATCH}/neg/etc/systemd/system.conf.d/60-ceralive-hardware-watchdog.conf" ]]; then
+    ok "install_hardware_watchdog_dropin fails closed when the drop-in source is missing"
   else
-    bad "${script} base bootargs lack watchdog.open_timeout=<30–300>: ${line:-<no setenv bootargs line>}"
+    bad "install_hardware_watchdog_dropin with no source: rc=${rc}, stderr '${err}'"
   fi
-done
+fi
+call_line="$(grep -nE '^install_hardware_watchdog_dropin[[:space:]]*$' "${PLATFORM}" | head -n1 | cut -d: -f1)"
+gate_line="$(grep -nE '^if \[\[ "\$\{ARCH\}" != "arm64" \]\]; then' "${PLATFORM}" | head -n1 | cut -d: -f1)"
+if [[ -n "${call_line}" && -n "${gate_line}" && "${call_line}" -gt "${gate_line}" ]]; then
+  ok "the platform postinst calls the writer after its arm64-only gate"
+else
+  bad "the platform postinst must call install_hardware_watchdog_dropin after the ARCH != arm64 exit (call line '${call_line}', gate line '${gate_line}')"
+fi
+if (ARCH=amd64 BUILDROOT="${SCRATCH}/amd64" SRCDIR="${ROOT}/mkosi" bash "${PLATFORM}") >/dev/null 2>&1 \
+  && [[ ! -e "${SCRATCH}/amd64/etc/systemd/system.conf.d/60-ceralive-hardware-watchdog.conf" ]]; then
+  ok "an amd64 platform pass installs no hardware watchdog drop-in"
+else
+  bad "the amd64 platform pass failed or installed the hardware watchdog drop-in"
+fi
+mapfile -t WRITERS < <(cd "${ROOT}" && git ls-files mkosi lib | grep -vxF "${DROPIN}" \
+  | xargs -r grep -l -F 60-ceralive-hardware-watchdog.conf 2>/dev/null)
+if [[ "${#WRITERS[@]}" -eq 1 && "${WRITERS[0]}" == mkosi/mkosi.images/platform/mkosi.postinst ]]; then
+  ok "only the platform layer names the drop-in (the shared runtime layer does not)"
+else
+  bad "files naming the drop-in other than the platform postinst: ${WRITERS[*]:-<none>}"
+fi

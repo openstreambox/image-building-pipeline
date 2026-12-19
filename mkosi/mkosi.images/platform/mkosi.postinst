@@ -99,6 +99,20 @@ install_chroot_service_policy() {
 }
 install_chroot_service_policy
 
+# PID 1 arms the SoC hardware watchdog (dw_wdt on RK3588), so a hung kernel or
+# PID 1 resets the board instead of leaving it dark until someone power-cycles
+# it. This is SoC policy and lives here, not in the runtime layer, which x86
+# shares. Manager settings go in system.conf.d so the stock system.conf stays
+# untouched.
+install_hardware_watchdog_dropin() {
+  local root="${BUILDROOT:?}" src="${SRCDIR:?}"
+  local name=60-ceralive-hardware-watchdog.conf
+  install -D -m 0644 "${src}/platform/rk3588/${name}" "${root}/etc/systemd/system.conf.d/${name}" \
+    || { log "FATAL: could not install the hardware watchdog drop-in ${name}"; exit 1; }
+  log "hardware watchdog drop-in installed: /etc/systemd/system.conf.d/${name}"
+}
+install_hardware_watchdog_dropin
+
 install_kernel_boot_staging() {
   local root="${BUILDROOT:?}" src="${SRCDIR:?}" release="${KERNEL_SOURCE_KERNEL_RELEASE:?}"
   local template="${KERNEL_SOURCE_DTB_DEB_DIR:?}" suffix
