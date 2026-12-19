@@ -356,9 +356,9 @@ the physical-device reconnect path is not qualified. The CeraUI PR pinning this
 sender in its own CI is separate. No image was built or flashed, and APT serving,
 installation and hardware were not checked for this combined pin change.
 
-## Modem lending service: moblink-lend (2026-12-17)
+## Modem lending service: moblink-lend (2026-12-17, updated 2026-12-19)
 
-On arm64 the image now carries `moblink-lend` `1.1.0+git202612170157.c5e6aec2`. It lends
+On arm64 the image now carries `moblink-lend` `1.1.0+git202612191202.e9b92089`. It lends
 chosen modems as extra connections to a Moblink stream that runs on another device.
 CeraUI writes its settings and shows its state. amd64 does not get the package.
 
@@ -369,7 +369,7 @@ marker exists a small shell loop looks once a second whether it is the device's 
 or only traffic passed on for others. Only the own stream pauses lending.
 
 - **Source:** [openstreambox/moblink-rust-relay#11](https://github.com/openstreambox/moblink-rust-relay/pull/11)
-  at `c5e6aec2912cfce5d0a25e83334b8df95b4db313`. The binary is built with
+  at `e9b9208941a60e9e03dace5973d5d1f6d49b8c4d`. The binary is built with
   `cargo build --locked --release --target aarch64-unknown-linux-musl --bin moblink-lend`,
   stripped, and packed by `packaging/lend/build-deb.sh`, which takes the version and all
   timestamps from the commit.
@@ -382,13 +382,19 @@ or only traffic passed on for others. Only the own stream pauses lending.
   pause lending while the device sends its own stream, a sysusers entry for the service's
   own user, the license and an example settings file. It depends only on `systemd` and
   `passwd`. The maintainer scripts call `systemctl` only on a running system.
-- **Tested:** this package on a ROCK 5B+ running an earlier image: installed, lending a 5G
-  modem to a test stream, paused and resumed by the marker, and purged. An earlier build of
-  the same service lent the modem to two streams at once. No image was built with it yet.
+- **Changes since the first pin (`c5e6aec2`):** settings that could not be read and were put
+  aside are never overwritten, and the service chooses again after them. The status file now
+  says at once when a modem starts carrying a stream, so CeraUI no longer misses a short
+  takeover. The rename that puts settings aside calls the kernel directly, because musl has no
+  wrapper for it.
+- **Tested:** the first pin's package on a ROCK 5B+ running an earlier image: installed,
+  lending a 5G modem to a test stream, paused and resumed by the marker, and purged. An
+  earlier build of the same service lent the modem to two streams at once. No image was built
+  with it yet.
 
 | Package (arm64) | sha256 |
 |---|---|
-| `moblink-lend_1.1.0+git202612170157.c5e6aec2_arm64.deb` | `448f39393c90a9e8ae2bfe3866fae52169492fa6ae811f78248c80d0c91cb6bc` |
+| `moblink-lend_1.1.0+git202612191202.e9b92089_arm64.deb` | `a32eca5f2068790d846c8a0634cf1e6204485a7a7ba5a45b3e0bf840cc6baa10` |
 
 ## Reviewed Debian rebuilds: NetworkManager and wpa_supplicant +ceralive.1 (2026-12-14)
 
