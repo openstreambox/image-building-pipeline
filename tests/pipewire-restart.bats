@@ -103,9 +103,11 @@ mgr_up() {
   MGR_RT="$BATS_TEST_TMPDIR/rt"
   # The manager's control socket is $MGR_RT/systemd/private, and a Unix socket
   # path has 107 usable bytes. A deep TMPDIR would only show up as a timeout.
-  local sock="$MGR_RT/systemd/private"
-  [ "${#sock}" -le 107 ] \
-    || skip "socket path too long (${#sock} > 107 bytes): set a shorter TMPDIR"
+  # Count bytes, not characters: LC_ALL=C makes ${#} count bytes in a UTF-8 path.
+  local sock="$MGR_RT/systemd/private" sock_bytes
+  sock_bytes=$(LC_ALL=C; printf '%s' "${#sock}")
+  [ "$sock_bytes" -le 107 ] \
+    || skip "socket path too long ($sock_bytes > 107 bytes): set a shorter TMPDIR"
   MGR_UNITS="$BATS_TEST_TMPDIR/units"
   mkdir -p "$MGR_RT" "$MGR_UNITS"
   chmod 0700 "$MGR_RT"
