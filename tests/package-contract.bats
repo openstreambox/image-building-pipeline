@@ -865,6 +865,8 @@ PY
 
   [ "$(get_pin cerastream)" = "v${expected_engine_version}" ]
   for arch in amd64 arm64; do
+    # arm64 carries the downstream rebuild of the same release.
+    [ "$arch" != arm64 ] || expected_engine_version="2026.9.8+osb4"
     engine_version="$(ARCH="$arch" bash -c 'source "$1" >/dev/null; first_party_pinned_version cerastream' _ "$FETCH_DEBS")"
     [ "$engine_version" = "$expected_engine_version" ]
   done
