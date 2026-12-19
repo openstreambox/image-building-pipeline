@@ -93,7 +93,7 @@ kernel_legacy_backfill() {
     rock-5b-plus/2026.10.100|orange-pi-5-plus/2026.10.100|rock-5b-plus/2026.10.96|orange-pi-5-plus/2026.10.97) ;;
     *) die "legacy kernel backfill covers only the named pre-sidecar releases" ;;
   esac
-  [[ "${expect_kernel_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*$ &&
+  [[ "${expect_kernel_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*(\+osb[1-9][0-9]*)?$ &&
      "${expect_deb_sha256}" =~ ^[0-9a-f]{64}$ ]] \
     || die "backfill-kernel requires --expect-kernel-version and --expect-deb-sha256"
   local prefix have_json=0 have_sig=0

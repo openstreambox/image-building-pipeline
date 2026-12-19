@@ -13,9 +13,9 @@ setup() {
   for variant in edge edge-test; do
     run bash "$PIPELINE_DIR/lib/resolve.sh" rock-5b-plus --variant "$variant"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"KERNEL_SOURCE_PATCHES_COMMIT='2e321ba8e5f8e0c281296ae866da73d71e590039'"* ]]
+    [[ "$output" == *"KERNEL_SOURCE_PATCHES_COMMIT='e2393cb5c755c5ddd223e2a496a38e036c94f63d'"* ]]
     [[ "$output" == *"KERNEL_SOURCE_PATCHES_GIT_URL='https://github.com/openstreambox/rk3588-kernel-patches.git'"* ]]
-    [[ "$output" == *"KERNEL_SOURCE_PACKAGE_VERSION='7.2.0-ceralive17"* ]]
+    [[ "$output" == *"KERNEL_SOURCE_PACKAGE_VERSION='7.2.0-ceralive17+osb1'"* ]]
     [[ "$output" == *"MODEM_PORTS_SLOTS_INTERNAL_4G='platform-fc800000.usb-usb-0:1.4'"* ]]
   done
 }

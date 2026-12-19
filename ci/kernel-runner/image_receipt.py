@@ -122,7 +122,7 @@ def released_evidence(file: BinaryIO, identity: Identity, trust: dict, parent: P
                 return ReleaseEvidence((package, version, arch), deb["sha256"], validity, KIND, status)
             package, version, arch = (kernel[field] for field in ("package", "version", "arch"))
             if (type(package) is not str or type(version) is not str or arch != "arm64"
-                    or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*", version)
+                    or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*(?:\+osb[1-9][0-9]*)?", version)
                     or package != f"linux-image-{version.split('-ceralive')[0]}-ceralive-rk3588"
                     or type(kernel["validated_boards"]) is not list
                     or identity.board not in kernel["validated_boards"]):

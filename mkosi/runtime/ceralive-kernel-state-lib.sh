@@ -82,7 +82,7 @@ kernel_load_state() {
   fi
   kernel_uuid_valid "${KERNEL_ATTEMPT}" || return 1
   [[ "${KERNEL_PACKAGE}" =~ ^linux-image-[0-9]+[.][0-9]+[.][0-9]+-ceralive-rk3588$ &&
-     "${KERNEL_VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[0-9]+$ &&
+     "${KERNEL_VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[0-9]+([+]osb[1-9][0-9]*)?$ &&
      "${KERNEL_SHA}" =~ ^[a-f0-9]{64}$ &&
      "${KERNEL_TARGET}" =~ ^[AB]$ && "${KERNEL_BOOTED}" =~ ^[AB]$ &&
      "${KERNEL_TARGET}" != "${KERNEL_BOOTED}" ]] || return 1
@@ -185,7 +185,7 @@ kernel_reconcile_terminal() {
       [[ "${remainder}" =~ ^\[,*\]$ ]] || return 1
       while IFS= read -r item; do
         [[ "$(kernel_json_string "${item}" package)" =~ ^linux-image-[0-9]+[.][0-9]+[.][0-9]+-ceralive-rk3588$ &&
-           "$(kernel_json_string "${item}" version)" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[0-9]+$ &&
+           "$(kernel_json_string "${item}" version)" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[0-9]+([+]osb[1-9][0-9]*)?$ &&
            "$(kernel_json_string "${item}" deb_sha256)" =~ ^[a-f0-9]{64}$ ]] || return 1
         if [[ "$(kernel_json_string "${item}" package)" == "${KERNEL_PACKAGE}" &&
               "$(kernel_json_string "${item}" version)" == "${KERNEL_VERSION}" &&

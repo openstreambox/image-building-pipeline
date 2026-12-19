@@ -60,6 +60,16 @@ KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive9 gate --published --version 7.2.0-cerali
 ok 'Debian ceralive10 sorts above ceralive9'
 KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive10 refuse 'Debian ceralive9 sorts below ceralive10' \
   'bump package_version' --published --version 7.2.0-ceralive9
+KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive16 gate --published --version 7.2.0-ceralive17+osb1
+ok 'Debian ceralive17+osb1 sorts above ceralive16'
+KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive17+osb1 refuse 'Debian ceralive17 sorts below ceralive17+osb1' \
+  'bump package_version' --published --version 7.2.0-ceralive17
+KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive17+osb2 refuse 'Debian ceralive17+osb1 sorts below ceralive17+osb2' \
+  'bump package_version' --published --version 7.2.0-ceralive17+osb1
+KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive17+osb9 gate --published --version 7.2.0-ceralive17+osb10
+ok 'Debian ceralive17+osb10 sorts above ceralive17+osb9'
+KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive17+osb2 gate --published --version 7.2.0-ceralive18
+ok 'Debian ceralive18 sorts above ceralive17+osb2'
 
 printf '{"schema":1,"board":"rock-5b-plus","os_version":"2026.10.1","kernel":{"package":"linux-image-7.2.0-ceralive-rk3588","version":"7.2.0-ceralive9","deb_sha256":"%064d"}}\n' 0 >"${WORK}/os/kernel.json"
 floor="$(KERNEL_TEST_TAGS=kernel/v7.2.0-ceralive3 gate --floor --os-releases "${WORK}/os")"
@@ -73,7 +83,7 @@ KERNEL_TEST_TAGS=kernel/vbad refuse 'malformed published kernel tag fails closed
   'invalid kernel version' --floor
 GIT_MASTER=1 git -C "${repo}" tag kernel/bad
 refuse 'malformed local kernel tag fails closed' 'malformed kernel tag' --candidate
-for invalid in 7.2.0-ceralive0 7.2.0-ceralive2+test1 7.2-ceralive2 bad; do
+for invalid in 7.2.0-ceralive0 7.2.0-ceralive2+test1 7.2.0-ceralive2+osb0 7.2.0-ceralive2+osb1+test1 7.2-ceralive2 bad; do
   refuse "malformed candidate version ${invalid}" 'invalid kernel version' --published --version "${invalid}"
 done
 if grep -Eq -- '--pattern [^ ]*\.deb' "${WORK}/gh.log"; then bad 'release byte download was attempted'

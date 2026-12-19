@@ -12,7 +12,7 @@ import shutil
 import subprocess
 from typing import Final, TypedDict
 
-VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*")
+VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*(?:\+osb[1-9][0-9]*)?")
 PACKAGE: Final = re.compile(r"linux-image-[0-9]+\.[0-9]+\.[0-9]+-ceralive-rk3588")
 SHA256: Final = re.compile(r"[0-9a-f]{64}")
 REPOSITORY: Final = "CERALIVE/image-building-pipeline"

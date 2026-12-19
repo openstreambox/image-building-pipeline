@@ -454,7 +454,7 @@ PY
 }
 case "$mode" in
   kernel-floor)
-    [[ "$kernel_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*$ &&
+    [[ "$kernel_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*(\+osb[1-9][0-9]*)?$ &&
        -n "$os_releases" && ! -e "$os_releases" ]] || die 'kernel-floor requires a version and new output directory'
     kernel_floor_check "$kernel_version" "$os_releases"
     ;;

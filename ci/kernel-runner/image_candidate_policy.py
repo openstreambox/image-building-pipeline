@@ -11,7 +11,7 @@ METADATA: Final = ("kernel-artifact.json", "resolved.config", "built-modules.txt
 PROOF: Final = ("candidate.json", "publish-authorization.inputs.json", "BUNDLE.SHA256SUMS")
 BOARDS: Final = ("orange-pi-5-plus", "rock-5b-plus")
 SHA: Final = re.compile(r"[0-9a-f]{64}")
-VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*")
+VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-ceralive[1-9][0-9]*(?:\+osb[1-9][0-9]*)?")
 INPUT_LIMIT: Final = 32 * 1024**3
 
 

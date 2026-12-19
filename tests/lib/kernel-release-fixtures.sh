@@ -23,7 +23,7 @@ kernel_test_version() {
   python3 - "$1/manifests/families/rk3588.yaml" "$2" <<'PY'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
-text, count = re.subn(r"(?m)^(\s+package_version:\s*)7\.2\.0-ceralive[0-9]+$",
+text, count = re.subn(r"(?m)^(\s+package_version:\s*)7\.2\.0-ceralive[0-9]+(?:\+osb[0-9]+)?$",
                       lambda m: m[1] + sys.argv[2], p.read_text())
 assert count == 1
 p.write_text(text)

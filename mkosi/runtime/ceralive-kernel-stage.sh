@@ -244,7 +244,7 @@ recover_staging() {
   DEB_SHA="$(kernel_json_field "${STATE}" deb_sha256)"
   kernel_uuid_valid "${ATTEMPT}" || die interrupted_state_invalid
   [[ "${PACKAGE}" =~ ^linux-image-[0-9]+[.][0-9]+[.][0-9]+-ceralive-rk3588$ &&
-     "${VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[0-9]+$ && "${DEB_SHA}" =~ ^[0-9a-f]{64}$ ]] \
+     "${VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[0-9]+([+]osb[1-9][0-9]*)?$ && "${DEB_SHA}" =~ ^[0-9a-f]{64}$ ]] \
     || die interrupted_state_invalid
   load_state_timestamps || { log interrupted_timestamps_invalid; die kernel_identity_mismatch; }
   TRANSACTION=1
@@ -300,7 +300,7 @@ stage_main() {
   [[ "${PACKAGE}" =~ ^linux-image-[0-9]+[.][0-9]+[.][0-9]+-ceralive-rk3588$ &&
      "${DEB_SHA}" =~ ^[0-9a-f]{64}$ ]] || die invalid_arguments
   RELEASE="${PACKAGE#linux-image-}"
-  [[ "${VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[1-9][0-9]*$ &&
+  [[ "${VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+-ceralive[1-9][0-9]*([+]osb[1-9][0-9]*)?$ &&
      "${VERSION%-ceralive*}" == "${RELEASE%-ceralive-rk3588}" ]] || die invalid_version
   local board_regex dtb size count listing available total free block_size required
   board_regex="$(kernel_json_field "${BOARD_BOOT}" kernel_package_regex)"

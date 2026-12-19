@@ -392,8 +392,8 @@ provenance = data['provenance']
 # The module metadata is the archive of CERALIVE revision 9, the newest build with
 # the hardware exclusions. Revision 17 adds the OSB patches and drivers to it;
 # recapture the archive from that build once it exists.
-assert sys.argv[6] == '7.2.0-ceralive17'
-assert sys.argv[4] == '2e321ba8e5f8e0c281296ae866da73d71e590039'
+assert sys.argv[6] == '7.2.0-ceralive17+osb1'
+assert sys.argv[4] == 'e2393cb5c755c5ddd223e2a496a38e036c94f63d'
 assert [provenance[key] for key in ('kernel_source_commit', 'patches_commit', 'kernel_release', 'kernel_package_version')] == [sys.argv[3], 'bc7e44fa35d3eded23567dd48e65f6dc799f4b34', sys.argv[5], '7.2.0-ceralive9']
 assert not [path for path, _, _ in data['modules']
             if any(fnmatch.fnmatchcase(path, pattern) for pattern in sys.argv[8].split())]
