@@ -81,8 +81,9 @@ or a terminal prompt.
    keeps that one descriptor, and nothing in the broker opens the lock file again,
    because closing any descriptor on that file would drop the lock. It doesn't
    take dpkg while an update holds the update lock, so it never wedges an update
-   between its apt phases. An update lock that can't be opened is waited on as
-   `update lock (<error>)`, like a holder, and dpkg isn't taken without it. A
+   between its apt phases. An update lock that can't be opened or taken for any
+   reason other than another holder is waited on as `update lock (<error>)`,
+   like a holder, and dpkg isn't taken without it. A
    dpkg lock that can't be opened or taken for any reason other than another
    holder is waited on as `package-install (dpkg lock: <error>)`, like dpkg.
 3. It waits, for a bounded time (below), until no RAUC install runs and no
@@ -115,7 +116,9 @@ or a terminal prompt.
    records `submitting` first; if that can't be written, nothing is sent. Before
    the bound it tries again each second; at the bound such a request fails
    (`not submitted: the submission could not be recorded after waiting …`) and
-   its fence and locks go, so it never reaches logind unrecorded.
+   its fence and locks go, so it never reaches logind unrecorded. The bound
+   counts from the admission whether or not writers remain, so writes that end
+   at 899 s on a full `/run` don't make the request retry forever.
    Then it calls logind directly with `dbus-send`: `PowerOffWithFlags` or
    `RebootWithFlags` with `SD_LOGIND_SKIP_INHIBITORS`. There is no `systemctl` and
    no fallback to a direct target start. The D-Bus error name decides: a typed
@@ -149,6 +152,14 @@ agree:
   so updates aren't held. A failure that stays unrecordable (say `/run` is
   full) is repaired by freeing the space; a broker restarted meanwhile finds
   `submitting` and reports `uncertain` without resubmitting.
+- A request that fails at its bound while its record still says `waiting` first
+  creates an empty file, `/run/ceralive-power/failed.<id>`; an empty file still
+  fits on a full `/run`. A restarted broker that finds `admitted`, `waiting` or
+  `stuck` together with that file records the failure instead of resuming, so a
+  request whose clients were told `FAILED` never reaches logind later. The file
+  goes once the failure is recorded. If even that file can't be created, clients
+  are told so: `FAILED … (not recorded yet; until it is, a broker restart would
+  resume the request)`.
 - A finished request (`failed`, `submitted`) is kept for 24 hours of boot time
   (`CLOCK_BOOTTIME`, with the boot id; a wall-clock correction doesn't age it);
   anything else is never dropped. A reader that tracks an id, like CeraUI, reads
@@ -367,8 +378,23 @@ a wait goes ahead only after 2 hours (`PACKAGE_BOUND_S`, 7200 s), the window the
 power targets' backstop gives every package install. A dpkg lock that can't be
 opened or taken (a read-only `/var`, a lock error other than another holder)
 counts the same, since whether dpkg runs is unknown. An update lock that can't
-be opened keeps the 15-minute bound: every unit that takes it is ordered before
-the drain, which waits for it.
+be opened or taken keeps the 15-minute bound: every unit that takes it is
+ordered before the drain, which waits for it.
+
+While the broker is held up before dpkg's lock (its fence can't be written, or
+the update lock is held or can't be taken), it doesn't take dpkg's lock, but it
+still looks for a holder: it finds the lock file's device and inode in the
+kernel's lock table (`/proc/locks`) and reads each holder's cgroup. A holder
+outside the update units (the same names and patterns as the writer units) adds
+`package-install (dpkg, <unit>)` to the wait and gives the request the 2-hour
+bound; apt run by an update unit keeps the 15-minute one, since the drain waits
+for it. A lock file that exists but can't be examined, or a lock table that
+can't be read, counts as a holder outside the update units.
+
+A request that goes ahead after 2 hours says what the shutdown does next: such
+a package install is stopped with its session or unit when the shutdown starts,
+and the shutdown still waits for the update units' writes. Only the 15-minute
+text mentions the drain's 10-minute stall rule and the 2 h forced action.
 
 Why 15 minutes: it is the mark the broker already reported (`stuck`) and the
 one CeraUI names ("Still waiting for the running update after 15 minutes"), and
@@ -446,11 +472,17 @@ stops its unit.
   unchanged (sent at once, or when its write ends before the bound, with no
   wall). Lock errors run on it too: an update lock that can't be opened sent at
   the bound without dpkg taken and without letting go of CeraUI's OS-stage lease
-  (`StageLease`), and dpkg held outside the update units, a dpkg lock that can't
-  be opened and one that can't be taken each still waiting at 900 s and sent at
-  7200 s. A `submitting` record that can't be written at the bound fails the
-  request with its locks released, a refusal is recorded when the broker fence
-  can't be removed, and the broker's default clock is `CLOCK_BOOTTIME`.
+  (`StageLease`), an update lock whose `flock` fails sent at the bound without
+  leaking a descriptor, and dpkg held outside the update units, a dpkg lock that
+  can't be opened and one that can't be taken each still waiting at 900 s and
+  sent at 7200 s (with the package-bound text). dpkg held outside the update
+  units behind a held update lock or an unwritable fence also waits 7200 s;
+  held by an update unit it keeps 900 s. A `submitting` record that can't be
+  written at the bound fails the request with its locks released, also when
+  the writes end at 899 s; a failure told before a broker restart is recorded,
+  not submitted, after it; a failure that can't even be marked tells clients a
+  restart would resume it; a refusal is recorded when the broker fence can't be
+  removed; and the broker's default clock is `CLOCK_BOOTTIME`.
 - `CERALIVE_POWER_TEST_CONTAINER=<name> tests/real-power-admission.sh [--shutdown]`
   runs against real systemd 257, logind, polkit, OpenSSH and RAUC in a disposable
   container. It covers every origin, the raw `-i` refusal, a missing logind or

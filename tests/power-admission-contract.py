@@ -764,6 +764,65 @@ class AdmissionBound(Draining):
         record = self.persisted(request_id)
         self.assertEqual((record['state'], record['went_ahead'], record['waited']),
                          ('submitted', 'package-install (dpkg)', broker.PACKAGE_BOUND_S))
+        # The shutdown stops such an install with its session: no 2 h promise.
+        for text in (record['detail'], self.walls()[-1]):
+            self.assertIn('stopped with its session or unit when the shutdown starts', text)
+            self.assertNotIn('2 hours', text)
+
+    def hold_update_lock(self):
+        holder = os.open(self.paths['update.lock'], os.O_RDWR)  # an update that never lets go
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+
+    def test_dpkg_outside_the_update_units_is_seen_behind_a_held_update_lock(self):
+        self.hold_update_lock()
+        self.hold_dpkg_elsewhere()
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.pump(lambda: False, rounds=5)
+        self.clock[0] += self.BOUND + 60
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [], 'a login-session dpkg hidden behind the update lock')
+        self.assertIn('package-install (dpkg, ', self.persisted(request_id)['detail'])
+        self.assertNotIn('dpkg', self.broker.locks)
+        self.clock[0] += broker.PACKAGE_BOUND_S - self.BOUND - 60
+        self.assertTrue(self.pump(lambda: self.system.submissions()))
+
+    def test_dpkg_outside_the_update_units_is_seen_behind_an_unwritable_fence(self):
+        self.hold_dpkg_elsewhere()
+        with patch.object(broker, 'put_fence', lambda owner, content: (_ for _ in ()).throw(OSError(errno.EROFS, 'Read-only file system'))):
+            self.admit('ceralive-button.service')
+            self.pump(lambda: False, rounds=5)
+            self.clock[0] += self.BOUND + 60
+            self.pump(lambda: False, rounds=5)
+            self.assertEqual(self.system.submissions(), [], 'a login-session dpkg hidden behind the fence error')
+            self.clock[0] += broker.PACKAGE_BOUND_S - self.BOUND - 60
+            self.assertTrue(self.pump(lambda: self.system.submissions()))
+
+    def test_an_update_units_own_dpkg_keeps_the_bound(self):
+        self.hold_update_lock()
+        self.hold_dpkg_elsewhere()
+        with patch.object(broker, 'holder_unit', lambda pid, proc=None: 'ceralive-support-deb-ab12.service'):
+            conn, got = self.admit('ceralive.service', b'REBOOT\n')
+            request_id = self.broker.committed['id']
+            self.wait_until_just_before_the_bound()
+            self.assert_went_ahead(request_id, 'update lock', 'org.freedesktop.login1.Manager.RebootWithFlags', conn, got)
+
+    def test_an_update_lock_that_cannot_be_taken_goes_ahead_at_the_bound(self):
+        real = fcntl.flock
+        def flock(fd, op):
+            if isinstance(fd, int) and op & fcntl.LOCK_NB and os.path.samestat(os.fstat(fd), os.stat(self.paths['update.lock'])):
+                raise OSError(errno.ENOLCK, 'No locks available')
+            return real(fd, op)
+        with patch.object(broker.fcntl, 'flock', flock):
+            self.admit('ceralive.service', b'REBOOT\n')
+            request_id = self.broker.committed['id']
+            self.wait_until_just_before_the_bound()
+            fds = len(os.listdir('/proc/self/fd'))
+            self.pump(lambda: False, rounds=20)
+            self.assertEqual(len(os.listdir('/proc/self/fd')), fds, 'a descriptor leaked per retry')
+            self.assertIn('update lock (No locks available)', self.persisted(request_id)['detail'])
+            self.assert_went_ahead(request_id, 'update lock', 'org.freedesktop.login1.Manager.RebootWithFlags')
 
     def test_a_dpkg_lock_that_cannot_be_opened_waits_the_package_bound(self):
         unopenable = self.scratch_dir()  # a directory: opening it for writing fails with EISDIR
@@ -835,6 +894,63 @@ class AdmissionBound(Draining):
         record = self.persisted(request_id)
         self.assertEqual(record['state'], 'failed')
         self.assertEqual(self.system.submissions(), [])
+
+    def full_run(self):
+        """/run is full: no file with data can be written, an empty one can."""
+        def replace(*args):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return patch.object(broker.os, 'replace', replace)
+
+    def test_writes_ending_just_before_the_bound_still_end_at_the_bound_when_unrecordable(self):
+        self.system.installing = True
+        conn, got = self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        with self.full_run():
+            self.system.installing = False  # the writer ends at 899 s
+            self.pump(lambda: False, rounds=5)
+            self.assertEqual(self.broker.committed['stage'], 'drain', 'given up before the bound')
+            self.clock[0] += 1
+            lines = list(got)
+            self.assertTrue(self.pump(lambda: lines.extend(self.lines(conn)) or
+                                      any(l.startswith('FAILED') for l in lines)), 'waited past the bound')
+            self.assertEqual(self.broker.locks, {})
+        self.assertEqual(self.system.submissions(), [])
+        self.assertTrue(self.pump(lambda: self.broker.committed is None))
+        self.assertEqual(self.persisted(request_id)['state'], 'failed')
+
+    def test_a_failure_told_before_a_restart_is_never_submitted(self):
+        self.system.installing = True
+        conn, got = self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        with self.full_run():
+            self.clock[0] += 1
+            lines = list(got)
+            self.assertTrue(self.pump(lambda: lines.extend(self.lines(conn)) or
+                                      any(l.startswith('FAILED') for l in lines)))
+            self.assertEqual(self.persisted(request_id)['state'], 'waiting', 'the record still says waiting')
+            self.assertTrue(os.path.exists(broker.failure_mark(request_id)))
+        self.system.installing = False
+        self.broker.release()
+        self.broker = self.new_broker()  # restarted after the space came back
+        self.assertTrue(self.pump(lambda: self.broker.committed is None))
+        self.assertEqual(self.persisted(request_id)['state'], 'failed')
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [], 'a failure already told was submitted after a restart')
+        self.assertFalse(os.path.exists(broker.failure_mark(request_id)))
+
+    def test_an_unmarkable_failure_says_a_restart_would_resume_it(self):
+        self.system.installing = True
+        conn, got = self.admit('ceralive-button.service')
+        self.wait_until_just_before_the_bound()
+        gone = os.path.join(self.scratch_dir(), 'gone')
+        with self.full_run(), patch.object(broker, 'failure_mark', lambda request_id: os.path.join(gone, request_id)):
+            self.clock[0] += 1
+            lines = list(got)
+            self.assertTrue(self.pump(lambda: lines.extend(self.lines(conn)) or
+                                      any(l.startswith('FAILED') for l in lines)))
+        self.assertTrue(any('a broker restart would resume the request' in l for l in lines), lines)
 
     def test_a_refusal_is_recorded_when_the_fence_cannot_be_removed(self):
         fences = os.path.join(self.scratch_dir(), 'fence.d')

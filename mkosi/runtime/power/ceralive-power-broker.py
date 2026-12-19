@@ -51,6 +51,7 @@ and the drain write it themselves (StageLease), so neither waits on it forever.
 """
 import errno
 import fcntl
+import fnmatch
 import grp
 import json
 import math
@@ -98,6 +99,8 @@ ACTIVATION_LOCK = os.environ.get('CERALIVE_ACTIVATION_LOCK', '/run/lock/ceralive
 RAUC_SYSTEM_CONF = '/etc/rauc/system.conf'
 RAUC_DEFAULT_MOUNT_PREFIX = '/mnt/rauc'
 PROC_ROOT = '/proc'
+# The kernel's lock table and the processes it names (dpkg's lock holders).
+LOCK_PROC = '/proc'
 SYSTEM_MOUNT_NS = '/proc/1/ns/mnt'
 OPERATOR_GROUP = 'ceralive-power'
 BUTTON_UNIT = 'ceralive-button.service'
@@ -358,6 +361,52 @@ def executing_writer_units(runner=run):
     return busy
 
 
+def holder_unit(pid, proc=None):
+    """The systemd unit or scope whose cgroup holds this process, or None."""
+    try:
+        with open(os.path.join(proc or LOCK_PROC, str(pid), 'cgroup')) as source:
+            for line in source:
+                if line.startswith('0::'):
+                    return line.strip().rsplit('/', 1)[-1] or None
+    except OSError:
+        pass
+    return None
+
+
+def dpkg_held_outside_writer_units(proc=None):
+    """dpkg's frontend lock held by a process that no writer unit runs (dpkg in
+    a login session, boot-time dpkg recovery), read from the kernel's lock table
+    without opening the lock file. Such a holder isn't ordered before the
+    shutdown drain. An item per holder; an unreadable table is one item too."""
+    try:
+        lock = os.stat(DPKG_LOCK)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        return [f'package-install (dpkg lock: {error.strerror or error})']
+    key = f'{os.major(lock.st_dev):02x}:{os.minor(lock.st_dev):02x}:{lock.st_ino}'
+    try:
+        with open(os.path.join(proc or LOCK_PROC, 'locks')) as source:
+            table = source.read().splitlines()
+    except OSError as error:
+        return [f'package-install (lock table: {error.strerror or error})']
+    outside = []
+    for line in table:
+        fields = line.split()
+        if len(fields) < 6 or fields[1] == '->' or key not in fields:
+            continue  # another file, or a process waiting for the lock
+        pid = fields[fields.index(key) - 1]
+        if pid == str(os.getpid()):
+            continue
+        unit = holder_unit(pid, proc) if pid.isdigit() else None
+        if unit and any(fnmatch.fnmatchcase(unit, name) for name in WRITER_UNITS + WRITER_UNIT_PATTERNS):
+            continue  # an update unit's own apt: ordered before the drain
+        item = f'package-install (dpkg, {unit or "pid " + pid})'
+        if item not in outside:
+            outside.append(item)
+    return outside
+
+
 def dpkg_lock_holder(path=None):
     """PID holding dpkg's frontend lock (fcntl), else None. It opens and closes
     the lock file, which drops any fcntl lock this process holds on it: only a
@@ -462,6 +511,13 @@ def read_fence(owner):
         return None
     except OSError:
         return 'unknown'
+
+
+def failure_mark(request_id):
+    """An empty file that records a failure the record can't hold yet (a full
+    /run): it needs no data block, and a restarted broker reads it before
+    resuming the request, so a failure already told is never submitted."""
+    return os.path.join(os.path.dirname(STATE_FILE), f'failed.{request_id}')
 
 
 def drop_fence(owner):
@@ -1018,6 +1074,16 @@ class Request:
         self.closed = False
 
 
+def shutdown_outcome(bound):
+    """What the shutdown does with the writers a request went ahead past."""
+    if bound == PACKAGE_BOUND_S:
+        return ('a package install outside the update units (a login session, boot-time recovery) is stopped '
+                'with its session or unit when the shutdown starts; the shutdown still waits for the update '
+                'units\' writes')
+    return ('the shutdown still waits for running writes (an OS install or slot sync with no progress for 10 '
+            'minutes is stopped, a package install only by the forced action 2 hours after the shutdown starts)')
+
+
 class Committer(threading.Thread):
     """Fences, waits for writers and submits one committed action. Runs apart
     from the socket and terminal I/O, so slow probes never delay admission."""
@@ -1045,6 +1111,10 @@ class Committer(threading.Thread):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
+            return False
+        except OSError as error:
+            os.close(fd)
+            self.update_lock_error = f'update lock ({error.strerror or error})'
             return False
         self.locks['update'] = fd
         return True
@@ -1120,10 +1190,17 @@ class Committer(threading.Thread):
                     if broker.committed is c:
                         c['stage'] = 'drain'
         bound = ADMISSION_BOUND_S
-        if waiting:
-            pass  # no locks are taken before the fence is in place
-        elif not self.take_update() and (self.update_lock_error or not self.update_lock_freed()):
+        upstream = bool(waiting)  # no locks are taken before the fence is in place
+        if not upstream and not self.take_update() and (self.update_lock_error or not self.update_lock_freed()):
             waiting.append(self.update_lock_error or self.update_lock_holder)
+            upstream = True
+        if upstream:
+            # dpkg's lock isn't the broker's yet, so it is only looked at: a
+            # package install outside the writer units keeps the package bound.
+            outside = dpkg_held_outside_writer_units()
+            if outside:
+                waiting += outside
+                bound = PACKAGE_BOUND_S
         elif not self.take_dpkg():
             waiting.append(self.dpkg_holder)
             bound = PACKAGE_BOUND_S
@@ -1135,8 +1212,8 @@ class Committer(threading.Thread):
         with broker.lock:
             if broker.committed is not c:
                 return False
+            waited = self.clock() - c['since']
             if waiting:
-                waited = self.clock() - c['since']
                 detail = ', '.join(waiting)
                 if waited < bound:
                     if c.get('detail') != detail:
@@ -1146,21 +1223,20 @@ class Committer(threading.Thread):
                 # The bound: go on to logind anyway. The shutdown drain waits
                 # for these writers and cuts only a stalled inactive-slot write.
                 went_ahead = {'went_ahead': detail, 'waited': int(waited),
-                              'detail': f'went ahead after {int(waited)} s waiting for {detail}; the shutdown '
-                                        'still waits for running writes (an OS install or slot sync with no '
-                                        'progress for 10 minutes is stopped, a package install only by the '
-                                        'forced action 2 hours after the shutdown starts)'}
+                              'detail': f'went ahead after {int(waited)} s waiting for {detail}; '
+                                        + shutdown_outcome(bound)}
             # Durable before logind is asked: a restart after the call must find
             # "submitting" (reported uncertain, never resubmitted).
             c['stage'] = 'submitting'
             if not broker.publish('submitting', **went_ahead):
-                if went_ahead:
+                if went_ahead or waited >= ADMISSION_BOUND_S:
                     # Never submitted unrecorded (a restart must find it), and
                     # never waited on past the bound: a definite failure.
                     self.release()
                     drop_fence('broker')
+                    reason = f' for {went_ahead["went_ahead"]}' if went_ahead else ''
                     broker.fail(f'not submitted: the submission could not be recorded after waiting '
-                                f'{went_ahead["waited"]} s for {went_ahead["went_ahead"]}')
+                                f'{int(waited)} s{reason}', mark=True)
                     return True
                 c['stage'] = 'drain'
                 log('could not record the submission; not submitting yet')
@@ -1181,10 +1257,9 @@ class Committer(threading.Thread):
                 drop_fence('broker')
                 broker.fail(detail)
         if went_ahead and outcome == 'submitted':
+            outcome_text = shutdown_outcome(bound)
             wall(self.runner, f'The {c["action"]} request {c["id"]} waited {went_ahead["waited"] // 60} minutes for '
-                 f'{went_ahead["went_ahead"]} and went ahead. The shutdown still waits for running writes: an OS '
-                 'install or slot sync that makes no progress for 10 minutes is stopped, and a package install on '
-                 'the running system only by the forced action 2 hours after the shutdown starts.')
+                 f'{went_ahead["went_ahead"]} and went ahead. {outcome_text[0].upper()}{outcome_text[1:]}.')
         return True
 
     def hold_unknown(self, c):
@@ -1353,7 +1428,12 @@ class Broker:
             else:
                 # Counted from now, and recorded, so the next restart keeps it.
                 self.committed['admitted'] = round(boot_clock(), 3)
-            if state in ('admitted', 'waiting', 'stuck'):
+            if state in ('admitted', 'waiting', 'stuck') and os.path.exists(failure_mark(record['id'])):
+                # Its failure was told before this restart and couldn't be recorded.
+                self.committed['marked'] = True
+                self.fail('not submitted: the submission could not be recorded at its bound '
+                          '(failure recorded after a broker restart)')
+            elif state in ('admitted', 'waiting', 'stuck'):
                 self.committed['stage'] = 'fence'
                 self.publish('waiting', detail='resumed after a broker restart')
             else:
@@ -1404,21 +1484,40 @@ class Broker:
                 '`systemctl reboot`, the power key once the button daemon has stopped, or holding the button until '
                 f'the power cuts{missing}')
 
-    def fail(self, detail):
+    def fail(self, detail, mark=False):
         """A definite failure. The request is let go only once its failure is
         recorded under its id; until then it stays (stage `failing`, retried by
-        the committer) and no newer request can replace it."""
+        the committer) and no newer request can replace it. With `mark`, the
+        failure of a request whose record still says waiting is also marked
+        (failure_mark) before anyone is told."""
         failed = self.committed
         failed['stage'], failed['failure'] = 'failing', detail
+        if mark:
+            try:
+                os.close(os.open(failure_mark(failed['id']), os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600))
+                failed['marked'] = True
+            except OSError as error:
+                failed['marked'] = False
+                log(f'could not mark the failure of {failed["id"]}: {error}')
         if not self.publish('failed', notify=False, detail=detail):
             if not failed.get('told'):
                 # Whoever waits learns the outcome now, not only once it is written.
                 failed['told'] = True
-                self.notify('failed', f'{detail} (not recorded yet; the broker keeps this request until it is)')
+                if failed.get('marked') is False:
+                    # Nothing durable says it failed: a restart would resume it.
+                    self.notify('failed', f'{detail} (not recorded yet; until it is, a broker restart '
+                                          'would resume the request)')
+                else:
+                    self.notify('failed', f'{detail} (not recorded yet; the broker keeps this request until it is)')
                 for request in list(self.waiters):
                     self.outbox.put((request, None))
                 self.poke()
             return False
+        if failed.get('marked'):
+            try:
+                os.unlink(failure_mark(failed['id']))
+            except OSError:
+                pass
         self.committed = None
         self.notify('failed', detail)
         for request in list(self.waiters):
