@@ -793,6 +793,7 @@ setup_power_button() {
   install -D -m 0644 "$src/button.py" /usr/local/lib/ceralive-button/button.py
   install -D -m 0644 "$src/ceralive-button.service" /etc/systemd/system/ceralive-button.service
   install -D -m 0644 "$src/60-ceralive-button.conf" /etc/systemd/logind.conf.d/60-ceralive-button.conf
+  install -D -m 0644 "$src/ceralive-button.tmpfiles.conf" /usr/lib/tmpfiles.d/ceralive-button.conf
   enable_service ceralive-button.service
 }
 

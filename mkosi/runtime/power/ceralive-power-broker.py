@@ -946,7 +946,8 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
                  'It continues when the write finishes. An OS install or slot sync that stops making '
                  'progress is stopped after 10 minutes; a package install on the running system is '
                  f'never stopped early. At the latest 2 hours after the shutdown started the box {forced} '
-                 'by force. Holding the power button for about 10 s cuts power and may damage the update.')
+                 'by force. Holding the power button until the board turns off (about 6 s on ROCK 5B+) '
+                 'cuts power and may damage the update.')
         sleep(1)
 
 

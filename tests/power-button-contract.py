@@ -1,6 +1,7 @@
 """Hardware-free production decoder, gesture and Unix socket contracts."""
 import importlib.util
 import inspect
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -17,10 +18,61 @@ b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
 
 
+def supports(function, name):
+    return name in inspect.signature(function).parameters
+
+
+class Pmic:
+    """Power-key interrupt counters as /proc/interrupts shows them (one CPU)."""
+    def __init__(self, falls=0, rises=0):
+        self.falls, self.rises, self.cpus = falls, rises, ('CPU0',)
+
+    def snapshot(self):
+        return tuple(tuple((cpu, count if i == 0 else 0) for i, cpu in enumerate(self.cpus))
+                     for count in (self.falls, self.rises))
+
+
+def gestures(light, poweroff, edges=None, indicate=None, hold=True):
+    """Gestures whose PMIC counts every edge it is given, unless a test models one.
+
+    hold is the --hold-poweroff switch; the hold tests below turn it on."""
+    kwargs = {}
+    if supports(b.Gestures, 'hold_poweroff'):
+        kwargs['hold_poweroff'] = hold
+    pmic = None
+    if edges is None:
+        pmic = Pmic()
+        edges = pmic.snapshot
+    if supports(b.Gestures, 'edges'):
+        kwargs['edges'] = edges
+    if indicate and supports(b.Gestures, 'indicate'):
+        kwargs['indicate'] = indicate
+    g = b.Gestures(light, poweroff, **kwargs)
+    g.pmic = pmic
+    if pmic:
+        key = g.key
+
+        def counted(value, now, current_time=None):
+            if value == 1:
+                pmic.falls += 1
+            elif value == 0:
+                pmic.rises += 1
+            return key(value, now, current_time)
+        g.key = counted
+    return g
+
+
+def end_request(g, now):
+    if hasattr(g, 'end_request'):
+        g.end_request(now)
+    else:
+        g.drop_request()
+
+
 class Gestures(unittest.TestCase):
     def setUp(self):
         self.lights, self.off, self.replies = [], [], []
-        self.g = b.Gestures(lambda *x: self.lights.append(x), lambda: self.off.append(True))
+        self.g = gestures(lambda *x: self.lights.append(x), lambda: self.off.append(True))
 
     def tap(self, now):
         self.g.key(1, now)
@@ -54,8 +106,8 @@ class Gestures(unittest.TestCase):
         self.assertFalse(self.g.request_confirm(0, 10, self.replies.append))
         self.tap(1)
         self.tap(1.2)
-        self.tap(1.3)
-        self.tap(1.4)
+        self.tap(1.4)  # a valid pair after the request was consumed
+        self.tap(1.6)
         self.assertEqual(self.replies, ['CONFIRMED'])
         self.assertFalse(self.off)
 
@@ -69,10 +121,10 @@ class Gestures(unittest.TestCase):
         self.g.tick(1.1)
         self.tap(1.2)
         self.assertEqual(self.replies, ['TIMEOUT'])
-        self.g.request_confirm(2, 1, self.replies.append)
-        self.g.drop_request()
-        self.tap(2.1)
-        self.tap(2.2)
+        self.g.request_confirm(400, 1, self.replies.append)  # after any cooldown
+        end_request(self.g, 400)
+        self.tap(400.1)
+        self.tap(400.3)
         self.assertEqual(self.replies, ['TIMEOUT'])
 
     def test_holds(self):
@@ -89,36 +141,166 @@ class Gestures(unittest.TestCase):
             self.g.tick(22.999)
             self.assertFalse(self.off)
             self.g.tick(23)
-            self.g.tick(30)
-            self.g.key(0, 31)
+            self.g.tick(26)
+            self.assertFalse(self.off)  # armed, waiting for the release
+            self.g.key(0, 26.5)
             self.assertEqual(self.off, [True])
             self.assertIn(('countdown', 3), self.lights)
+            self.assertIn(('release', 0), self.lights)
             self.assertIn(('cancel', 0), self.lights)
+
+    def test_hold_needs_its_release(self):
+        """A key that never reports its release cannot power the box off."""
+        self.g.key(1, 0)
+        for at in range(1, 100):
+            self.g.tick(at / 10)
+        self.g.tick(10)
+        self.g.tick(3600)
+        self.assertFalse(self.off)
+        self.g.key(0, 3600.1)  # the release of a much later press
+        self.assertFalse(self.off)
+        # A release after the longest hold is refused even before a tick sees it.
+        self.g.key(1, 4000)
+        self.g.tick(4003)
+        self.g.key(0, 4010)
+        self.assertFalse(self.off)
+        self.g.key(1, 5000)
+        self.g.tick(5003)
+        self.g.key(0, 5009.9)
+        self.assertEqual(self.off, [True])
+
+    def test_hold_switch(self):
+        """Off by default: no hold of any length powers off. On: a 3 to 10 s hold does."""
+        self.assertIs(inspect.signature(b.Gestures).parameters['hold_poweroff'].default, False)
+        self.assertIs(inspect.signature(b.serve).parameters['hold_poweroff'].default, False)
+        self.assertIs(b.arguments([]).hold_poweroff, False)
+        self.assertIs(b.arguments(['--hold-poweroff']).hold_poweroff, True)
+        for switch in (False, True):
+            for live in (False, True):
+                lights, off, replies = [], [], []
+                pmic = Pmic()
+                kwargs = {'hold_poweroff': True} if switch else {}  # off: the default
+                g = b.Gestures(lambda *x: lights.append(x), lambda: off.append(True),
+                               edges=pmic.snapshot, **kwargs)
+                g.live = live
+                start = 0
+                for duration in (.2, 1, 2.999, 3.5, 4.932, 6, 9.9, 10, 15, 3600):
+                    pmic.falls += 1
+                    g.key(1, start)
+                    at = start
+                    while at < start + duration:
+                        g.tick(at)
+                        at += .025
+                    pmic.rises += 1
+                    g.key(0, start + duration)
+                    g.tick(start + duration + .1)
+                    start += duration + 20
+                # Taps and a confirming double tap behave the same either way.
+                self.assertTrue(g.request_confirm(start, 10, replies.append))
+                for at in (start + 1, start + 1.2):
+                    pmic.falls += 1
+                    g.key(1, at)
+                    pmic.rises += 1
+                    g.key(0, at + .05)
+                self.assertEqual(replies, ['CONFIRMED'])
+                self.assertEqual(len([x for x in lights if x[0] == 'status']), 3)
+                events = {x[0] for x in lights}
+                if switch:
+                    # 3.5, 4.932, 6 and 9.9 s: each powers off on its release.
+                    self.assertEqual(off, [True] * 4, live)
+                    self.assertTrue({'countdown', 'release'} <= events)
+                else:
+                    self.assertEqual(off, [], live)
+                    self.assertFalse({'countdown', 'release', 'shutdown', 'failed'} & events)
+
+    def test_hold_refused_after_a_second_pmic_fall(self):
+        """Only this press's fall and this release's rise may reach the PMIC."""
+        def hold(change=lambda pmic: None, at=0):
+            self.g.key(1, at)
+            self.g.tick(at + 3)
+            change(self.g.pmic)
+            self.g.key(0, at + 4)
+        # Released and pressed again: evdev saw neither edge, the PMIC the fall.
+        hold(lambda pmic: setattr(pmic, 'falls', pmic.falls + 1))
+        # A rise on its own (its fall never latched) during the hold.
+        hold(lambda pmic: setattr(pmic, 'rises', pmic.rises + 1), at=10)
+        # A CPU went offline, and its column with it: the counts are not comparable.
+        hold(lambda pmic: setattr(pmic, 'cpus', ('CPU1',)), at=20)
+        self.assertFalse(self.off)
+        self.g = gestures(lambda *x: None, lambda: self.off.append(True), edges=lambda: None)
+        self.g.key(1, 40)
+        self.g.tick(43)
+        self.g.key(0, 44)
+        self.assertFalse(self.off, 'an unreadable PMIC counter must refuse')
+        self.setUp()
+        hold(at=50)
+        self.assertEqual(self.off, [True])
+
+    def test_switch_losing_edges_refuses_holds(self):
+        """Unbalanced PMIC counts between presses mark a switch that loses edges."""
+        self.g.tick(0)
+        self.tap(1)
+        for at in (2.5, 3, 3.5, 4):
+            self.g.tick(at)
+        self.assertFalse(self.g.unreliable)
+        # A press latched but not decoded yet is no evidence: its event follows.
+        self.g.pmic.falls += 1
+        self.g.tick(5)
+        self.g.pmic.falls -= 1
+        self.g.key(1, 5.05)
+        self.g.key(0, 5.15)
+        # The next one lands on the first look after that: an old drift is gone.
+        self.g.pmic.falls += 1
+        self.g.tick(6.5)
+        self.g.pmic.falls -= 1
+        self.g.key(1, 6.55)
+        self.g.key(0, 6.65)
+        for at in (8, 8.5, 9, 9.5):
+            self.g.tick(at)
+        self.assertFalse(self.g.unreliable)
+        self.g.key(1, 10)
+        self.g.tick(13)
+        self.g.key(0, 14)
+        self.assertEqual(self.off, [True])
+        # A rise whose fall never latched: the counts stay apart while quiet.
+        self.g.pmic.rises += 1
+        for at in (15.5, 16):
+            self.g.tick(at)
+        self.assertFalse(self.g.unreliable)
+        self.g.tick(16.5)
+        self.assertTrue(self.g.unreliable)
+        self.g.key(1, 20)
+        self.g.tick(23)
+        self.g.key(0, 24)
+        self.assertEqual(self.off, [True], 'a hold on a switch that loses edges')
+        self.assertEqual(self.lights[-1], ('failed', 0))
 
     def test_refused_poweroff_keeps_the_daemon_up(self):
         calls = []
         def refused():
             calls.append(True)
             raise b.subprocess.CalledProcessError(1, ['/usr/bin/systemctl', 'poweroff'])
-        self.g = b.Gestures(lambda *x: self.lights.append(x), refused)
+        self.g = gestures(lambda *x: self.lights.append(x), refused)
         self.g.key(1, 0)
-        self.g.tick(3)  # must not raise into serve()
+        self.g.tick(3)
+        self.g.key(0, 3.5)  # must not raise into serve()
         self.assertEqual(calls, [True])
         self.assertIn(('failed', 0), self.lights)
         self.assertNotIn(('shutdown', 0), self.lights)
         self.g.tick(4)
         self.assertEqual(calls, [True])  # one request per hold
-        self.g.key(0, 5)
         self.g.key(1, 10)
         self.g.tick(13)
+        self.g.key(0, 13.2)
         self.assertEqual(calls, [True, True])  # the next full hold asks again
 
     def test_unanswered_poweroff_is_reported_not_raised(self):
         def hung():
             raise b.subprocess.TimeoutExpired(['/usr/bin/systemctl', 'poweroff'], 10)
-        self.g = b.Gestures(lambda *x: self.lights.append(x), hung)
+        self.g = gestures(lambda *x: self.lights.append(x), hung)
         self.g.key(1, 0)
         self.g.tick(3)
+        self.g.key(0, 3.2)
         self.assertIn(('failed', 0), self.lights)
 
     def broker_reply(self, reply):
@@ -179,68 +361,321 @@ class Gestures(unittest.TestCase):
         self.assertFalse(self.off)
         decoder.feed(ev(1, 116, 1), 21)
         self.g.tick(24)
+        decoder.feed(ev(1, 116, 0), 24.5)
         self.assertEqual(self.off, [True])
 
     def test_queued_events(self):
         decoder = b.Input(self.g, event_clock=True)
         self.g.request_confirm(10, 10, self.replies.append)
-        def tap(at):
+        def tap(sec, usec=0):
             for value in (1, 0):
-                decoder.feed(b.EVENT.pack(at, 0, 1, 116, value), 15)
+                decoder.feed(b.EVENT.pack(sec, usec, 1, 116, value), 15)
         tap(8)
-        tap(9)  # old physical events delivered after admission cannot confirm
+        tap(8, 200000)  # old physical events delivered after admission cannot confirm
         self.assertEqual(self.replies, [])
         tap(11)
         tap(12)  # same read time, physically too far apart
         self.assertEqual(self.replies, [])
-        decoder.feed(b.EVENT.pack(12, 100000, 1, 116, 1), 15)
-        decoder.feed(b.EVENT.pack(12, 150000, 1, 116, 0), 15)
+        decoder.feed(b.EVENT.pack(12, 200000, 1, 116, 1), 15)
+        decoder.feed(b.EVENT.pack(12, 250000, 1, 116, 0), 15)
         self.assertEqual(self.replies, ['CONFIRMED'])
 
     def test_pre_admission_press(self):
         self.g.key(1, 9.9)
         self.g.request_confirm(10, 1, self.replies.append)
         self.g.key(0, 10.01)
-        self.tap(10.1)
+        self.tap(10.2)  # 190 ms after the straddling release: only admission refuses it
         self.assertEqual(self.replies, [])
-        self.tap(10.3)
+        self.tap(10.4)
         self.assertEqual(self.replies, ['CONFIRMED'])
 
     def test_delayed_confirmation(self):
         decoder = b.Input(self.g, event_clock=True)
         self.g.request_confirm(10, 1, self.replies.append)
         for at, usec, value in ((10, 100000, 1), (10, 150000, 0),
-                                (10, 200000, 1), (10, 250000, 0)):
+                                (10, 300000, 1), (10, 350000, 0)):
             decoder.feed(b.EVENT.pack(at, usec, 1, 116, value), 20)
         self.assertEqual(self.replies, ['TIMEOUT'])
 
     def test_final_confirmation_deadline(self):
         self.g.request_confirm(10, 1, self.replies.append)
         self.tap(10.1)
-        self.g.key(1, 10.2)
+        self.g.key(1, 10.3)
         # Delivery starts on time but the final status callback crosses expiry.
         self.g.light = lambda *args: None
         with patch.object(b.time, 'monotonic', side_effect=[10.9, 11]):
             kwargs = {}
             if 'current_time' in inspect.signature(self.g.key).parameters:
                 kwargs['current_time'] = b.time.monotonic
-            self.g.key(0, 10.25, **kwargs)
+            self.g.key(0, 10.35, **kwargs)
         self.assertEqual(self.replies, ['TIMEOUT'])
+
+    def replay(self, presses, start=10):
+        """Press and release times in seconds after start, under one open request."""
+        self.setUp()
+        self.g.request_confirm(start - .5, 60, self.replies.append)
+        for down, up in presses:
+            self.g.key(1, start + down)
+            self.g.key(0, start + up)
+        return self.replies
+
+    def test_double_tap_gap(self):
+        for gap, confirmed in ((.1, False), (.129, False), (.13, True), (.25, True),
+                               (.35, True), (.351, False), (.4, False)):
+            self.assertEqual(self.replay(((0, .1), (.1 + gap, .2 + gap))),
+                             ['CONFIRMED'] if confirmed else [], gap)
+        # A refused second press can still start a pair with the next one.
+        self.assertEqual(self.replay(((0, .1), (.15, .25), (.48, .55))), ['CONFIRMED'])
+        self.assertEqual(self.replay(((0, .1), (.5, .6), (.75, .85))), ['CONFIRMED'])
+
+    def test_gap_bounds_in_event_time(self):
+        for sec, gap_usec, confirmed in ((100, 130000, True), (1000, 350000, True),
+                                         (100, 129999, False), (1000, 350001, False),
+                                         (581599, 130000, True), (581599, 350000, True)):
+            self.setUp()
+            decoder = b.Input(self.g, event_clock=True)
+            self.g.request_confirm(sec - 1, 60, self.replies.append)
+            release = sec * 1_000_000
+            press = release + gap_usec
+            for at, value in ((release - 80000, 1), (release, 0), (press, 1), (press + 80000, 0)):
+                decoder.feed(b.EVENT.pack(at // 1_000_000, at % 1_000_000, 1, 116, value), sec)
+            self.assertEqual(self.replies, ['CONFIRMED'] if confirmed else [], (sec, gap_usec))
+
+    def test_recorded_traces(self):
+        """Power key edges recorded from the evdev node of two ROCK 5B+ boards."""
+        # Deliberate fast double taps: second press 139 to 181 ms after the release.
+        pairs = (((0, .125), (.306, .483)), ((0, .136), (.287, .451)),
+                 ((0, .162), (.323, .518)), ((0, .154), (.293, .448)),
+                 ((0, .105), (.269, .411)), ((0, .146), (.299, .387)),
+                 ((0, .080), (.230, .310)))
+        for pair in pairs:
+            self.assertEqual(self.replay(pair), ['CONFIRMED'], pair)
+        # One held press whose contact opened for 115 ms between two pieces,
+        # inside a round of separate single presses.
+        held_round = ((0, .028), (2.723, 2.793), (2.907, 3.032), (5.555, 5.909))
+        self.assertEqual(self.replay(held_round), [])
+        # Separate quick clicks, holds of about half a second, slow pairs.
+        clicks = ((0, .236), (.622, .922), (1.409, 1.685), (2.102, 2.442), (2.857, 3.228))
+        holds = ((0, .481), (.834, 1.349), (1.884, 2.451), (3.44, 3.795), (5.046, 5.349))
+        slow = ((0, .080), (1.080, 1.160))
+        for trace in (clicks, holds, slow):
+            self.assertEqual(self.replay(trace), [], trace)
+
+
+# Power key edges (press, release) in ms, recorded on two ROCK 5B+ boards.
+# Board A: rounds of single clicks, half-second holds and slow and fast pairs.
+BOARD_A = ((0, 236), (622, 921), (1408, 1684), (2101, 2442), (2857, 3228),
+           (7308, 7789), (8142, 8657), (9191, 9759), (10748, 11103), (12354, 12657),
+           (29600, 29724), (29905, 30083), (32523, 32659), (32810, 32974),
+           (36099, 36261), (36422, 36617), (39093, 39248), (39387, 39541),
+           (42254, 42359), (42523, 42664), (45763, 45908), (46062, 46150),
+           (47782, 47963))
+# Board B: a marginal switch, pressed by hand over ten minutes; one press
+# (363072 to 363381) split into two pieces by a 115 ms contact gap.
+BOARD_B = ((0, 51), (28848, 28890), (293008, 293141), (360348, 360376),
+           (363072, 363141), (363256, 363381), (365904, 366258), (600871, 600918))
+# Board B's paired client re-asked for confirmation 1.2 s after every
+# TIMEOUT, from this time (ms, same origin) until the presses above.
+BOARD_B_ASKS = (-398821, 366500)
+
+
+class InputCore:
+    """The PMIC IRQ counters and the input core's duplicate-state filter."""
+    def __init__(self, g, pmic):
+        self.g, self.down, self.pmic = g, False, pmic
+
+    def edge(self, value, now):
+        if value:
+            self.pmic.falls += 1
+        else:
+            self.pmic.rises += 1
+        if value != self.down:
+            self.down = value
+            self.g.key(int(value), now)
+
+
+class Replays(unittest.TestCase):
+    def drive(self, trace, lost=(), lost_falls=(), tail=15, step=.025, hold=True):
+        """Replay a trace; the PMIC never latched the rises at the indexes in
+        lost or the falls at the indexes in lost_falls. hold: --hold-poweroff."""
+        off = []
+        pmic = Pmic()
+        g = gestures(lambda *x: None, lambda: off.append(now), edges=pmic.snapshot, hold=hold)
+        core = InputCore(g, pmic)
+        edges = sorted([(down / 1000, True) for i, (down, _) in enumerate(trace) if i not in lost_falls] +
+                       [(up / 1000, False) for i, (_, up) in enumerate(trace) if i not in lost])
+        index, now, end = 0, edges[0][0] - 1, edges[-1][0] + tail
+        while now <= end:
+            while index < len(edges) and edges[index][0] <= now:
+                at, value = edges[index]
+                index += 1
+                core.edge(value, at)
+            g.tick(now, lambda: core.down)
+            now += step
+        return off
+
+    def test_lost_release_replay(self):
+        for name, trace in (('A', BOARD_A), ('B', BOARD_B)):
+            self.assertEqual(self.drive(trace), [], name)
+            for i in range(len(trace)):
+                self.assertEqual(self.drive(trace, lost=(i,)), [], (name, i))
+            # Two releases lost in a row leave the key down across three presses.
+            for i in range(len(trace) - 1):
+                self.assertEqual(self.drive(trace, lost=(i, i + 1)), [], (name, i))
+            # A press whose fall never latched leaves a rise on its own.
+            for i in range(len(trace)):
+                self.assertEqual(self.drive(trace, lost_falls=(i,)), [], (name, i))
+            # A real hold after the trace still powers off, once, on its release.
+            last = trace[-1][1]
+            held = trace + ((last + 2000, last + 6000),)
+            self.assertEqual(len(self.drive(held)), 1, name)
+            self.assertGreaterEqual(self.drive(held)[0], (last + 6000) / 1000, name)
+            # Not after the switch lost an edge on its own: holds are refused.
+            held = trace + ((last + 4000, last + 8000),)
+            self.assertEqual(self.drive(held, lost=(len(trace) - 1,)), [], name)
+            self.assertEqual(self.drive(held, lost_falls=(len(trace) - 1,)), [], name)
+
+    def test_merged_presses_before_the_pmic(self):
+        """A rise and the next fall both lost before the PMIC: one long press.
+
+        Nothing on the box tells that from a hold. Three cases in board A's
+        trace last 3 to 10 s and fire; board B's one candidate lasts 3.002 s
+        and ends before the hold arms. Once the switch has lost an edge on
+        its own while the key was up, they are refused."""
+        merged = {(name, i) for name, trace in (('A', BOARD_A), ('B', BOARD_B))
+                  for i in range(len(trace) - 1)
+                  if self.drive(trace, lost=(i,), lost_falls=(i + 1,))}
+        self.assertEqual(merged, {('A', 4), ('A', 13), ('A', 19)})
+        # A lone lost fall with quiet after it marks the switch first.
+        self.assertEqual(self.drive(BOARD_A, lost=(13,), lost_falls=(11, 14)), [])
+        self.assertEqual(self.drive(BOARD_A, lost=(19,), lost_falls=(17, 20)), [])
+
+    def test_switch_off_replays(self):
+        """Without --hold-poweroff no recorded trace powers off, whatever edges are lost."""
+        for name, trace in (('A', BOARD_A), ('B', BOARD_B)):
+            last = trace[-1][1]
+            held = trace + ((last + 2000, last + 6000),)
+            self.assertEqual(len(self.drive(held)), 1, name)  # the switch on: it fires
+            cases = [{}, {'trace': held}]
+            cases += [{'lost': (i,)} for i in range(len(trace))]
+            cases += [{'lost': (i, i + 1)} for i in range(len(trace) - 1)]
+            cases += [{'lost_falls': (i,)} for i in range(len(trace))]
+            cases += [{'lost': (i,), 'lost_falls': (i + 1,)} for i in range(len(trace) - 1)]
+            for case in cases:
+                replay = case.pop('trace', trace)
+                self.assertEqual(self.drive(replay, hold=False, **case), [], (name, case))
+
+    def test_takeover_loop_cooldown(self):
+        """A client that re-asks after every timeout, against board B's presses."""
+        g = gestures(lambda *x: None, lambda: None)
+        replies, open_s, inside, step = [], 0.0, 0, .05
+        presses = [(d / 1000, u / 1000) for d, u in BOARD_B if d < BOARD_B_ASKS[1]]
+        edges = sorted([(d, 1) for d, _ in presses] + [(u, 0) for _, u in presses])
+        now, end = BOARD_B_ASKS[0] / 1000, BOARD_B_ASKS[1] / 1000
+        ask_at, index = now, 0
+
+        def reply(message):
+            nonlocal ask_at
+            replies.append(message)
+            ask_at = now + 1.2
+        while now < end:
+            while index < len(edges) and edges[index][0] <= now:
+                at, value = edges[index]
+                index += 1
+                if value and g.request:
+                    inside += 1
+                g.key(value, at)
+            g.tick(now)
+            if ask_at is not None and now >= ask_at and not g.request:
+                if g.request_confirm(now, 60, reply):
+                    ask_at = None
+                else:
+                    replies.append('BUSY')
+                    ask_at = now + 1.2
+            open_s += step if g.request else 0
+            now += step
+        self.assertNotIn('CONFIRMED', replies)
+        fraction = open_s / (end - BOARD_B_ASKS[0] / 1000)
+        self.assertLessEqual(fraction, .5, fraction)
+        self.assertLess(inside, len(presses), (inside, len(presses)))
+        # The cooldown ends; the next request confirms and clears the strikes.
+        now = g.cooldown_until
+        self.assertFalse(g.request_confirm(now - .1, 60, reply))
+        self.assertTrue(g.request_confirm(now, 60, reply))
+        g.key(1, now + 1)
+        g.key(0, now + 1.1)
+        g.key(1, now + 1.3)
+        g.key(0, now + 1.4)
+        self.assertEqual(replies[-1], 'CONFIRMED')
+        self.assertEqual((g.strikes, g.cooldown_until), (0, None))
+        self.assertTrue(g.request_confirm(now + 2, 60, reply))
+
+    def test_pmic_edges_parser(self):
+        table = ('           CPU0       CPU1       CPU2       CPU3\n'
+                 ' 91:          3          0          0          0  rk806  Edge      rk806\n'
+                 ' 92:          5          2          0          1  rk806   0 Edge      rk805_pwrkey_fall\n'
+                 ' 93:          4          3          0          1  rk806   1 Edge      rk805_pwrkey_rise\n'
+                 'IPI0:        10         20         30         40  Rescheduling interrupts\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'interrupts')
+            path.write_text(table)
+            before = b.pmic_edges(path)
+            self.assertEqual(before, ((('CPU0', 5), ('CPU1', 2), ('CPU2', 0), ('CPU3', 1)),
+                                      (('CPU0', 4), ('CPU1', 3), ('CPU2', 0), ('CPU3', 1))))
+            self.assertIsNone(b.pmic_edges(path, ('rk805_pwrkey_fall', 'missing')))
+            path.write_text(table.replace('  2          0          1  rk806   0', '  2          1          1  rk806   0'))
+            self.assertEqual(b.edge_delta(before, b.pmic_edges(path)), (1, 0))
+            # CPU1 went offline: its counts leave the table and would hide a fall.
+            path.write_text('           CPU0       CPU2       CPU3\n'
+                            ' 92:          6          0          1  rk806   0 Edge      rk805_pwrkey_fall\n'
+                            ' 93:          4          0          1  rk806   1 Edge      rk805_pwrkey_rise\n')
+            self.assertIsNone(b.edge_delta(before, b.pmic_edges(path)))
+            self.assertIsNone(b.edge_delta(before, None))
+            for broken in (table + ' 94:  1  0  0  0  rk806   0 Edge      rk805_pwrkey_fall\n',
+                           table.replace('5          2', 'x          2'),
+                           table.replace('  1  rk806   1', '  1  7  rk806   1'),  # wider than the header
+                           table.replace('  0          1  rk806   0', '  rk806   0'),  # narrower
+                           table.replace('CPU3', 'CPU0')):
+                path.write_text(broken)
+                self.assertIsNone(b.pmic_edges(path), broken)
+            self.assertIsNone(b.pmic_edges(Path(tmp, 'absent')))
+
+    def test_request_indication(self):
+        spec = importlib.util.spec_from_file_location('attention', ROOT / 'mkosi/runtime/ceralive-attention.py')
+        attention = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(attention)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'power-button-request.json')
+            b.indicate_request(True, 60, path, clock=lambda: 1000)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(sorted(os.listdir(tmp)), [path.name])
+            item = attention.validate(json.loads(path.read_text()), 1000)
+            self.assertEqual((item['id'], item['led'], item['expires']),
+                             ('power-button-request', 'request', 1065))
+            b.indicate_request(False, 0, path)
+            self.assertEqual(os.listdir(tmp), [])
+            b.indicate_request(False, 0, path)
+            b.indicate_request(True, 60, Path(tmp, 'missing', 'request.json'))
 
 
 class Socket(unittest.TestCase):
-    def run_queued_release(self, pause=False, split=False, state=True, hold=False):
+    def run_queued_release(self, pause=False, split=False, state=True, hold=False, stall=False,
+                           switch=True):
         with tempfile.TemporaryDirectory() as directory:
             fifo, path = directory + '/events', directory + '/control.sock'
             os.mkfifo(fifo)
             writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
             read_gate, resume, ready, off = [multiprocessing.Event() for _ in range(4)]
+            rises = multiprocessing.Value('i', 0)  # the press's fall is counted
             def child():
                 original = b.os.read
                 first = True
                 def read(fd, size):
                     nonlocal first
                     data = original(fd, size)
+                    if stall and data and b.EVENT.unpack(data[-b.EVENT.size:])[3:] == (116, 0):
+                        # Descheduled between reading the release and decoding it.
+                        time.sleep(.5)
                     if data and first:
                         first = False
                         read_gate.set()
@@ -255,6 +690,10 @@ class Socket(unittest.TestCase):
                     # The FIFO has no EVIOCGKEY; inject its measured state.
                     if 'key_state' in inspect.signature(b.serve).parameters:
                         kwargs['key_state'] = lambda fd: state
+                    if supports(b.serve, 'edges'):
+                        kwargs['edges'] = lambda: ((('CPU0', 1),), (('CPU0', rises.value),))
+                    if switch and supports(b.serve, 'hold_poweroff'):
+                        kwargs['hold_poweroff'] = True  # switch off: serve's default
                     b.serve(fifo, path, light, off.set, lambda fd: None, **kwargs)
             process = multiprocessing.get_context('fork').Process(target=child)
             process.start()
@@ -278,11 +717,22 @@ class Socket(unittest.TestCase):
                         os.write(writer, release)
                         time.sleep(3.1)
                         resume.set()
-                self.assertTrue(ready.wait(2))
+                # Without the switch a press lights nothing; its release lights the cancel.
+                self.assertEqual(ready.wait(2), switch)
                 self.assertFalse(off.wait(.2), 'short/stale/uncertain hold powered off')
                 if not pause and not split:
                     if hold:
-                        self.assertTrue(off.wait(3.5), 'continuous observed hold did not fire')
+                        self.assertFalse(off.wait(3.3), 'a hold fired before its release')
+                        now = time.monotonic()
+                        rises.value += 1
+                        os.write(writer, b.EVENT.pack(int(now), int((now % 1) * 1000000), 1, 116, 0))
+                        if stall:
+                            self.assertFalse(off.wait(1.5), 'a release decoded after a stall powered off')
+                        elif not switch:
+                            self.assertTrue(ready.wait(1), 'the release was not decoded')
+                            self.assertFalse(off.wait(1.5), 'a hold powered off with the switch off')
+                        else:
+                            self.assertTrue(off.wait(1), 'continuous observed hold did not fire on release')
                     else:
                         self.assertFalse(off.wait(3.2), 'released/uncertain key powered off')
                 self.assertTrue(process.is_alive())
@@ -307,6 +757,12 @@ class Socket(unittest.TestCase):
     def test_observed_hold(self):
         self.run_queued_release(hold=True)
 
+    def test_stall_after_arming(self):
+        self.run_queued_release(hold=True, stall=True)
+
+    def test_observed_hold_switch_off(self):
+        self.run_queued_release(hold=True, switch=False)
+
     def test_persistent_ioctl_failure_relinquishes_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
             fifo, path = directory + '/events', directory + '/control.sock'
@@ -316,10 +772,12 @@ class Socket(unittest.TestCase):
             def child():
                 def broken(fd):
                     raise OSError('input query failed')
-                b.serve(fifo, path, lambda *x: None, off.set, lambda fd: None,
-                        **({"key_state": broken, "release_ownership": released.set}
-                           if "release_ownership" in inspect.signature(b.serve).parameters
-                           else {"key_state": broken}))
+                kwargs = {"key_state": broken}
+                if "release_ownership" in inspect.signature(b.serve).parameters:
+                    kwargs["release_ownership"] = released.set
+                if supports(b.serve, 'hold_poweroff'):
+                    kwargs["hold_poweroff"] = True  # the key-state query runs for a hold
+                b.serve(fifo, path, lambda *x: None, off.set, lambda fd: None, **kwargs)
             process = multiprocessing.get_context('fork').Process(target=child)
             process.start()
             def query(command):
@@ -368,8 +826,12 @@ class Socket(unittest.TestCase):
             fifo, path = directory + '/events', directory + '/control.sock'
             os.mkfifo(fifo)
             writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-            process = multiprocessing.get_context('fork').Process(target=b.serve, args=(fifo, path, lambda *x: None, lambda: None, lambda fd: None))
-            process.start()
+            indicated = multiprocessing.Queue()
+            kwargs = {'indicate': lambda pending, ttl: indicated.put((pending, ttl))} if supports(b.serve, 'indicate') else {}
+            with patch.object(b, 'COOLDOWN_MIN_S', .1, create=True):
+                process = multiprocessing.get_context('fork').Process(
+                    target=b.serve, args=(fifo, path, lambda *x: None, lambda: None, lambda fd: None), kwargs=kwargs)
+                process.start()
             clients = []
             def connect(command):
                 c = socket.socket(socket.AF_UNIX)
@@ -397,19 +859,30 @@ class Socket(unittest.TestCase):
                 self.assertEqual(c.recv(100), b'READY\n')
                 self.assertEqual(connect(b'CONFIRM 1\n').recv(100), b'BUSY\n')
                 tap()
-                time.sleep(.06)
+                time.sleep(.2)
                 tap()
                 self.assertEqual(c.recv(100), b'CONFIRMED\n')
                 self.assertEqual(c.recv(100), b'')
+                c = connect(b'CONFIRM 1\n')  # a confirmation leaves no cooldown
+                self.assertEqual(c.recv(100), b'READY\n')
+                self.assertEqual(c.recv(100), b'TIMEOUT\n')
+                # The unconfirmed request was open 1 s: the slot stays closed 2 s.
+                self.assertEqual(connect(b'CONFIRM 10\n').recv(100), b'BUSY\n')
+                time.sleep(1.5)
+                self.assertEqual(connect(b'CONFIRM 10\n').recv(100), b'BUSY\n')
+                time.sleep(.55)
+                c = connect(b'CONFIRM 10\n')
+                self.assertEqual(c.recv(100), b'READY\n')
+                c.close()  # disconnect: the second strike is four times the minimum
+                time.sleep(.06)
+                self.assertEqual(connect(b'CONFIRM 1\n').recv(100), b'BUSY\n')
+                time.sleep(.45)
                 c = connect(b'CONFIRM 1\n')
                 self.assertEqual(c.recv(100), b'READY\n')
                 self.assertEqual(c.recv(100), b'TIMEOUT\n')
-                c = connect(b'CONFIRM 10\n')
-                self.assertEqual(c.recv(100), b'READY\n')
-                c.close()
-                time.sleep(.06)
-                c = connect(b'CONFIRM 1\n')
-                self.assertEqual(c.recv(100), b'READY\n')
+                events = [indicated.get(timeout=1) for _ in range(8)]
+                self.assertEqual(events, [(True, 10), (False, 0), (True, 1), (False, 0),
+                                          (True, 10), (False, 0), (True, 1), (False, 0)])
             finally:
                 for c in clients:
                     c.close()

@@ -2,6 +2,7 @@
 """Power-key gestures and a root-only, connection-scoped confirmation socket."""
 import fcntl
 import glob
+import json
 import logging
 import os
 import selectors
@@ -13,6 +14,47 @@ import time
 
 EVENT = struct.Struct('@llHHi')  # native Linux input_event (arm64 and amd64)
 BROKER = '/run/ceralive-power/request.sock'
+# A pending request is published as a shared attention condition; its LED hint
+# makes the attention consumer blink the indicator fast until the request ends.
+ATTENTION = '/run/ceralive/attention/power-button-request.json'
+# A confirming double tap: the second press starts 0.13 to 0.35 s after the
+# first release. The lower bound keeps one press whose contact opens briefly
+# (seen once as 70 ms down, 115 ms up, 125 ms down on a ROCK 5B+) from reading
+# as two taps; deliberate fast double taps measured 139 to 181 ms apart. The
+# upper bound refuses two separate clicks (385 ms and more apart). Whole
+# microseconds, as evdev stamps them, so float error cannot move the bounds.
+TAP_GAP_US = (130_000, 350_000)
+# A power-off hold is armed after HOLD_S of continuous key-down and requested
+# when the key is released, at most HOLD_MAX_S after the press. Firing while the
+# key is still down cannot be made safe: evdev and EVIOCGKEY report the input
+# core's state, so a release the PMIC never latched looks exactly like a hold.
+# Waiting for the release, and checking that the PMIC counted exactly this
+# press's fall and this release's rise, refuses a key left "down" by a release
+# the PMIC latched but evdev never showed (the input core then drops the next
+# press as a repeat). A switch can also lose edges before the PMIC latches them;
+# a lost rise followed by a lost fall merges two presses into one that nothing
+# on the box tells apart from a hold. Such a switch almost never loses its
+# edges in exact pairs, so between presses the PMIC's fall and rise counts
+# drift apart: once they do, the daemon refuses every hold until it restarts.
+# A lost rise and a lost fall that come in exact pairs still merge two
+# presses into a hold with balanced counts. Until the box has a held-key
+# signal of its own (the RK806's pin-level long-press interrupt), the hold is
+# therefore off by default: the daemon only acts on a hold when started with
+# --hold-poweroff. Without it a press never arms, at any length.
+HOLD_S = 3
+HOLD_MAX_S = 10
+PMIC_IRQS = ('rk805_pwrkey_fall', 'rk805_pwrkey_rise')
+# Key up and no key event for this long: the PMIC counts must be balanced.
+EDGE_QUIET_S = 1.0
+# Every request that ends unconfirmed (timeout, disconnect, input failure)
+# closes the slot for the time it was open (at least COOLDOWN_MIN_S), doubled
+# once per unconfirmed request in the run, so the first cooldown is at least
+# 10 s and each further one doubles again: a requester that re-asks in a loop
+# keeps a request open at most a third of the time, then less, waiting for a
+# stray or split press.
+# A confirmation, or COOLDOWN_MAX_S of quiet after the last cooldown, clears it.
+COOLDOWN_MIN_S = 5
+COOLDOWN_MAX_S = 300
 
 
 class PowerRequestRefused(OSError):
@@ -41,68 +83,226 @@ def request_poweroff(path=BROKER, timeout=5):
         raise PowerRequestRefused(word or 'no answer from the power broker')
 
 
+def pmic_edges(path='/proc/interrupts', names=PMIC_IRQS):
+    """Per-CPU power-key fall and rise interrupt counts, or None if unknown.
+
+    The input core drops a press that arrives while it still holds the key
+    down, so evdev cannot show it; the interrupt counter still does. Each
+    count is kept with its CPU's name: a CPU going offline takes its column
+    out of the table, and a sum would then hide an interrupt."""
+    try:
+        with open(path, encoding='ascii', errors='replace') as source:
+            cpus = tuple(source.readline().split())
+            rows = [line.split() for line in source]
+    except OSError:
+        return None
+    if not cpus or len(set(cpus)) != len(cpus):
+        return None
+    snapshot = []
+    for name in names:
+        found = [row for row in rows if row[-1:] == [name]]
+        # The row is "N:", one count per header CPU, then the chip's name.
+        if len(found) != 1 or len(found[0]) < len(cpus) + 3:
+            return None
+        counts = found[0][1:1 + len(cpus)]
+        if not all(count.isdigit() for count in counts) or found[0][1 + len(cpus)].isdigit():
+            return None
+        snapshot.append(tuple(zip(cpus, map(int, counts))))
+    return tuple(snapshot)
+
+
+def edge_delta(before, after):
+    """New (falls, rises) between two snapshots, or None if not comparable."""
+    if before is None or after is None:
+        return None
+    delta = []
+    for old, new in zip(before, after):
+        if [cpu for cpu, _ in old] != [cpu for cpu, _ in new]:
+            return None
+        steps = [b - a for (_, a), (_, b) in zip(old, new)]
+        if min(steps) < 0:
+            return None
+        delta.append(sum(steps))
+    return tuple(delta)
+
+
+def indicate_request(pending, ttl, path=ATTENTION, clock=time.time):
+    """Show or clear the pending-request condition; never block the daemon."""
+    try:
+        if not pending:
+            os.unlink(path)
+            return
+        condition = {
+            'id': 'power-button-request', 'severity': 'warn', 'led': 'request',
+            'line': 'A device is waiting for approval on the power button.',
+            'detail': ('A device asked for access to this box. Approval needs a double tap '
+                       'on the power button. The request ends by itself if nobody approves it.'),
+            'fix': ('To approve, double-tap the power button. If you did not expect this, '
+                    'leave the button alone and the request expires.'),
+            # Margin for the attention loop; removal clears it first.
+            'expires': int(clock() + ttl + 5),
+        }
+        temp = os.path.join(os.path.dirname(path), '.power-button-request.tmp')
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        try:
+            os.fchmod(fd, 0o644)
+            os.write(fd, json.dumps(condition).encode())
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except FileNotFoundError:
+        pass  # no attention consumer on this image, or nothing to clear
+    except OSError:
+        logging.warning('Could not update the pending-request indicator', exc_info=True)
+
+
 class Gestures:
-    def __init__(self, light, poweroff):
-        self.light, self.poweroff = light, poweroff
+    def __init__(self, light, poweroff, edges=lambda: None, indicate=lambda pending, ttl: None,
+                 hold_poweroff=False):
+        self.light, self.poweroff, self.edges = light, poweroff, edges
+        self.indicate = indicate
+        self.hold_poweroff = hold_poweroff
         self.down = self.tap = self.observed_down = None
-        self.fired = False
+        self.spent = self.armed = False  # spent: this press can no longer act
+        self.press_edges = None
+        # Edge health: the first quiet snapshot, a drift seen since, the verdict.
+        self.edge_base = self.drift = None
+        self.last_key = self.next_watch = float('-inf')
+        self.unreliable = False
         self.request = None
+        self.strikes = 0
+        self.cooldown_until = None
         self.live = False
 
     def cancel(self):
         self.down = self.tap = self.observed_down = None
-        self.fired = False
+        self.spent = self.armed = False
         self.light('cancel', 0)
 
+    def cooling(self, now):
+        if self.cooldown_until is None:
+            return False
+        if now < self.cooldown_until:
+            return True
+        if now >= self.cooldown_until + COOLDOWN_MAX_S:
+            self.strikes, self.cooldown_until = 0, None
+        return False
+
     def request_confirm(self, now, ttl, reply):
-        if self.request:
+        if self.request or self.cooling(now):
             return False
         self.tap = None  # never carry a tap across request ownership
         self.request = (now + ttl, reply, now)
+        self.indicate(True, ttl)
         return True
 
-    def drop_request(self):
+    def end_request(self, now, confirmed=False):
+        if not self.request:
+            return
+        opened = self.request[2]
         self.request = None
         self.tap = None
+        self.indicate(False, 0)
+        if confirmed:
+            self.strikes, self.cooldown_until = 0, None
+            return
+        self.strikes = min(self.strikes + 1, 16)
+        pause = max(now - opened, COOLDOWN_MIN_S) * 2 ** self.strikes
+        self.cooldown_until = now + min(COOLDOWN_MAX_S, pause)
 
     def expire(self, now):
         if self.request and now >= self.request[0]:
             reply = self.request[1]
-            self.drop_request()
+            self.end_request(now)
             reply('TIMEOUT')
+
+    def watch_edges(self, now):
+        """Key up and quiet: a fall or rise lost before the PMIC unbalances its counts.
+
+        A press latched just now is not decoded yet; it clears the drift
+        before the second look, so only a drift that holds for EDGE_QUIET_S
+        without any key event counts."""
+        if (self.unreliable or self.down is not None or now < self.next_watch
+                or now - self.last_key < EDGE_QUIET_S):
+            return
+        self.next_watch = now + EDGE_QUIET_S / 2
+        snapshot = self.edges()
+        if self.edge_base is None or edge_delta(self.edge_base, snapshot) is None:
+            self.edge_base, self.drift = snapshot, None  # unknown is no evidence
+            return
+        falls, rises = edge_delta(self.edge_base, snapshot)
+        if falls == rises:
+            self.drift = None
+        elif self.drift is None:
+            self.drift = now
+        elif now - self.drift >= EDGE_QUIET_S:
+            self.unreliable = True
+            logging.error('Power key lost edges before the PMIC (%d falls, %d rises since '
+                          'start); holds are refused until the service restarts', falls, rises)
 
     def tick(self, now, authorize=lambda: True):
         self.expire(now)
-        if self.down is not None and not self.fired:
-            elapsed = now - self.observed_down
-            self.light('countdown', max(0, 3 - elapsed))
-            pressed = self.down
-            if elapsed >= 3 and authorize() and self.down == pressed and self.down is not None:
-                self.fired = True
-                self.tap = None
-                try:
-                    self.poweroff()
-                except (OSError, subprocess.SubprocessError):
-                    # Stay up: a refused or unanswered request is reported, the
-                    # next full hold asks again, and a crash would only leave
-                    # the key without its handler during the restart.
-                    logging.exception('Power-off request failed')
-                    self.light('failed', 0)
-                    return
-                self.light('shutdown', 0)
+        self.watch_edges(now)
+        if not self.hold_poweroff or self.down is None or self.spent:
+            return  # without the switch no press ever arms: a long one ends as a cancel
+        elapsed = now - self.observed_down
+        if elapsed >= HOLD_MAX_S:
+            # Longer than any hold: most likely a release that never arrived.
+            # This press is finished; its eventual release does nothing.
+            self.spent, self.armed, self.tap = True, False, None
+            logging.warning('Power key down for %d s without a release; hold ignored', HOLD_MAX_S)
+            self.light('cancel', 0)
+            return
+        if self.armed:
+            return
+        self.light('countdown', max(0, HOLD_S - elapsed))
+        pressed = self.down
+        if elapsed >= HOLD_S and authorize() and self.down == pressed and self.down is not None:
+            self.armed = True
+            self.tap = None
+            self.light('release', 0)
+
+    def release_hold(self, duration):
+        delta = edge_delta(self.press_edges, self.edges())
+        if not HOLD_S <= duration < HOLD_MAX_S or delta != (0, 1) or self.unreliable:
+            # Another fall means the key was released and pressed again during
+            # this "hold": the release was lost, not held. Any rise but this
+            # release's, or a switch that loses edges, is no proof either.
+            logging.warning('Power-off hold refused: %.3f s, PMIC (falls, rises) %s%s',
+                            duration, delta, ', switch loses edges' if self.unreliable else '')
+            self.light('failed' if self.unreliable else 'cancel', 0)
+            return
+        try:
+            self.poweroff()
+        except (OSError, subprocess.SubprocessError):
+            # Stay up: a refused or unanswered request is reported, the next
+            # full hold asks again, and a crash would only leave the key
+            # without its handler during the restart.
+            logging.exception('Power-off request failed')
+            self.light('failed', 0)
+            return
+        self.light('shutdown', 0)
 
     def key(self, value, now, current_time=None):
         current_time = current_time or (lambda: now)
-        self.expire(current_time())
+        started = current_time()
+        self.expire(started)
+        self.last_key, self.drift = started, None
         if value == 1 and self.down is None:
-            self.down, self.fired = now, False
+            self.down, self.spent, self.armed = now, False, False
+            self.press_edges = self.edges()
             self.observed_down = max(now, current_time())
-            self.light('countdown', 3)
+            if self.hold_poweroff:
+                self.light('countdown', HOLD_S)
         elif value == 0 and self.down is not None:
             pressed = self.down
             duration = now - pressed
             self.down = None
-            if self.fired:
+            if self.spent:
+                return
+            if self.armed:
+                self.armed = False
+                self.release_hold(duration)
                 return
             if duration < 0 or duration >= 0.5:
                 self.tap = None
@@ -110,12 +310,13 @@ class Gestures:
                 return
             self.light('status', 0)
             if self.request and self.request[2] <= pressed <= now < self.request[0]:
-                if self.tap is not None and 0 <= now - self.tap <= 0.4:
+                if (self.tap is not None and
+                        TAP_GAP_US[0] <= round((pressed - self.tap) * 1_000_000) <= TAP_GAP_US[1]):
                     self.expire(current_time())  # final decision after callbacks
                     if not self.request:
                         return
                     reply = self.request[1]
-                    self.drop_request()  # consume before delivering
+                    self.end_request(current_time(), confirmed=True)  # consume first
                     reply('CONFIRMED')
                     return
                 self.tap = now
@@ -170,8 +371,9 @@ def power_key_down(fd):
 
 
 def serve(device, path, light, poweroff, configure_input=monotonic_input,
-          key_state=power_key_down, release_ownership=lambda: None):
-    g = Gestures(light, poweroff)
+          key_state=power_key_down, release_ownership=lambda: None, edges=pmic_edges,
+          indicate=lambda pending, ttl: None, hold_poweroff=False):
+    g = Gestures(light, poweroff, edges, indicate, hold_poweroff)
     decoder = Input(g, event_clock=True)
     sel = selectors.DefaultSelector()
     # No EVIOCGRAB: logind must still receive events for its fallback policy.
@@ -192,7 +394,7 @@ def serve(device, path, light, poweroff, configure_input=monotonic_input,
     def close(client):
         nonlocal owner
         if client is owner:
-            g.drop_request()
+            g.end_request(time.monotonic())
             owner = None
         sel.unregister(client)
         clients.pop(client)
@@ -215,6 +417,11 @@ def serve(device, path, light, poweroff, configure_input=monotonic_input,
             if not data:
                 raise RuntimeError('power key disconnected')
             now = time.monotonic()  # read may have been descheduled
+            if now - last_tick > .25:
+                # The service did not run: an armed hold must not end on a
+                # release queued during the pause, whatever its timestamps say.
+                g.cancel()
+                decoder.dropped = True
             if not failed:
                 decoder.feed(data, now, time.monotonic)
         return False
@@ -353,16 +560,27 @@ class PowerKeyOwnership:
         self.process.stdout.close()
 
 
-def main():
+def arguments(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', help='explicit evdev path; otherwise discover RK80x')
-    args = parser.parse_args()
+    parser.add_argument('--hold-poweroff', action='store_true',
+                        help='power off after a 3 s hold, ended by its release (default: off; '
+                             'a switch that loses a release and the next press fakes a hold)')
+    return parser.parse_args(argv)
+
+
+def main():
+    args = arguments()
     device = args.device or discover()
+    logging.warning('Power-off hold %s', 'on (--hold-poweroff)' if args.hold_poweroff else
+                    'off: holding the button does nothing in software')
+    indicate_request(False, 0)  # a condition left by a crashed daemon
     ownership = PowerKeyOwnership()
     try:
         serve(device, '/run/ceralive-button/control.sock', light_stub,
-              request_poweroff, release_ownership=ownership.release)
+              request_poweroff, release_ownership=ownership.release,
+              indicate=indicate_request, hold_poweroff=args.hold_poweroff)
     finally:
         ownership.release()
 

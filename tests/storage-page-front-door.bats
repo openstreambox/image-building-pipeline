@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as tmp:
     a.probes = lambda: None
     a.conditions = lambda: FATAL
     a.render = lambda items: None
-    a.apply = lambda top: None
+    a.apply = lambda top, items=(): None
     a.time.sleep = lambda seconds: os.kill(os.getpid(), signal.SIGTERM)
     calls.clear(); a.watch()
     assert calls.count(HAND_BACK) == 1 and calls[-1] == STOP_FALLBACK

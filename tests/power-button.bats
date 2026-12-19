@@ -12,9 +12,32 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_windows
   [ "$status" -eq 0 ]
 }
-@test "power button: release cancels and only full hold shuts down while live" {
-  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_holds Gestures.test_releasable_inhibitor_child
+@test "power button: double tap gap keeps a split press from confirming (recorded traces)" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_double_tap_gap Gestures.test_gap_bounds_in_event_time Gestures.test_recorded_traces
   [ "$status" -eq 0 ]
+}
+@test "power button: by default no hold of any length powers off; with --hold-poweroff a full hold does on its release" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_hold_switch Replays.test_switch_off_replays Socket.test_observed_hold_switch_off
+  [ "$status" -eq 0 ]
+}
+@test "power button: with --hold-poweroff a full hold powers off on its release, never while the key is down" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_holds Gestures.test_releasable_inhibitor_child Gestures.test_hold_needs_its_release
+  [ "$status" -eq 0 ]
+}
+@test "power button: with --hold-poweroff a single lost release or edge drift is refused; a merged pair still fires (recorded traces, PMIC edge counters)" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_hold_refused_after_a_second_pmic_fall Gestures.test_switch_losing_edges_refuses_holds Replays.test_lost_release_replay Replays.test_merged_presses_before_the_pmic Replays.test_pmic_edges_parser
+  [ "$status" -eq 0 ]
+}
+@test "power button: unconfirmed requests cool down (recorded request loop)" {
+  run python3 "$ROOT/tests/power-button-contract.py" Replays.test_takeover_loop_cooldown
+  [ "$status" -eq 0 ]
+}
+@test "power button: a pending request is an attention condition with its own LED pattern" {
+  run python3 "$ROOT/tests/power-button-contract.py" Replays.test_request_indication
+  [ "$status" -eq 0 ]
+  grep -q 'ReadWritePaths=-/run/ceralive/attention' "$ROOT/mkosi/runtime/power-button/ceralive-button.service"
+  ! grep -q '^After=.*ceralive-attention' "$ROOT/mkosi/runtime/power-button/ceralive-button.service"
+  grep -qx 'd /run/ceralive/attention 0755 root root -' "$ROOT/mkosi/runtime/power-button/ceralive-button.tmpfiles.conf"
 }
 @test "power button: fake evdev handles partial records, repeats and loss" {
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_decoder
@@ -50,6 +73,7 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
     VERSION=257 setup_power_button
     cmp "$1/mkosi/runtime/power-button/button.py" "$target/usr/local/lib/ceralive-button/button.py"
     grep -qx ceralive-button.service "$target/enabled"
+    cmp "$1/mkosi/runtime/power-button/ceralive-button.tmpfiles.conf" "$target/usr/lib/tmpfiles.d/ceralive-button.conf"
     test "$(stat -c %a "$target/etc/systemd/logind.conf.d/60-ceralive-button.conf")" = 644
     echo "accepted systemd 257"
     VERSION=250 setup_power_button
@@ -66,7 +90,7 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
 }
 
 @test "power button: scheduling pauses, batch boundaries and key-state uncertainty fail closed" {
-  run python3 "$ROOT/tests/power-button-contract.py" Socket.test_pause_between_read_and_tick Socket.test_split_batches Socket.test_current_key_released Socket.test_uncertain_key_state Socket.test_observed_hold
+  run python3 "$ROOT/tests/power-button-contract.py" Socket.test_pause_between_read_and_tick Socket.test_split_batches Socket.test_current_key_released Socket.test_uncertain_key_state Socket.test_observed_hold Socket.test_stall_after_arming
   [ "$status" -eq 0 ]
 }
 @test "power button: both tap edges follow admission and delivery precedes expiry" {

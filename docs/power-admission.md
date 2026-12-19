@@ -14,7 +14,7 @@ and the shutdown's own wait takes over ("How long a deliberate request waits").
 
 | Origin | How the broker knows | What it may ask | Its intent |
 | --- | --- | --- | --- |
-| Power button, completed 3 s hold | peer is root in exactly `ceralive-button.service` | power-off | the physical hold |
+| Power button, completed 3 s hold (only with `--hold-poweroff`, off by default) | peer is root in exactly `ceralive-button.service` | power-off | the physical hold |
 | CeraUI, after its own checks and dialog | peer is root in exactly `ceralive.service` | power-off, reboot | CeraUI's gate and the dialog's confirm |
 | Operator at a terminal: `ceralive-poweroff`, `ceralive-reboot` | root, or a member of `ceralive-power` (`ceralive`, and `ceralive-tailscale` on remote-access images) | power-off, reboot | a word typed on their own terminal |
 
@@ -369,11 +369,13 @@ The drain itself has no stop timeout (`TimeoutStopSec=infinity`). It enforces
 the stall rule itself, so there is nothing for systemd's timer to add. A
 systemd timer extended through `sd_notify` would cut dpkg if a notification
 were lost, which this rule forbids. Every other unit keeps its own stop timeout.
-Holding the power button until the PMIC cuts power (about 10 s) cuts at once.
+Holding the power button until the PMIC cuts power cuts at once: about 6 s on
+ROCK 5B+ by its register default, not yet read on Orange Pi 5 Plus
+(`power-button.md`, "The hardware hold").
 
 **When the broker refuses.** While a failure can't be recorded, or while a
 request's outcome is unknown (above), the broker refuses new requests, the
-button's hold included: the running button daemon sends its hold to the broker
+button's hold included (when switched on): the running button daemon sends its hold to the broker
 and shows its usual refusal. CeraUI shows that the box was not shut down, and
 the broker's `uncertain` notice when the record could be written. What works
 then:

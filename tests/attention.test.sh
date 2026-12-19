@@ -55,6 +55,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (a.LED, 'attention', 'fatal') in calls
     a.apply(None)
     assert (a.LED, 'attention', 'clear') in calls
+    # A pending power-button request takes the indicator over any severity,
+    # and only that producer may ask for its pattern.
+    request = dict(base, id='power-button-request', severity='warn', led='request')
+    assert a.validate(request, time.time())['led'] == 'request'
+    try:
+        a.validate(dict(base, led='request'), time.time())
+        raise AssertionError('another producer used the request pattern')
+    except ValueError:
+        pass
+    calls.clear()
+    a.apply(items[0], [items[0], a.validate(request, time.time())])
+    assert calls == [(a.LED, 'attention', 'request')], calls
+    calls.clear()
+    a.apply(items[0], [items[0]])
+    assert calls == [(a.LED, 'attention', 'fatal')], calls
     import unittest.mock as mock
     states={'ceralive.service':'inactive','ceralive-portal.socket':'inactive','ceralive-data-ready.service':'failed'}
     def control(*args):
@@ -86,10 +101,13 @@ printf 'none [heartbeat] timer\n' >"$work/leds/blue:status/trigger"
 printf '[mmc0] timer\n' >"$work/leds/mmc0::/trigger"
 printf '[default-on] timer\n' >"$work/leds/red:power/trigger"
 export CERALIVE_LED_CLASS_DIR="$work/leds" CERALIVE_LED_ATTENTION_STATE="$work/led-state" CERALIVE_LED_WAIT=0
-for severity in info warn critical fatal; do
+for severity in info warn critical fatal request; do
   bash mkosi/runtime/ceralive-led-status.sh attention "$severity"
   grep -qx timer "$work/leds/blue:status/trigger"
 done
+grep -qx 100 "$work/leds/blue:status/delay_on"
+grep -qx 100 "$work/leds/blue:status/delay_off"
+bash mkosi/runtime/ceralive-led-status.sh attention fatal
 grep -qx 1000 "$work/leds/blue:status/delay_on"
 grep -qx 3000 "$work/leds/blue:status/delay_off"
 bash mkosi/runtime/ceralive-led-status.sh attention clear
