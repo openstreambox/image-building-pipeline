@@ -156,10 +156,12 @@ agree:
   creates an empty file, `/run/ceralive-power/failed.<id>`; an empty file still
   fits on a full `/run`. A restarted broker that finds `admitted`, `waiting` or
   `stuck` together with that file records the failure instead of resuming, so a
-  request whose clients were told `FAILED` never reaches logind later. The file
-  goes once the failure is recorded. If even that file can't be created, clients
-  are told so: `FAILED … (not recorded yet; until it is, a broker restart would
-  resume the request)`.
+  request whose clients were told `FAILED` never reaches logind later. A mark
+  that can't be looked up (an error other than a missing file) counts as one.
+  The file goes once the failure is recorded. If even that file can't be
+  created (say `/run` is out of inodes), it is tried again each second, and
+  clients are told `UNCERTAIN … (neither the failure nor a mark could be
+  recorded; a broker restart would resume the request)`, not `FAILED`.
 - A finished request (`failed`, `submitted`) is kept for 24 hours of boot time
   (`CLOCK_BOOTTIME`, with the boot id; a wall-clock correction doesn't age it);
   anything else is never dropped. A reader that tracks an id, like CeraUI, reads
@@ -385,7 +387,9 @@ While the broker is held up before dpkg's lock (its fence can't be written, or
 the update lock is held or can't be taken), it doesn't take dpkg's lock, but it
 still looks for a holder: it finds the lock file's device and inode in the
 kernel's lock table (`/proc/locks`) and reads each holder's cgroup. A holder
-outside the update units (the same names and patterns as the writer units) adds
+outside the update units (a system unit directly under `system.slice` with
+one of the writer units' names or patterns; a user manager's unit of the same
+name doesn't count, since it isn't ordered before the drain) adds
 `package-install (dpkg, <unit>)` to the wait and gives the request the 2-hour
 bound; apt run by an update unit keeps the 15-minute one, since the drain waits
 for it. A lock file that exists but can't be examined, or a lock table that
@@ -476,12 +480,14 @@ stops its unit.
   leaking a descriptor, and dpkg held outside the update units, a dpkg lock that
   can't be opened and one that can't be taken each still waiting at 900 s and
   sent at 7200 s (with the package-bound text). dpkg held outside the update
-  units behind a held update lock or an unwritable fence also waits 7200 s;
-  held by an update unit it keeps 900 s. A `submitting` record that can't be
+  units behind a held update lock or an unwritable fence also waits 7200 s,
+  and so does one held by a user service named like an update unit; held by
+  an update unit it keeps 900 s. A `submitting` record that can't be
   written at the bound fails the request with its locks released, also when
   the writes end at 899 s; a failure told before a broker restart is recorded,
-  not submitted, after it; a failure that can't even be marked tells clients a
-  restart would resume it; a refusal is recorded when the broker fence can't be
+  not submitted, after it, also when its mark can only be made on a retry or
+  can't be looked up; a failure that can't even be marked is `UNCERTAIN` to
+  clients and resumed after a restart; a refusal is recorded when the broker fence can't be
   removed; and the broker's default clock is `CLOCK_BOOTTIME`.
 - `CERALIVE_POWER_TEST_CONTAINER=<name> tests/real-power-admission.sh [--shutdown]`
   runs against real systemd 257, logind, polkit, OpenSSH and RAUC in a disposable

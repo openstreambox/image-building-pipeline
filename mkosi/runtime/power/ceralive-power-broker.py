@@ -361,13 +361,13 @@ def executing_writer_units(runner=run):
     return busy
 
 
-def holder_unit(pid, proc=None):
-    """The systemd unit or scope whose cgroup holds this process, or None."""
+def holder_cgroup(pid, proc=None):
+    """The cgroup v2 path that holds this process (`/system.slice/x.service`), or None."""
     try:
         with open(os.path.join(proc or LOCK_PROC, str(pid), 'cgroup')) as source:
             for line in source:
                 if line.startswith('0::'):
-                    return line.strip().rsplit('/', 1)[-1] or None
+                    return line[3:].strip() or None
     except OSError:
         pass
     return None
@@ -398,9 +398,12 @@ def dpkg_held_outside_writer_units(proc=None):
         pid = fields[fields.index(key) - 1]
         if pid == str(os.getpid()):
             continue
-        unit = holder_unit(pid, proc) if pid.isdigit() else None
-        if unit and any(fnmatch.fnmatchcase(unit, name) for name in WRITER_UNITS + WRITER_UNIT_PATTERNS):
-            continue  # an update unit's own apt: ordered before the drain
+        cgroup = holder_cgroup(pid, proc) if pid.isdigit() else None
+        parent, _, unit = (cgroup or '').rpartition('/')
+        if parent == '/system.slice' and any(fnmatch.fnmatchcase(unit, name)
+                                             for name in WRITER_UNITS + WRITER_UNIT_PATTERNS):
+            continue  # an update unit's own apt: a system unit ordered before the drain
+        # A unit of that name elsewhere (a user manager's) isn't ordered before it.
         item = f'package-install (dpkg, {unit or "pid " + pid})'
         if item not in outside:
             outside.append(item)
@@ -511,6 +514,18 @@ def read_fence(owner):
         return None
     except OSError:
         return 'unknown'
+
+
+def failure_marked(request_id):
+    """Whether a failure mark exists. One that can't be looked up counts: a
+    request whose failure may have been told is never resumed."""
+    try:
+        os.stat(failure_mark(request_id))
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        log(f'could not look up the failure mark of {request_id}: {error}; not resumed')
+    return True
 
 
 def failure_mark(request_id):
@@ -1428,7 +1443,7 @@ class Broker:
             else:
                 # Counted from now, and recorded, so the next restart keeps it.
                 self.committed['admitted'] = round(boot_clock(), 3)
-            if state in ('admitted', 'waiting', 'stuck') and os.path.exists(failure_mark(record['id'])):
+            if state in ('admitted', 'waiting', 'stuck') and failure_marked(record['id']):
                 # Its failure was told before this restart and couldn't be recorded.
                 self.committed['marked'] = True
                 self.fail('not submitted: the submission could not be recorded at its bound '
@@ -1489,10 +1504,13 @@ class Broker:
         recorded under its id; until then it stays (stage `failing`, retried by
         the committer) and no newer request can replace it. With `mark`, the
         failure of a request whose record still says waiting is also marked
-        (failure_mark) before anyone is told."""
+        (failure_mark) before anyone is told; a mark that can't be made is
+        tried again with each retry, and while neither the mark nor the record
+        exists, clients are told the outcome is uncertain, since a broker
+        restart would resume the request."""
         failed = self.committed
         failed['stage'], failed['failure'] = 'failing', detail
-        if mark:
+        if mark or failed.get('marked') is False:
             try:
                 os.close(os.open(failure_mark(failed['id']), os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600))
                 failed['marked'] = True
@@ -1505,8 +1523,8 @@ class Broker:
                 failed['told'] = True
                 if failed.get('marked') is False:
                     # Nothing durable says it failed: a restart would resume it.
-                    self.notify('failed', f'{detail} (not recorded yet; until it is, a broker restart '
-                                          'would resume the request)')
+                    self.notify('uncertain', f'{detail} (neither the failure nor a mark could be recorded; '
+                                             'a broker restart would resume the request)')
                 else:
                     self.notify('failed', f'{detail} (not recorded yet; the broker keeps this request until it is)')
                 for request in list(self.waiters):

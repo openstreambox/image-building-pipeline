@@ -802,11 +802,24 @@ class AdmissionBound(Draining):
     def test_an_update_units_own_dpkg_keeps_the_bound(self):
         self.hold_update_lock()
         self.hold_dpkg_elsewhere()
-        with patch.object(broker, 'holder_unit', lambda pid, proc=None: 'ceralive-support-deb-ab12.service'):
+        with patch.object(broker, 'holder_cgroup', lambda pid, proc=None: '/system.slice/ceralive-support-deb-ab12.service'):
             conn, got = self.admit('ceralive.service', b'REBOOT\n')
             request_id = self.broker.committed['id']
             self.wait_until_just_before_the_bound()
             self.assert_went_ahead(request_id, 'update lock', 'org.freedesktop.login1.Manager.RebootWithFlags', conn, got)
+
+    def test_a_user_service_named_like_an_update_unit_waits_the_package_bound(self):
+        self.hold_update_lock()
+        self.hold_dpkg_elsewhere()
+        user = '/user.slice/user-1000.slice/user@1000.service/app.slice/ceralive-software-update.service'
+        with patch.object(broker, 'holder_cgroup', lambda pid, proc=None: user):
+            self.admit('ceralive-button.service')
+            self.pump(lambda: False, rounds=5)
+            self.clock[0] += self.BOUND + 60
+            self.pump(lambda: False, rounds=5)
+            self.assertEqual(self.system.submissions(), [], 'a user service taken for an update unit')
+            self.clock[0] += broker.PACKAGE_BOUND_S - self.BOUND - 60
+            self.assertTrue(self.pump(lambda: self.system.submissions()))
 
     def test_an_update_lock_that_cannot_be_taken_goes_ahead_at_the_bound(self):
         real = fcntl.flock
@@ -940,17 +953,68 @@ class AdmissionBound(Draining):
         self.assertEqual(self.system.submissions(), [], 'a failure already told was submitted after a restart')
         self.assertFalse(os.path.exists(broker.failure_mark(request_id)))
 
-    def test_an_unmarkable_failure_says_a_restart_would_resume_it(self):
+    def fail_unmarked_at_the_bound(self):
+        """Fails at the bound with neither the record nor the mark writable;
+        returns the request id and the client's lines."""
         self.system.installing = True
         conn, got = self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
         self.wait_until_just_before_the_bound()
         gone = os.path.join(self.scratch_dir(), 'gone')
         with self.full_run(), patch.object(broker, 'failure_mark', lambda request_id: os.path.join(gone, request_id)):
             self.clock[0] += 1
             lines = list(got)
             self.assertTrue(self.pump(lambda: lines.extend(self.lines(conn)) or
-                                      any(l.startswith('FAILED') for l in lines)))
-        self.assertTrue(any('a broker restart would resume the request' in l for l in lines), lines)
+                                      any(l.split(' ', 1)[0] in ('FAILED', 'UNCERTAIN') for l in lines)))
+        return request_id, lines
+
+    def test_an_unmarkable_failure_is_uncertain_and_a_restart_resumes_it(self):
+        request_id, lines = self.fail_unmarked_at_the_bound()
+        told = [l for l in lines if l.split(' ', 1)[0] in ('FAILED', 'UNCERTAIN')]
+        self.assertTrue(told[0].startswith('UNCERTAIN '), told)
+        self.assertIn('a broker restart would resume the request', told[0])
+        self.assertFalse(any(l.startswith('FAILED') for l in lines), 'told FAILED with nothing durable')
+        self.broker.release()
+        self.broker = self.new_broker()  # restarted while nothing records the failure
+        self.assertEqual(self.persisted(request_id)['state'], 'waiting', 'resumed, as the client was told it might be')
+
+    def test_a_mark_that_could_not_be_made_is_made_on_a_retry(self):
+        self.system.installing = True
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.wait_until_just_before_the_bound()
+        real = broker.failure_mark
+        blocked = [True]
+        def mark(request_id):
+            return os.path.join(self.scratch_dir(), 'gone', request_id) if blocked[0] else real(request_id)
+        with self.full_run(), patch.object(broker, 'failure_mark', mark):
+            self.clock[0] += 1
+            self.assertTrue(self.pump(lambda: self.broker.committed.get('marked') is False))
+            blocked[0] = False  # an inode came free; the record still can't be written
+            self.assertTrue(self.pump(lambda: os.path.exists(real(request_id))), 'the mark was never retried')
+        self.system.installing = False
+        self.broker.release()
+        self.broker = self.new_broker()
+        self.assertTrue(self.pump(lambda: self.broker.committed is None))
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [])
+        self.assertEqual(self.persisted(request_id)['state'], 'failed')
+
+    def test_a_mark_that_cannot_be_looked_up_is_not_resumed(self):
+        self.system.installing = True
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.pump(lambda: False, rounds=5)
+        self.system.installing = False
+        self.broker.release()
+        blocker = os.path.join(self.scratch_dir(), 'not-a-dir')
+        Path(blocker).write_text('')  # looking a mark up below a file fails with ENOTDIR
+        with patch.object(broker, 'failure_mark', lambda request_id: os.path.join(blocker, request_id)):
+            self.broker = self.new_broker()
+            self.assertTrue(self.pump(lambda: self.broker.committed is None))
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.system.submissions(), [], 'resumed without knowing whether its failure was told')
+        self.assertEqual(self.persisted(request_id)['state'], 'failed')
 
     def test_a_refusal_is_recorded_when_the_fence_cannot_be_removed(self):
         fences = os.path.join(self.scratch_dir(), 'fence.d')
