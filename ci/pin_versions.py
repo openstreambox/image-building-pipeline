@@ -52,23 +52,25 @@ def release_version(value: str) -> str:
     # Only known observation/build suffixes are discarded; +ceralive.N is ordered.
     version = re.sub(r"(?:\+[0-9a-f]{7,40}|-\d{8}T\d{6}\.[0-9a-f]{7,40})$", "", version)
     # A downstream rebuild is ordered too: ~ceralive.N+osbM of a released modem-stack source,
-    # and X.Y.Z+osbM of a bare release (the srtla sender). Each sorts above the release it was
-    # rebuilt from and below the next upstream version, so a newer release still reads STALE.
-    if not re.fullmatch(r"\d+\.\d+\.\d+(?:\+osb[1-9]\d*|\+ceralive\.\d+|-\d+~ceralive\.\d+(?:\+osb[1-9]\d*)?)?",
-                        version):
+    # and X.Y.Z+osbM or X.Y.Z+gitYYYYMMDD.<commit>.osbM of a bare release (the srtla sender and
+    # the engine). Each sorts above the release it was rebuilt from and below the next upstream
+    # version, so a newer release still reads STALE.
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:\+(?:git\d{8}\.[0-9a-f]{7,40}\.)?osb[1-9]\d*|\+ceralive\.\d+"
+                        r"|-\d+~ceralive\.\d+(?:\+osb[1-9]\d*)?)?", version):
         raise PinError(f"unsupported version: {value!r}")
     return version
 
 
-# The only package pins that may name a bare downstream rebuild (X.Y.Z+osbN). Any other
-# package, architecture, platform row or registry pin with that form is refused, so the guard's
+# The only package pins that may name a bare downstream rebuild (X.Y.Z+osbN, or
+# X.Y.Z+gitYYYYMMDD.<commit>.osbN for a build from a commit after X.Y.Z). Any other package,
+# architecture, platform row or registry pin with that form is refused, so the guard's
 # rebuilt-from comparison cannot quietly accept an unreviewed fork build.
-BARE_REBUILD_PINS: Final = frozenset({("srtla", "arm64")})
-_BARE_REBUILD = re.compile(r"(\d+\.\d+\.\d+)\+osb[1-9]\d*")
+BARE_REBUILD_PINS: Final = frozenset({("srtla", "arm64"), ("cerastream", "arm64")})
+_BARE_REBUILD = re.compile(r"(\d+\.\d+\.\d+)\+(?:git\d{8}\.[0-9a-f]{7,40}\.)?osb[1-9]\d*")
 
 
 def rebuilt_from(value: str) -> str:
-    """The release a downstream X.Y.Z+osbM rebuild was made from; any other version as is."""
+    """The release a downstream X.Y.Z+osbM (or +git…osbM) rebuild was made from; any other version as is."""
     version = release_version(value)
     match = _BARE_REBUILD.fullmatch(version)
     return match[1] if match else version

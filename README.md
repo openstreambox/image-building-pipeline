@@ -962,13 +962,17 @@ to both architectures. When release builds produce different Debian versions per
 architecture, `package[amd64]=version` and `package[arm64]=version` override that
 generic entry. Resolution remains exact: the selected version is matched against
 the GPG-verified architecture index before its `.deb` is downloaded. The
-exceptions are two arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
+exceptions are three arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
 `1.24.2-2~ceralive.3+osb3`, with the fm350gl `+CGCONTRDP` fix, the two-digit AcT
 `+CREG`/`+CGREG`/`+CEREG` fix and the fm350gl radio cycle after `CME 5847`
 ([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb3--2026-12-01)),
-and the sender `srtla` `4.2.0+osb2`, with reloaded-uplink registration, fresh-link
-probation, signal handlers installed before startup and reload lookups off the packet loop
-([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb2-2026-11-30)).
+and the sender `srtla` `4.3.0+git20261218.e4fa335.osb5`, the fork's sender on 4.3.0
+with fresh-link probation, non-blocking reload joins, stall detection on SRT ACK
+evidence and bounded REG3 waits
+([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-on-430-osb5-2026-12-19)),
+and the engine `cerastream` `2026.12.0+osb1`, 2026.12.0 with the later bitrate
+and egress fixes
+([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-2026120osb1-2026-12-19)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
 Every package a build takes from `--first-party-local-debs` is pinned in the
@@ -976,10 +980,10 @@ image to the version it installed (`/etc/apt/preferences.d/ceralive-local-overri
 priority 1001), so a newer apt.ceralive.tv build of the same name never becomes
 the candidate and the device never offers it as a package update.
 
-The engine pin is `cerastream=2026.12.0`, the minimum version required by
-CeraUI v2026.12.0. The engine provides
+The engine pin is `cerastream=2026.12.0` (arm64 takes the `+osb1` build of it
+above), the minimum version required by CeraUI v2026.12.0. The engine provides
 `cerastream-ipc-1` and depends on `gstreamer1.0-libuvcsrc`. The Rust sender is
-pinned to `srtla=4.3.0`; see the
+pinned to `srtla=4.3.0` (arm64 takes the osb5 build of it above); see the
 [December 5 pin receipt](docs/first-party-pin-currency.md#cerastream-and-srtla-pin-receipt-2026-12-05).
 The RK3588 plugin pin is `1.14.4+ceralive.7`, retaining its platform-layer
 URL+SHA route; both the superseded `.6` fork row and the original Radxa row are

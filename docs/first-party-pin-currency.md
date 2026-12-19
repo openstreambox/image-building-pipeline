@@ -475,9 +475,101 @@ the network and AKM (CVE-2026-78807).
 | `libnm0_1.52.1-1+ceralive.1_arm64.deb` | `49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce` |
 | `wpasupplicant_2.10-24+deb13u2+ceralive.1_arm64.deb` | `16011666873f1212579c155314e7310ff92fd49cfedae6949ffed908c1deb9dc` |
 
+## Downstream engine rebuild 2026.12.0+osb1 (2026-12-19)
+
+On arm64 the image selects `cerastream` `2026.12.0+osb1`. amd64 keeps
+CeraLive's `2026.12.0`. The build is CeraLive's v2026.12.0 plus the 16 commits
+merged on its main branch after the tag (control, preview and plugin lifetime
+fixes and the adaptive bitrate recovery), and five engine fixes on top:
+
+- bitrate: the adaptive balancer no longer rises or holds back a cut while the
+  link is congested, and an adaptive increase at the floor is vetoed while the
+  emergency threshold holds;
+- egress: a socket the stall detector holds survives a short cut, and a held
+  socket is probed so a returning uplink releases the hold.
+
+- **Source:** commit `c61ab56ea97762bc5ecd8a4e25e9244bba5b90c9`, 21 commits
+  after tag v2026.12.0, which is an ancestor. IPC `SCHEMA_VERSION` is `0.32.0`,
+  the same as in 2026.12.0, and `Provides` and `Depends` match the upstream
+  package exactly.
+- **Build:** the release workflow's own build, GLIBC floor, packaging and smoke
+  steps for arm64, run twice in a Trixie arm64 container from a dated Debian
+  snapshot with `SOURCE_DATE_EPOCH` set to the commit time. The two packages are
+  identical. The smoke step's `dpkg-deb -c | grep -q` was run as
+  `grep >/dev/null`, because `grep -q` exits on the first match and the listing
+  then dies of SIGPIPE under `pipefail`. The check itself is the same.
+- **Package check:** in a clean Trixie arm64 container it installs with
+  `libsrt1.5-ceralive` and `gstreamer1.0-libuvcsrc`, `cerastream --version`
+  prints `2026.12.0+c61ab56`, nothing is missing from `ldd`, and the
+  `fallbackswitch`, `interaudiosrc` and `interaudiosink` elements load. A
+  downgrade to the upstream 2026.12.0 package, the upgrade back, a remove, an
+  install over the left configuration and a purge each leave the expected
+  package and binary, and an edited `/etc/cerastream.toml` is kept.
+- **CeraUI contract:** CeraUI requires `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. This package meets both.
+- **Ordering:** `2026.12.0 < 2026.12.0+osb1 < 2026.12.0+osb2 < 2026.12.1`, and
+  `2026.12.0-1 < 2026.12.0+osb1`. The pin-currency check compares it with the
+  `2026.12.0` release it was built from, the same release amd64 pins.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as the sender rebuilds below.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb1_arm64.deb` | `afee1dbae40457af4c9403ed6db040e63a84d41276bb2e4d1fad951ef87e593f` |
+
+## Downstream srtla sender rebuild on 4.3.0, osb5 (2026-12-19)
+
+On arm64 the image now selects `srtla` `4.3.0+git20261218.e4fa335.osb5`, the
+fork's sender on CeraLive's v4.3.0. amd64 keeps CeraLive's `4.3.0`. Both
+architectures now carry the same upstream release, where arm64 was a 4.2.0
+rebuild before. The `+osb2` changes below are part of this build. It adds 95
+commits on top of tag v4.3.0, which is an ancestor, so nothing in 4.3.0 is lost.
+In broad groups:
+
+- reload: joining newly added uplinks without blocking forwarding, keeping a
+  delivering link until its successor delivers, and resending a removed link's
+  unreported packets on the others;
+- stall detection: a path that dies while its link stays associated is judged
+  on SRT ACK evidence and the path RTT, with bounded in-transit allowance;
+- fresh uplinks: data probes hold them until they prove delivery, and they get
+  a start window after registration;
+- registration: group checks, `REG_NGP` re-registration and a bounded REG3 wait
+  for a join, plus revocation of REG3 grants when the group is gone;
+- `--receiver-ipv6` to pin an IPv4 and IPv6 receiver pair, and the bind map
+  applied to each link reported in its sample.
+
+- **Source:** tag `v4.3.0+git20261218.e4fa335.osb5` on
+  [openstreambox/srtla-send-rs](https://github.com/openstreambox/srtla-send-rs)
+  at `d39419954d49d633ab4feb928a6ff82a484efe90`. The version names the last code
+  commit, `e4fa335`; the tagged commit on top only sets the crate version in
+  `Cargo.toml` and `Cargo.lock`.
+- **Tests at that commit:** release build, fmt, clippy, the test suite, loom,
+  the Miri subset, cargo-audit and cargo-deny all pass.
+- **Build:** the Bookworm arm64 recipe of the `+osb1` receipt below, offline,
+  twice. The two packages and executables are identical. Highest imported glibc
+  symbol version: `GLIBC_2.34`.
+- **On hardware:** `srtla_send -v` prints
+  `4.3.0+git20261218.e4fa335.osb5 [srtla_send]` on a ROCK 5B+, and this package
+  passed the sender's bonding and recovery runs there.
+- **CeraUI contract:** command line, capability document, stats file, control
+  socket and the reload interface are those of 4.3.0, with additions only.
+- **Ordering:** `4.3.0 < 4.3.0+git20261218.e4fa335.osb5 < 4.3.1`. The
+  pin-currency check compares it with the `4.3.0` release it was built from, the
+  same release amd64 pins, so the provenance registry still names one sender
+  release.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `srtla_4.3.0+git20261218.e4fa335.osb5_arm64.deb` | `500694e11cb154bb49f6800a92c4bd1998c37a66ba14d086d693956f88e6431f` |
+
+Executable `usr/bin/srtla_send`:
+`7c19b80364fca7451eb8f5ae5f186a4c05b20f48eca0102792bf9ae82fbc6d2c`.
+
 ## Downstream srtla sender rebuild +osb2 (2026-11-30)
 
-On arm64 the image now selects `srtla` `4.2.0+osb2`: the `+osb1` sender below
+Until the osb5 receipt above, arm64 selected `srtla` `4.2.0+osb2`: the `+osb1` sender below
 plus two more fork changes.
 
 - [openstreambox/srtla-send-rs#18](https://github.com/openstreambox/srtla-send-rs/pull/18)
