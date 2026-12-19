@@ -642,7 +642,8 @@ EOF
 # The x86 assembler lands rootfs_a through the same write_slot_region. A sparse dd
 # alone would seek over the slot image's zero blocks and leave whatever bytes
 # systemd-repart (or anything before it) put in that range. Dirty p2 right after
-# repart and require it to read back exactly as a clean build's p2, still sparse.
+# repart and require it to read back exactly as the slot image the assembler
+# formatted (captured by an mkfs.ext4 pass-through), still sparse.
 @test "x86 assembly punches rootfs_a before its sparse write: no stale bytes survive" {
   local cmd
   for cmd in sgdisk systemd-repart mkfs.ext4 fallocate; do

@@ -82,6 +82,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 source "${HERE}/common.sh"
 
+# do_write stages blobs here; the identity and readback checks die() on a bad
+# blob, so the EXIT trap removes it then. This script is always executed, never
+# sourced. The path is read at exit, never pasted into the trap's code.
+WORK_DIR=""
+cleanup_work_dir() { [[ -z "${WORK_DIR}" ]] || rm -rf -- "${WORK_DIR}"; }
+trap cleanup_work_dir EXIT
+
 # ---------------------------------------------------------------------------
 # FROZEN on-disk geometry (docs/partition-contract.md §3 + T1 spike).
 # Sectors are 512 B. The gap is [0 .. GAP_END_SECTOR); p1 boot starts at its end.
@@ -311,10 +318,7 @@ do_write() {
 
   # Stage loose blobs from any .deb under the BSP dir (Armbian U-Boot package).
   local work; work="$(mktemp -d)"
-  # The identity and readback checks below die() on a bad blob; this script is
-  # always executed, never sourced, so an EXIT trap removes the extracted blobs then.
-  # shellcheck disable=SC2064
-  trap "rm -rf '${work}'" EXIT
+  WORK_DIR="${work}"
   extract_debs "${bsp_dir}" "${work}"
 
   local blob_name sector ddbs sha pkg version blob size
