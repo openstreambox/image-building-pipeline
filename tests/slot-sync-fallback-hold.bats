@@ -51,7 +51,6 @@ held() {
   [ "$status" -eq 0 ]
   jq -e '.would_refuse and .refuse_reason == "fallback-hold"' <<<"$output"
   [ ! -e "${FIXTURE}/state/healthy-boots-A" ]
-  grep -Fxq 'ExecStartPost=-/usr/libexec/ceralive/ceralive-slot-sync observe'     "${REPO}/mkosi/runtime/ceralive-mark-good.service"
   run mirror observe
   [ "$status" -eq 0 ]
   [ ! -e "${FIXTURE}/mirror-writes" ]
@@ -137,6 +136,114 @@ SH
   [ "$(cat "${FIXTURE}/eligibility")" = good ]
   run mirror confirm
   [ "$status" -eq 0 ]
+  run stage_run
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .state "${FIXTURE}/state/kernel-state.json")" = staged ]
+}
+
+uptime_at() { printf '%s.00 1.00\n' "$1" >"${CERALIVE_SLOT_SYNC_UPTIME_FILE}"; }
+counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaaaaa-' || true; }
+
+@test "the boot is counted ten minutes in by a timer, not by the confirmation itself" {
+  [ -z "$(grep '^ExecStartPost=' "${REPO}/mkosi/runtime/ceralive-mark-good.service")" ]
+  local unit="${REPO}/mkosi/runtime/ceralive-slot-sync-observe"
+  grep -Fxq 'OnBootSec=10min' "${unit}.timer"
+  grep -Fxq 'WantedBy=timers.target' "${unit}.timer"
+  grep -Fxq 'ExecStart=/usr/libexec/ceralive/ceralive-slot-sync observe' "${unit}.service"
+  grep -Fxq 'ExecCondition=/usr/bin/systemctl is-active --quiet ceralive-mark-good.service' "${unit}.service"
+  [ -z "$(grep '^\[Install\]' "${unit}.service")" ]
+  grep -Fq 'enable_service ceralive-slot-sync-observe.timer' "${REPO}/mkosi/customize/postinst.d/persistence.sh"
+  grep -Fxq 'readonly STABLE_UPTIME_SEC=600' "${CERALIVE_SLOT_SYNC_LIB}"
+}
+
+@test "a boot that crashes or restarts its app before the stability gate is never counted" {
+  # Confirmed but not yet ten minutes up (a reset after this never reaches the timer).
+  uptime_at 599
+  run mirror observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-stability-pending* ]]
+  [ "$(counted)" -eq 0 ]
+  uptime_at 700
+  # The app crashed after confirmation and systemd restarted it.
+  run env APP_RESTARTS=1 APP_ENTER=400000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  # A restart by hand resets NRestarts but not the invocation the healthcheck confirmed.
+  run env APP_ENTER=400000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  local state
+  for state in failed activating; do
+    run env APP_STATE="${state}" RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+    [ "$status" -eq 75 ]
+    [[ "$output" == *boot-unstable* ]]
+  done
+  # The healthcheck never confirmed this boot.
+  run env MARK_GOOD_STATE=inactive MARK_GOOD_ENTER=0 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  # A hung main loop: last pulse 100 s ago with WatchdogSec=20s (limit 10 s + 10 s).
+  run env APP_WATCHDOG=20s APP_PULSE=600000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  # systemd cannot answer.
+  run env MARK_GOOD_ENTER=unknown RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-stability-unreadable* ]]
+  [ "$(counted)" -eq 0 ]
+  [ ! -e "${FIXTURE}/mirror-writes" ]
+  uptime_at 300
+  run mirror check
+  [ "$status" -eq 0 ]
+  jq -e '(.boot_stable | not) and .would_refuse and .refuse_reason == "boot-stability-pending"' <<<"$output"
+}
+
+@test "a stable boot is counted once; crashed boots in between do not count toward three" {
+  # Fresh pulse (4 s old) with a 20 s watchdog: stable.
+  run env APP_WATCHDOG=20s APP_PULSE=696000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" observe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1/3 healthy boots"* ]]
+  run mirror observe
+  [ "$status" -eq 0 ]
+  [ "$(counted)" -eq 1 ]
+  healthy_boot 2
+  run env APP_RESTARTS=2 APP_ENTER=500000000 RAUC_BIN="${WORK}/mirror-rauc" "${CERALIVE_SLOT_SYNC_LIB}" run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  healthy_boot 3
+  uptime_at 120
+  run mirror run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-stability-pending* ]]
+  [ "$(counted)" -eq 1 ]
+  uptime_at 700
+  held 2
+  healthy_boot 4
+  run mirror check
+  jq -e '.boot_stable and (.would_refuse | not)' <<<"$output"
+  run mirror run
+  [ "$status" -eq 0 ]
+  [ "$(counted)" -eq 3 ]
+}
+
+@test "a confirmed hold still never overwrites the other slot before the boot proved stable" {
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  uptime_at 300
+  run mirror run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-stability-pending* ]]
+  [ ! -e "${FIXTURE}/mirror-writes" ]
+  run stage_run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-stability-pending* ]]
+  [ ! -e "${FIXTURE}/state/kernel-state.json" ]
+  [ -z "$(grep 'mark-bad' "${FIXTURE}/events")" ]
+  uptime_at 700
+  APP_ENTER=500000000 run stage_run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *boot-unstable* ]]
+  [ ! -e "${FIXTURE}/state/kernel-state.json" ]
   run stage_run
   [ "$status" -eq 0 ]
   [ "$(jq -r .state "${FIXTURE}/state/kernel-state.json")" = staged ]

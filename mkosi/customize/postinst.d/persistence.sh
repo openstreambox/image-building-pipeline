@@ -717,16 +717,20 @@ setup_slot_sync() {
   log "installing verified local slot mirror (ceralive-slot-sync)"
   local src="${CERALIVE_RUNTIME_SRC:-}"
   local artifact
-  for artifact in ceralive-slot-sync.sh ceralive-slot-sync.service ceralive-slot-sync.exclude; do
+  for artifact in ceralive-slot-sync.sh ceralive-slot-sync.service ceralive-slot-sync.exclude \
+    ceralive-slot-sync-observe.service ceralive-slot-sync-observe.timer; do
     [[ -n "${src}" && -f "${src}/${artifact}" ]] \
       || die "slot-sync source not found: ${src}/${artifact} (is \$SRCDIR/runtime mounted?)"
   done
   install -D -m 0755 "${src}/ceralive-slot-sync.sh" /usr/libexec/ceralive/ceralive-slot-sync
   install -D -m 0644 "${src}/ceralive-slot-sync.exclude" /usr/lib/ceralive/slot-sync.exclude
   install -D -m 0644 "${src}/ceralive-slot-sync.service" /etc/systemd/system/ceralive-slot-sync.service
+  install -D -m 0644 "${src}/ceralive-slot-sync-observe.service" /etc/systemd/system/ceralive-slot-sync-observe.service
+  install -D -m 0644 "${src}/ceralive-slot-sync-observe.timer" /etc/systemd/system/ceralive-slot-sync-observe.timer
   install -D -m 0644 "${src}/ceralive-slot-mirror-lib.sh" /usr/lib/ceralive/ceralive-slot-mirror-lib.sh
   install -D -m 0644 "${src}/ceralive-kernel-state-lib.sh" /usr/lib/ceralive/ceralive-kernel-state-lib.sh
   install -D -m 0755 "${src}/ceralive-kernel-stage.sh" /usr/lib/ceralive/ceralive-kernel-stage
+  enable_service ceralive-slot-sync-observe.timer
 }
 
 # Guarded boot.scr sync: the image build ships a compiled boot.scr under

@@ -42,7 +42,24 @@ case "${tool}" in
       *) exit 2 ;;
     esac ;;
   busctl) printf 's "%s"\n' "${TEST_RAUC_OPERATION:-idle}" ;;
-  systemctl) [[ "${HAWKBIT_ACTIVE:-0}" == 1 ]] && exit 0; exit 3 ;;
+  systemctl)
+    # The boot stability gate: by default a boot confirmed at 200 s whose app
+    # started at 100 s and has not restarted since (tests override fields).
+    if [[ "$1" == show ]]; then
+      case "$2" in
+        ceralive-mark-good.service)
+          printf 'ActiveState=%s\nActiveEnterTimestampMonotonic=%s\n' \
+            "${MARK_GOOD_STATE:-active}" "${MARK_GOOD_ENTER:-200000000}" ;;
+        ceralive.service)
+          printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\nActiveEnterTimestampMonotonic=%s\n' \
+            "${APP_STATE:-active}" "${APP_SUB:-running}" "${APP_RESTARTS:-0}" "${APP_ENTER:-100000000}"
+          printf 'InvocationID=%s\nWatchdogUSec=%s\nWatchdogTimestampMonotonic=%s\n' \
+            "${APP_INVOCATION:-0123456789abcdef0123456789abcdef}" "${APP_WATCHDOG:-0}" "${APP_PULSE:-0}" ;;
+        *) exit 1 ;;
+      esac
+      exit 0
+    fi
+    [[ "${HAWKBIT_ACTIVE:-0}" == 1 ]] && exit 0; exit 3 ;;
   dpkg)
     case "$*" in
       --audit) printf '%s' "${AUDIT_OUTPUT:-}" ;;

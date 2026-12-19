@@ -1,0 +1,11 @@
+[Unit]
+Description=Count a stable boot toward the slot fallback hold after ten minutes
+
+[Timer]
+# Matches STABLE_UPTIME_SEC in ceralive-slot-sync.sh.
+OnBootSec=10min
+AccuracySec=1s
+Unit=ceralive-slot-sync-observe.service
+
+[Install]
+WantedBy=timers.target

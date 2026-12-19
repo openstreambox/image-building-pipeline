@@ -29,6 +29,7 @@ stage_fixture_init() {
   export CERALIVE_SYNC_RECEIPT_FILE="${FIXTURE}/state/sync-receipt.json"
   export CERALIVE_RAUC_DATA_DIR="${FIXTURE}/rauc-data"
   export CERALIVE_HEALTHCHECK_BOOT_ID_FILE="${FIXTURE}/boot-id"
+  export CERALIVE_SLOT_SYNC_UPTIME_FILE="${FIXTURE}/uptime"
   export CERALIVE_DPKG_STATUS_FILE="${FIXTURE}/booted/var/lib/dpkg/status"
   export CERALIVE_OS_RELEASE_FILE="${FIXTURE}/booted/etc/os-release"
   export CERALIVE_IMAGE_VERSION_FILE="${FIXTURE}/absent-image"
@@ -68,7 +69,8 @@ stage_fixture_reset() {
   unset FAIL_TOOL KILL_AT CAPACITY_AVAILABLE CAPACITY_ROOT_FREE CAPACITY_FREE CAPACITY_TOTAL FIRMWARE_RC \
     TEST_RAUC_OPERATION HAWKBIT_ACTIVE AUDIT_OUTPUT PRIMARY_SLOT UID_FIXTURE VERIFY_MISMATCH \
     MOUNT_TABLE_ERROR FINAL_MOUNT_LEAK FAIL_SYNC BIND_SAME_DEVICE HANG_TOOL \
-    CERALIVE_KERNEL_STAGE_COMMAND_TIMEOUT TAMPER_CACHED_DEB
+    CERALIVE_KERNEL_STAGE_COMMAND_TIMEOUT TAMPER_CACHED_DEB \
+    MARK_GOOD_STATE MARK_GOOD_ENTER APP_STATE APP_SUB APP_RESTARTS APP_ENTER APP_INVOCATION APP_WATCHDOG APP_PULSE
   rm -rf "${FIXTURE:?}/state" "${FIXTURE:?}/mnt" "${FIXTURE:?}/booted" "${FIXTURE:?}/rauc-data" "${FIXTURE:?}/by-partlabel"
   rm -f "${CERALIVE_PARTLABEL_FAILURE}" "${FIXTURE}/events" "${FIXTURE}/mounts" "${FIXTURE}/installed"
   mkdir -p "${FIXTURE}/state" "${FIXTURE}/mnt/source" "${FIXTURE}/mnt/target" \
@@ -83,6 +85,8 @@ stage_fixture_reset() {
   printf 'original booted dpkg status\n' >"${CERALIVE_DPKG_STATUS_FILE}"
   printf 'BUILD_ID="fixture-build"\n' >"${CERALIVE_OS_RELEASE_FILE}"
   printf 'fixture-boot\n' >"${CERALIVE_HEALTHCHECK_BOOT_ID_FILE}"
+  # Past the ten-minute stable-uptime gate (gate_boot_stable).
+  printf '700.00 1400.00\n' >"${CERALIVE_SLOT_SYNC_UPTIME_FILE}"
   printf '{"features":["kernel-apt-stage"]}\n' >"${CERALIVE_UPDATE_CAPABILITIES}"
   cat >"${CERALIVE_BOARD_BOOT}" <<'EOF'
 {

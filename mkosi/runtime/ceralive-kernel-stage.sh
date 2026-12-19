@@ -326,6 +326,8 @@ stage_main() {
   [[ "$(kernel_json_field "${HEALTHY_STATE_FILE}" slot)" == "${BOOTED_NAME}" ||
      "$(kernel_json_field "${HEALTHY_STATE_FILE}" slot)" == "${BOOTED_SLOT}" ]] || die healthy_slot_mismatch
   capture_base_identity || { log booted_rauc_byte_identity_unavailable; die kernel_identity_mismatch; }
+  # Staging overwrites the other slot: only from a boot that proved stable.
+  gate_boot_stable || die "${REFUSE_REASON}"
   gate_fallback_hold run || die "${REFUSE_REASON}"
 
   mkdir -p "${UPDATE_STATE_DIR}" || die state_directory_failed

@@ -29,7 +29,8 @@
 #             first failing gate; performs full read-verified, fail-closed
 #             mirror otherwise.
 #
-#   observe — record a healthy boot without mirroring (called by mark-good).
+#   observe — record a healthy boot without mirroring (run by
+#             ceralive-slot-sync-observe.timer ten minutes into the boot).
 #   confirm — root-only acknowledgement of the current slot generation.
 #             Takes both locks and requires every preceding gate to pass.
 #             Allows a subsequent mirror or kernel stage without copying now.
@@ -60,7 +61,12 @@
 #      already survived a reboot and the boot healthcheck may ever be mirrored
 #      — an absent or stale healthy-state.json refuses closed).
 #
-#   7. fallback-hold: after a bundle install, retain the other slot until
+#   7. boot-stability-pending / boot-unstable: the boot has been up less than
+#      ten minutes, or the app invocation the healthcheck confirmed has since
+#      crashed, restarted or stopped its watchdog pulse (gate_boot_stable).
+#      Applies to run, observe and kernel staging; only such a boot is counted.
+#
+#   8. fallback-hold: after a bundle install, retain the other slot until
 #      three distinct healthy boots have been observed or support confirms.
 #      A failed install has already destroyed that fallback, so it skips this.
 #
@@ -185,6 +191,9 @@ HAWKBIT_SERVICE="${CERALIVE_HAWKBIT_SERVICE:-rauc-hawkbit-updater.service}"
 OS_RELEASE_FILE="${CERALIVE_OS_RELEASE_FILE:-/etc/os-release}"
 IMAGE_VERSION_FILE="${CERALIVE_IMAGE_VERSION_FILE:-/etc/ceralive/image-build-commit}"
 OS_RELEASE_VERSION_FILE="${CERALIVE_OS_RELEASE_VERSION_FILE:-/etc/ceralive/os-release-version}"
+UPTIME_FILE="${CERALIVE_SLOT_SYNC_UPTIME_FILE:-/proc/uptime}"
+CERALIVE_SERVICE="${CERALIVE_SERVICE:-ceralive.service}"
+MARK_GOOD_SERVICE="${CERALIVE_MARK_GOOD_SERVICE:-ceralive-mark-good.service}"
 
 # Test seams: stubbed in the offline proof harness; the real tools on device.
 RAUC_BIN="${RAUC_BIN:-rauc}"
@@ -200,6 +209,13 @@ SYNC_BIN="${SYNC_BIN:-sync}"
 SHA256SUM_BIN="${SHA256SUM_BIN:-sha256sum}"
 
 readonly EX_REFUSE=75
+# A boot counts toward the fallback hold, and may overwrite the other slot, only
+# after it has stayed up this long (ceralive-slot-sync-observe.timer fires then).
+readonly STABLE_UPTIME_SEC=600
+# The healthcheck's confirmation window (HEALTHCHECK_CONFIRM_ACTIVE_SEC floor) and
+# its missed-pulse margin (MAX_PULSE_AGE_SEC beyond WatchdogSec/2).
+readonly CONFIRM_ACTIVE_SEC=60
+readonly PULSE_MARGIN_SEC=10
 
 ts()   { date -u +%H:%M:%SZ; }
 log()  { printf '%s %s: %s\n' "$(ts)" "${PROG}" "$*"; }
@@ -222,6 +238,7 @@ REFUSE_REASON=""
 HEALTHY_STATE_BOOT_MATCH=0
 HEALTHY_STATE_SHA_MATCH=0
 HEALTHY_STATE_BUILD_MATCH=0
+BOOT_STABLE=0
 
 cleanup_mounts() {
   if [[ "${SOURCE_MOUNTED}" -eq 1 ]]; then
@@ -597,6 +614,107 @@ gate_healthy_state() {
   return 1
 }
 
+# systemd prints WatchdogUSec as a timespan ("1min 30s", "30s", "1.500000s").
+# Prints microseconds; fails on anything else. Same parser as the healthcheck.
+timespan_us() {
+  local token total=0 whole frac mult
+  [[ -n "${1}" ]] || return 1
+  for token in ${1}; do
+    [[ "${token}" =~ ^([0-9]{1,9})(\.([0-9]{1,6}))?(us|ms|s|min|h|d|w)$ ]] || return 1
+    whole=$(( 10#${BASH_REMATCH[1]} ))
+    frac="${BASH_REMATCH[3]}000000"
+    case "${BASH_REMATCH[4]}" in
+      us) mult=1 ;;
+      ms) mult=1000 ;;
+      s) mult=1000000 ;;
+      min) mult=60000000 ;;
+      h) mult=3600000000 ;;
+      d) mult=86400000000 ;;
+      w) mult=604800000000 ;;
+    esac
+    total=$(( total + whole * mult + 10#${frac:0:6} * mult / 1000000 ))
+  done
+  printf '%s' "${total}"
+}
+
+# Prints the named properties of a unit as key=value lines; fails when systemd
+# cannot answer.
+unit_properties() {
+  local unit="$1"
+  shift
+  "${SYSTEMCTL_BIN}" show "${unit}" "${@/#/--property=}" 2>/dev/null
+}
+
+# A boot counts as good only after it stayed up STABLE_UPTIME_SEC and the app
+# invocation the healthcheck confirmed is still the one running: confirmed
+# (mark-good active), active/running, no restart since (it entered at least
+# CONFIRM_ACTIVE_SEC before the confirmation and NRestarts is 0), and, with a
+# watchdog, a pulse within WatchdogSec/2 + PULSE_MARGIN_SEC. A crash or restart
+# after confirmation, or a reboot before the uptime gate, never counts.
+# Uptime (/proc/uptime) and systemd's monotonic stamps share a clock here, as in
+# the healthcheck. Sets BOOT_STABLE; the fallback hold counts only when it is 1.
+gate_boot_stable() {
+  local up _ now_us out key val
+  local mg_state="" confirmed="" active="" sub="" restarts="" enter="" invocation=""
+  local wd_usec="" wd_stamp="" wd_us
+  BOOT_STABLE=0
+  REFUSE_REASON="boot-stability-unreadable"
+  read -r up _ <"${UPTIME_FILE}" 2>/dev/null || return 1
+  [[ "${up}" =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 1
+  now_us=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 10000 ))
+  if (( now_us < STABLE_UPTIME_SEC * 1000000 )); then
+    REFUSE_REASON="boot-stability-pending"
+    return 1
+  fi
+
+  out="$(unit_properties "${MARK_GOOD_SERVICE}" ActiveState ActiveEnterTimestampMonotonic)" || return 1
+  while IFS='=' read -r key val; do
+    case "${key}" in
+      ActiveState) mg_state="${val}" ;;
+      ActiveEnterTimestampMonotonic) confirmed="${val}" ;;
+    esac
+  done <<<"${out}"
+  [[ "${confirmed}" =~ ^[0-9]+$ ]] || return 1
+  out="$(unit_properties "${CERALIVE_SERVICE}" ActiveState SubState NRestarts \
+    ActiveEnterTimestampMonotonic InvocationID WatchdogUSec WatchdogTimestampMonotonic)" || return 1
+  while IFS='=' read -r key val; do
+    case "${key}" in
+      ActiveState) active="${val}" ;;
+      SubState) sub="${val}" ;;
+      NRestarts) restarts="${val}" ;;
+      ActiveEnterTimestampMonotonic) enter="${val}" ;;
+      InvocationID) invocation="${val}" ;;
+      WatchdogUSec) wd_usec="${val}" ;;
+      WatchdogTimestampMonotonic) wd_stamp="${val}" ;;
+    esac
+  done <<<"${out}"
+  [[ "${restarts}" =~ ^[0-9]+$ && "${enter}" =~ ^[0-9]+$ ]] || return 1
+
+  REFUSE_REASON="boot-unstable"
+  if [[ "${mg_state}" != active ]] || (( confirmed == 0 || confirmed > now_us )); then
+    log "boot not stable: ${MARK_GOOD_SERVICE} is ${mg_state:-unknown}, this boot is not confirmed"
+    return 1
+  fi
+  if [[ "${active}" != active || "${sub}" != running || ! "${invocation}" =~ ^[0-9a-f]{32}$ ]] ||
+    (( restarts != 0 || enter == 0 || enter + CONFIRM_ACTIVE_SEC * 1000000 > confirmed )); then
+    log "boot not stable: ${CERALIVE_SERVICE} is ${active:-unknown}/${sub:-unknown}, NRestarts=${restarts}, not the invocation the healthcheck confirmed"
+    return 1
+  fi
+  if [[ -n "${wd_usec}" && "${wd_usec}" != 0 && "${wd_usec}" != infinity ]]; then
+    REFUSE_REASON="boot-stability-unreadable"
+    wd_us="$(timespan_us "${wd_usec}")" || return 1
+    REFUSE_REASON="boot-unstable"
+    if ! [[ "${wd_stamp}" =~ ^[0-9]+$ ]] || (( wd_stamp < enter ||
+      now_us - wd_stamp > wd_us / 2 + PULSE_MARGIN_SEC * 1000000 )); then
+      log "boot not stable: ${CERALIVE_SERVICE} missed its watchdog pulse"
+      return 1
+    fi
+  fi
+  BOOT_STABLE=1
+  REFUSE_REASON=""
+  return 0
+}
+
 # The first OTA has an install record on only one slot. Check both so a
 # factory-origin fallback also stays intact. RAUC metadata survives local
 # copies, and version strings can repeat, so key the hold by the booted slot,
@@ -645,7 +763,9 @@ gate_fallback_hold() {
     boot_id="$(current_boot_id)"
     REFUSE_REASON="fallback-hold-identity-unavailable"
     [[ "${boot_id}" =~ ^[[:alnum:]-]{1,64}$ ]] || return 1
-    if [[ "${#boots[@]}" -lt "${required}" &&
+    # Only a boot gate_boot_stable passed counts (check only reports it).
+    if [[ "${BOOT_STABLE}" -eq 1 &&
+          "${#boots[@]}" -lt "${required}" &&
           "${record}"$'\n' != *$'\n'"${boot_id}"$'\n'* ]]; then
       boots+=("${boot_id}")
       record+=$'\n'"${boot_id}"
@@ -738,6 +858,7 @@ cmd_check() {
 
   gate_hawkbit_idle || { hawkbit_bad=1; [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
   gate_healthy_state || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
+  gate_boot_stable || { [[ -z "${first_reason}" ]] && first_reason="${REFUSE_REASON}"; }
 
   if [[ -z "${first_reason}" && "${OTHER_SLOT_DISPOSITION}" != failed-install && "${OTHER_SLOT_DISPOSITION}" != invalidated-install ]]; then
     gate_fallback_hold check || first_reason="${REFUSE_REASON}"
@@ -758,6 +879,7 @@ cmd_check() {
   printf '"healthy_state_boot_id_match":%s,' "$(json_bool "${HEALTHY_STATE_BOOT_MATCH}")"
   printf '"healthy_state_dpkg_sha256_match":%s,' "$(json_bool "${HEALTHY_STATE_SHA_MATCH}")"
   printf '"healthy_state_build_id_match":%s,' "$(json_bool "${HEALTHY_STATE_BUILD_MATCH}")"
+  printf '"boot_stable":%s,' "$(json_bool "${BOOT_STABLE}")"
   printf '"would_refuse":%s,' "$(json_bool "${would_refuse}")"
   printf '"refuse_reason":"%s"' "$(json_str "${first_reason}")"
   printf '}\n'
@@ -796,8 +918,10 @@ locked_preflight() {
   gate_healthy_state || refuse_exit
 }
 
+# Run by ceralive-slot-sync-observe.timer once the boot reached STABLE_UPTIME_SEC.
 cmd_observe() {
   locked_preflight
+  gate_boot_stable || refuse_exit
   if ! gate_fallback_hold observe && [[ "${REFUSE_REASON}" != fallback-hold ]]; then
     refuse_exit
   fi
@@ -815,6 +939,9 @@ cmd_confirm() {
 
 cmd_run() {
   locked_preflight
+  # Never overwrite the other slot from a boot that has not proven stable,
+  # whether or not a fallback hold applies.
+  gate_boot_stable || refuse_exit
   if [[ "${OTHER_SLOT_DISPOSITION}" != failed-install && "${OTHER_SLOT_DISPOSITION}" != invalidated-install ]]; then
     gate_fallback_hold run || refuse_exit
   fi

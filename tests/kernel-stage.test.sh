@@ -14,13 +14,15 @@ trap 'rm -rf -- "${WORK}"' EXIT
   export CERALIVE_RUNTIME_SRC="${WORK}/install-src/runtime" CERALIVE_BOARD=fixture
   mkdir -p "${CERALIVE_RUNTIME_SRC}" "${WORK}/install-src/.staging/fixture"
   cp "${REPO}/mkosi/runtime/ceralive-slot-sync."{sh,service,exclude} \
+    "${REPO}/mkosi/runtime/ceralive-slot-sync-observe."{service,timer} \
     "${REPO}/mkosi/runtime/ceralive-slot-mirror-lib.sh" \
     "${REPO}/mkosi/runtime/ceralive-kernel-state-lib.sh" \
     "${REPO}/mkosi/runtime/ceralive-kernel-stage.sh" "${CERALIVE_RUNTIME_SRC}/"
   cp "${REPO}/lib/shared/slot-reserve.sh" "${WORK}/install-src/.staging/fixture/slot-reserve.sh"
   install() { command install "$1" "$2" "$3" "$4" "${WORK}/payload$5"; }
+  enable_service() { printf '%s\n' "$1" >>"${WORK}/enabled-units"; }
   setup_slot_sync
-  unset -f install
+  unset -f install enable_service
   cp "${REPO}/mkosi/runtime/ceralive-kernel-boot-staging.sh" "${CERALIVE_RUNTIME_SRC}/"
   cp "${REPO}/lib/verify-boot-artifacts.sh" "${WORK}/install-src/.staging/fixture/verify-boot-artifacts.sh"
   eval "$(awk '/^install_kernel_boot_staging\(\) \{/,/^}/' "${REPO}/mkosi/mkosi.images/platform/mkosi.postinst")"
@@ -34,6 +36,9 @@ assert_eq "runtime installer succeeds" 0 "$?"
 [[ -x "${WORK}/payload/usr/lib/ceralive/ceralive-kernel-stage" ]] && ok "stager installed executable at contract path" || bad "stager install path/mode"
 cmp -s "${REPO}/lib/shared/slot-reserve.sh" "${WORK}/payload/usr/lib/ceralive/slot-reserve.sh" \
   && ok "shipped reserve is the exact build-time shared library" || bad "reserve library drift"
+[[ -f "${WORK}/payload/etc/systemd/system/ceralive-slot-sync-observe.timer" ]] \
+  && grep -qx 'ceralive-slot-sync-observe.timer' "${WORK}/enabled-units" \
+  && ok "deferred observe timer installed and enabled" || bad "observe timer not installed or not enabled"
 
 stage_fixture_init || exit 1
 STATE="${FIXTURE}/state/kernel-state.json"
