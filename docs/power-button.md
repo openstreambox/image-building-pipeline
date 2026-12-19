@@ -45,7 +45,9 @@ treat the double tap as presence on the box, not as the only check on a handover
 The checks in this section narrow the ways a lost release can fake a hold,
 but they cannot exclude one (the merged pair below). The daemon therefore acts
 on a hold only when started with `--hold-poweroff`; without it a press never
-arms, at any length, and the checks below never run. Turn the switch on only
+arms, at any length, and nothing below authorizes or validates a hold. The
+edge watch still samples the counters and logs a drift, but only as a
+diagnostic. Turn the switch on only
 once the box has a held-key signal of its own, or for a bench test.
 
 With the switch on, the power-off fires on the hold's release, not while the

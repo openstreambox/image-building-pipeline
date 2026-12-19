@@ -227,7 +227,8 @@ action after 30 minutes (`JobTimeoutSec=30min`, `JobTimeoutAction=*-force`), so
 `60-ceralive-wait-for-writes.conf` removes that deadline on all three. Every other
 unit keeps its own stop timeout, so only a running write can hold a shutdown this
 long. Cutting a stuck write is a separate decision: holding the power button until
-the PMIC cuts power, about 6 s (`power-button.md`, "The hardware hold").
+the PMIC cuts power: about 6 s on ROCK 5B+ by its register default, not yet
+read on Orange Pi 5 Plus (`power-button.md`, "The hardware hold").
 
 **When the broker refuses.** While a failure can't be recorded, or while a
 request's outcome is unknown (above), the broker refuses new requests, the
