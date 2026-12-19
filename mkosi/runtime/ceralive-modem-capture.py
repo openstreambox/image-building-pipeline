@@ -223,10 +223,15 @@ IMSI_LIKE = re.compile(r'(?<![0-9A-Za-z])\+?\d{10,}[Ff]?(?![0-9A-Za-z])')
 QUANTITY_UNIT = re.compile(r"[ \t]*(?:[kKMG]i?)?(?:bps|bit/s|b/s|bits|bytes|octets|packets|pkts|Hz)\b")
 # A speed, rate or counter field right before them: the label, then ':' or '=' with
 # optional quotes and padding ("rx_bytes=12345678901", "rx_packets     = 2025550123",
-# '"downlink_speed": 2025550123'). A name that merely contains the word
+# '"downlink_speed": 2025550123', "bearer.stats.bytes-rx : 12345678901"). A name that merely contains the word
 # ("high-speed-2025550123") is no field.
 QUANTITY_LABEL = re.compile(r'(?<![A-Za-z])(?:speed|(?:bit|baud)?rate|bandwidth|throughput|bytes|octets|packets)'
-                            r'[\'"]?[ \t]*[:=][ \t]*[\'"]?[ \t]*$', re.I)
+                            r'(?:[-_](?:rx|tx|in|out|up|down))?[\'"]?[ \t]*[:=][ \t]*[\'"]?[ \t]*$', re.I)
+# An ifconfig-style counter row: "RX packets 1234567890  bytes 12345678901 (11.4 GiB)".
+COUNTER_ROW = re.compile(r'^[ \t]*[RT]X\b[^\n\']*\b(?:packets|bytes|errors|dropped|overruns|frame|carrier|collisions)'
+                         r'[ \t]+$')
+# Characters that glue digits into a name or token (SIM-8901..., 2025550123-5G).
+GLUE = frozenset('-_./@#')
 # NetworkManager stamps each line with epoch seconds and a fraction: [1766129334.4562].
 EPOCH_STAMP_END = re.compile(r'\.\d{1,9}\]')
 # An identifier label right before them wins over any unit ("imsi 310260123456789 bytes").
@@ -265,10 +270,11 @@ def _mask_v6(m):
 def _mask_digits(m):
     """Keep a long digit run that is plainly a quantity: a rate or size unit
     follows it on the same line, it is the value of a speed, rate or counter
-    field, or it is the seconds of a bracketed NetworkManager timestamp.
-    Identifiers have none of these. A leading + or a trailing F (ICCID filler),
-    an identifier label right before the digits, or digits glued to a name
-    (SIM-..., ...-5g) always mean an identifier."""
+    field or of an RX/TX counter row, or it is the seconds of a bracketed
+    NetworkManager timestamp. Identifiers have none of these. A leading + or a
+    trailing F (ICCID filler), an identifier label right before the digits, digits
+    glued to a name on either side (SIM-..., ...-5G), or digits whose label sits
+    inside a quoted name ('High-Speed: ...') always mean an identifier."""
     digits, text, start, end = m.group(0), m.string, m.start(), m.end()
     before = text[max(0, start - 40):start]
     if digits.startswith('+') or not digits[-1].isdigit() or ID_LABEL.search(before):
@@ -276,9 +282,13 @@ def _mask_digits(m):
     # Epoch seconds start with 1 until 2033; a ten-digit North American number never does.
     if before.endswith('[') and len(digits) == 10 and digits[0] == '1' and EPOCH_STAMP_END.match(text, end):
         return digits
-    if before[-1:] in ('-', '_', '.', '/', '@', '#'):
+    if before[-1:] in GLUE or (text[end:end + 1] in GLUE and text[end + 1:end + 2].isalnum()):
         return '<redacted>'
-    if QUANTITY_UNIT.match(text, end) or QUANTITY_LABEL.search(before):
+    line = text[text.rfind('\n', 0, start) + 1:start]
+    if QUANTITY_UNIT.match(text, end) or COUNTER_ROW.match(line):
+        return digits
+    label = QUANTITY_LABEL.search(line)
+    if label and line.count("'", 0, label.start()) % 2 == 0:     # a field, not part of a quoted name
         return digits
     return '<redacted>'
 

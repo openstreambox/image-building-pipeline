@@ -912,6 +912,9 @@ class RedactTest(unittest.TestCase):
             'counter 12345678901 bytes',
             'rx_bytes=12345678901 tx_packets: 2025550123',
             'rx_packets     = 2025550123',                 # aligned counter output
+            'bearer.stats.bytes-rx                     : 12345678901',
+            '        RX packets 1234567890  bytes 12345678901 (11.4 GiB)',
+            '        TX packets 2025550123  errors 0  dropped 0',
             '"downlink_speed": 2025550123',
             "bitrate='4294967296'",
             # NetworkManager stamps each line with epoch seconds and a fraction.
@@ -937,6 +940,9 @@ class RedactTest(unittest.TestCase):
             'apn : 310260123456789.5g.example': 'apn : <redacted>.5g.example',
             'sim 2025550123.5 here': 'sim <redacted>.5 here',
             '[2025550123.4562] not an epoch': '[<redacted>.4562] not an epoch',
+            "starting connection 'High-Speed:    2025550123-5G'": "starting connection 'High-Speed:    <redacted>-5G'",
+            "starting connection 'High-Speed: 2025550123'": "starting connection 'High-Speed: <redacted>'",
+            "connection 'RX packets 2025550123'": "connection 'RX packets <redacted>'",
             'own 2025550123\nbytes 5': 'own <redacted>\nbytes 5',
         }
         for given, want in redacted.items():
