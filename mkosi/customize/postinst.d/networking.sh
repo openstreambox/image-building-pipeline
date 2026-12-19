@@ -493,6 +493,19 @@ setup_modem_carrierlock() {
   install -D -m 0644 "${src}/99-ceralive-modem-carrierlock.rules" "${rules_dir}/99-ceralive-modem-carrierlock.rules"
 }
 
+# Modem incident capture: a 30 s read-only sampler with a RAM ring and bounded
+# snapshots in /var/log/ceralive/modem-capture when a modem loses registration,
+# data or USB (ceralive-modem-capture.py explains the triggers and limits).
+setup_modem_capture() {
+  local src="${CERALIVE_RUNTIME_SRC:?}"
+  local sbin_dir="${MODEM_CAPTURE_SBIN_DIR:-/usr/local/sbin}"
+  local unit_dir="${MODEM_CAPTURE_UNIT_DIR:-/etc/systemd/system}"
+  install -D -m 0755 "${src}/ceralive-modem-capture.py" "${sbin_dir}/ceralive-modem-capture"
+  install -D -m 0644 "${src}/ceralive-modem-capture.service" "${unit_dir}/ceralive-modem-capture.service"
+  install -D -m 0644 "${src}/ceralive-modem-capture.timer" "${unit_dir}/ceralive-modem-capture.timer"
+  enable_service ceralive-modem-capture.timer
+}
+
 # ModemManager port hints: ID_MM_PORT_IGNORE on the RM520N's secondary AT port
 # (see the rules file for why). Admin tier,
 # basename never shipped by the modem-support companion

@@ -79,6 +79,11 @@ image	/etc/systemd/system/ceralive-modem-usbspeed@.service
 # for the same reason as the USB 2 quirk above.
 image	/etc/udev/rules.d/99-ceralive-modem-carrierlock.rules
 image	/etc/systemd/system/ceralive-modem-carrierlock@.service
+# ceralive-modem-capture.{service,timer}: read-only incident sampler from
+# mkosi/customize/postinst.d/networking.sh::setup_modem_capture. Image-owned
+# for the same reason as the USB 2 quirk above.
+image	/etc/systemd/system/ceralive-modem-capture.service
+image	/etc/systemd/system/ceralive-modem-capture.timer
 # 78-ceralive-modem-port-hints.rules sets ID_MM_PORT_IGNORE on the RM520N's
 # secondary AT port, from
 # mkosi/customize/postinst.d/networking.sh::setup_modem_port_hints. Image-owned

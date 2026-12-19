@@ -1,0 +1,32 @@
+[Unit]
+Description=CeraLive modem incident capture (sample, ring, snapshot on trigger)
+Documentation=file:///usr/local/sbin/ceralive-modem-capture
+# Started by ceralive-modem-capture.timer. Read only towards the modems: mmcli,
+# and mbimcli/qmicli through the ModemManager proxy; never an AT port.
+After=ModemManager.service
+# Snapshots go to /var/log, which is bind-mounted from /data late in boot.
+RequiresMountsFor=/var/log
+ConditionPathExists=!/data/ceralive/modem-capture.disabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ceralive-modem-capture
+# Never compete with a stream: lowest CPU and I/O priority, bounded memory and
+# time. A run is a handful of mmcli calls (each bounded to 5 s by the script).
+Nice=19
+CPUWeight=idle
+IOSchedulingClass=idle
+MemoryMax=48M
+TimeoutStartSec=45
+# The ring and the trigger state live for one boot only.
+RuntimeDirectory=ceralive/modem-capture
+RuntimeDirectoryPreserve=yes
+LogsDirectory=ceralive/modem-capture
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
