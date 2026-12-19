@@ -323,11 +323,14 @@ install_boot_partition() {
 #
 # This is the FIELD selector (field_selector), not the boot partition's copy. <dir> also
 # gets boot.scr.keep: the SHA-256 of the body (the bytes after the 64-byte mkimage
-# header) of the selector a freshly flashed card carries. The sync leaves a boot.scr
-# with that body in place, so it never replaces a flashed selector with the field one.
+# header) of the selector a freshly flashed card carries, followed by the bodies that
+# earlier flashed images carried (flashed-selector-bodies.txt). The sync leaves a
+# boot.scr with any of those bodies in place, so it never replaces a flashed selector,
+# this build's or an older one, with the field one.
 install_boot_payload() {
-  local dest="${1:-}" stage flashed
+  local dest="${1:-}" stage flashed history="${SCRIPT_DIR}/flashed-selector-bodies.txt" keep
   [[ -n "${dest}" ]] || die "boot-payload: destination dir is required"
+  [[ -r "${history}" ]] || die "boot-payload: ${history} is missing"
   command -v mkimage >/dev/null 2>&1 \
     || die "mkimage (u-boot-tools) not found — cannot compile the boot.scr shipped in the rootfs"
   stage="$(mktemp -d)"
@@ -338,9 +341,13 @@ install_boot_payload() {
   mkdir -p "${dest}"
   install -m 0644 "${stage}/boot.scr" "${dest}/boot.scr"
   (cd "${dest}" && sha256sum boot.scr >boot.scr.sha256)
-  tail -c +65 "${flashed}/boot.scr" | sha256sum | awk '{ print $1 }' >"${dest}/boot.scr.keep"
-  chmod 0644 "${dest}/boot.scr.keep"
+  keep="$({ tail -c +65 "${flashed}/boot.scr" | sha256sum | awk '{ print $1 }'
+    awk '!/^[[:space:]]*(#|$)/ { print $1 }' "${history}"; } | awk '!seen[$0]++')"
   rm -rf "${stage}" "${flashed}"
+  grep -qvxE '[0-9a-f]{64}' <<<"${keep}" \
+    && die "boot-payload: ${history} has a line that is not a SHA-256"
+  printf '%s\n' "${keep}" >"${dest}/boot.scr.keep"
+  chmod 0644 "${dest}/boot.scr.keep"
   log "boot.scr payload staged in ${dest}"
 }
 
@@ -352,9 +359,10 @@ Usage: install-boot.sh <target> [args]
   boot-partition <dir> [--allow-uncompiled]
                                  render boot.scr + recovery.scr + cera_board.env
                                  + boot_state.txt into <dir> (the FAT partition)
-  boot-payload <dir>             compile the field boot.scr + SHA-256, and the flashed
-                                 selector's body hash (boot.scr.keep), into <dir> for
-                                 the rootfs (ceralive-boot-script-sync)
+  boot-payload <dir>             compile the field boot.scr + SHA-256, and the body
+                                 hashes of this and earlier flashed selectors
+                                 (boot.scr.keep), into <dir> for the rootfs
+                                 (ceralive-boot-script-sync)
 
 Board specifics come from the environment (manifest-resolved + orchestrator):
   SERIAL_CONSOLE DTB_NAME BOARD_ID SINGLE_SLOT_FALLBACK COMPATIBLE_STRING
