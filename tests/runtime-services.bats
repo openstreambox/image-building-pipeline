@@ -1349,6 +1349,7 @@ EOF
   [ "$(cat "$root/typec/port0/data_role")" = 'host [device]' ]
 
   : >"$root/iio/writes"
+  : >"$root/iio/cycle-writes"
   rock_tick 110 1
   rock_tick 120 2
   rock_tick 130 3
