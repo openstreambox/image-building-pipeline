@@ -823,4 +823,8 @@ setup_reset_evidence() {
   install -D -m 0644 "${src}/ceralive-pstore.tmpfiles.conf" "${dest}/etc/tmpfiles.d/ceralive-pstore.conf"
   install -D -m 0644 "${src}/ceralive-pstore-tmpfiles.service.conf" "${dest}/etc/systemd/system/systemd-tmpfiles-setup.service.d/60-ceralive-pstore.conf"
   enable_service systemd-pstore.service
+  # PMIC power-on source per boot; a no-op on boards without an RK806.
+  install -D -m 0755 "${src}/ceralive-reset-witness.sh" "${dest}/usr/lib/ceralive/ceralive-reset-witness"
+  install -D -m 0644 "${src}/ceralive-reset-witness.service" "${dest}/etc/systemd/system/ceralive-reset-witness.service"
+  enable_service ceralive-reset-witness.service
 }

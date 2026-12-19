@@ -333,6 +333,7 @@ tests/unsafe-storage.test.sh	shell	unit	default-shell	Terminal unsafe storage me
 tests/host-test-harness.test.sh	shell	unit	default-shell	checks scratch forwarding across the privilege boundary and failure propagation
 tests/ext4-population.test.sh	shell	unit	default-shell	x86 native and container formatter tool floor, explicit epoch and filesystem identity
 tests/reset-evidence.bats	bats	unit	default-bats	Reset evidence persistence and RK3588 reserved memory
+tests/reset-witness.bats	bats	unit	default-bats	RK806 power-on source witness: register decode, bounded /data log, install and unit ordering
 tests/fixtures/tmpfiles-clock.c	fixture	support	not-executed	Test-only realtime jump for tmpfiles retention regression; compiled with cc by reset-evidence.bats
 tests/checked-shutdown.bats	bats	unit	default-bats	planned power actions honor shutdown inhibitors
 tests/real-logind-contract.sh	shell	privileged	opt-in	CERALIVE_LOGIND_TEST_CONTAINER names an exclusive disposable systemd 257 container
