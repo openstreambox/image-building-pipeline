@@ -1620,7 +1620,12 @@ boot log:
   marker removal alone cannot provide that guarantee.
 - The marker also names the `ceralive.service` invocation the final sample
   confirmed first in this boot; a later confirmation in the same boot refreshes
-  the receipt but keeps that invocation. Slot-sync observe, mirror and kernel staging count or overwrite the
+  the receipt but keeps that invocation. That first invocation is also kept in
+  `/run/ceralive/confirmed-invocation`, which a manual `ceralive-update` (it
+  deletes the marker) does not touch, so a rerun after an install still names it
+  and never a restarted app. The pin is read before the final sample; a rerun
+  refuses when the pin is unreadable or malformed, when the marker names this
+  boot but the pin is gone, or when the marker itself cannot be read. Slot-sync observe, mirror and kernel staging count or overwrite the
   other slot only after ten minutes of uptime, while that same invocation still
   runs unrestarted with a fresh watchdog pulse; any later app start waits for the
   next boot's confirmation.

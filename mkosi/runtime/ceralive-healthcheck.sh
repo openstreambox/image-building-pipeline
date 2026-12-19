@@ -108,6 +108,8 @@ CONF="${CERALIVE_HEALTHCHECK_CONF:-/data/ceralive/update.conf}"
 MARKER="${CERALIVE_HEALTHCHECK_MARKER:-/data/ceralive/.slot-marked-good}"
 BOOT_ID_FILE="${CERALIVE_HEALTHCHECK_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 ASSESSMENT="${CERALIVE_HEALTHCHECK_ASSESSMENT:-/run/ceralive/health-assessment}"
+# The first app invocation confirmed in this boot (see resolve_pinned_invocation).
+PIN="${CERALIVE_HEALTHCHECK_PIN:-${ASSESSMENT%/*}/confirmed-invocation}"
 PARTLABEL_FAILURE="${CERALIVE_PARTLABEL_FAILURE:-/run/ceralive/partlabel-guard.failed}"
 UPDATES_DIR="${CERALIVE_DPKG_UPDATES_DIR:-/var/lib/dpkg/updates}"
 DPKG_STATUS_FILE="${CERALIVE_DPKG_STATUS_FILE:-/var/lib/dpkg/status}"
@@ -118,6 +120,7 @@ CMDLINE_FILE="${CERALIVE_HEALTHCHECK_CMDLINE_FILE:-/proc/cmdline}"
 DEBUG_MARKER="${CERALIVE_DEBUG_MARKER:-/etc/ceralive/debug-image}"
 FORCE_FAIL_MARKER="${CERALIVE_FORCE_HEALTHCHECK_FAIL:-/etc/ceralive/testing/force-healthcheck-fail}"
 BOOT_ID=""
+PINNED=""
 
 CERALIVE_SERVICE="${CERALIVE_SERVICE:-ceralive.service}"
 IRL_SERVER_HOST=""
@@ -774,6 +777,40 @@ replay_quiet_fail() {
   return 0
 }
 
+# The first app invocation confirmed in a boot stays the one slot-sync and
+# kernel staging trust: a later confirmation in the same boot (a no-op rerun, a
+# receipt refresh after a package change, or a rerun after a manual RAUC install
+# deleted the /data marker) never names a restarted app. It is kept in /run, apart
+# from the marker, and read here, before the final sample, so the read stays
+# inside the confirmation window. Sets PINNED, empty for the first confirmation.
+# Refuses whenever it cannot tell: an unreadable or malformed pin, or no pin for
+# this boot while the marker names this boot or cannot be read. A pin from
+# another boot (only if /run outlived a reboot) says nothing about this one.
+resolve_pinned_invocation() {
+  local content="" rc=0 pattern
+  pattern=$'^boot-id ([0-9a-f-]{36})\ninvocation ([0-9a-f]{32})$'
+  PINNED=""
+  if [[ -e "${PIN}" ]]; then
+    if ! content="$(<"${PIN}")" || [[ ! "${content}" =~ ${pattern} ]]; then
+      fail "first confirmed invocation (${PIN}) unreadable or malformed — not confirming again"
+      return 1
+    fi
+    if [[ "${BASH_REMATCH[1]}" == "${BOOT_ID}" ]]; then
+      PINNED="${BASH_REMATCH[2]}"
+      return 0
+    fi
+  fi
+  [[ -e "${MARKER}" ]] || return 0
+  grep -Fxq "boot-id ${BOOT_ID}" "${MARKER}" 2>/dev/null || rc=$?
+  (( rc == 1 )) && return 0
+  if (( rc == 0 )); then
+    fail "marker names this boot but its first confirmed invocation (${PIN}) is gone — not confirming again"
+  else
+    fail "marker ${MARKER} unreadable — cannot tell whether this boot was confirmed; slot left unconfirmed"
+  fi
+  return 1
+}
+
 mark_good() {
   # Wait first: everything below is re-validated after the wait, right before
   # RAUC, so storage or dpkg state that changes during it still refuses. Then
@@ -801,21 +838,28 @@ mark_good() {
     fail "rauc ('${RAUC_BIN}') not found — cannot mark the slot good"
     return 1
   fi
+  resolve_pinned_invocation || return 1
   final_sample "${confirmed}" || return 1
-  # The marker names the invocation confirmed here; slot-sync and kernel staging
-  # count or overwrite only while that same invocation still runs. The first
-  # invocation confirmed in a boot stays pinned: a later confirmation in the
-  # same boot (a no-op rerun, or a receipt refresh after a package change)
-  # refreshes the receipt but never names a restarted app as the stable one.
-  local pinned=""
-  if marker_matches_boot; then
-    pinned="$(sed -n 's/^invocation //p' "${MARKER}" | head -n 1)"
-  fi
   log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
   if "${RAUC_BIN}" status mark-good; then
-    local temporary="${MARKER}.tmp.$$"
+    # The marker names the pinned invocation; slot-sync and kernel staging count
+    # or overwrite only while that same invocation still runs. The pin is
+    # written first, so a marker for this boot always has one.
+    local temporary
+    if [[ -z "${PINNED}" ]]; then
+      temporary="${PIN}.tmp.$$"
+      if ! { mkdir -p "$(dirname "${PIN}")" &&
+        printf 'boot-id %s\ninvocation %s\n' "${BOOT_ID}" "${confirmed}" >"${temporary}" &&
+        mv -f "${temporary}" "${PIN}"; }; then
+        rm -f "${temporary}"
+        fail "slot marked good but its confirmed invocation could not be kept"
+        return 1
+      fi
+      PINNED="${confirmed}"
+    fi
+    temporary="${MARKER}.tmp.$$"
     if ! { mkdir -p "$(dirname "${MARKER}")" &&
-      printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${pinned:-${confirmed}}" >"${temporary}" &&
+      printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${PINNED}" >"${temporary}" &&
       mv -f "${temporary}" "${MARKER}"; }; then
       rm -f "${temporary}"
       fail "slot marked good but boot marker could not be written"

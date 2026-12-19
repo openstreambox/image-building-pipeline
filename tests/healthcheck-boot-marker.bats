@@ -751,6 +751,120 @@ uptime_now() { cut -d. -f1 "$CERALIVE_HEALTHCHECK_UPTIME_FILE"; }
   [ -z "$(grep -F 'invocation ffffffffffffffffffffffffffffffff' "$CERALIVE_HEALTHCHECK_MARKER")" ]
 }
 
+# A first confirmation in this boot: the pin in /run names its invocation.
+confirm_first() {
+  printf 'HEALTHCHECK_TIMEOUT=30\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  first="$(sed -n 's/^invocation //p' "$CERALIVE_HEALTHCHECK_MARKER")"
+  [[ "$first" =~ ^[0-9a-f]{32}$ ]]
+}
+
+@test "a rerun after a manual install deleted the marker keeps the first confirmed invocation" {
+  confirm_first
+  # ceralive-update deletes the /data marker before a manual RAUC install; the
+  # app restarts and the confirmation unit runs again in the same boot.
+  rm -f "$CERALIVE_HEALTHCHECK_MARKER"
+  : > "$TEST_CALLS"
+  TEST_SVC_INVOCATION=ffffffffffffffffffffffffffffffff TEST_SVC_ENTER="$(uptime_now)" \
+    run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -eq 0 ]
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+  grep -Fxq "invocation $first" "$CERALIVE_HEALTHCHECK_MARKER"
+  run ! grep -F ffffffffffffffffffffffffffffffff "$CERALIVE_HEALTHCHECK_MARKER"
+  # The pin in /run, which the update does not touch, still names the first.
+  [ "$(cat "$BATS_TEST_TMPDIR/confirmed-invocation")" = \
+    "$(printf 'boot-id %s\ninvocation %s' "$(<"$CERALIVE_HEALTHCHECK_BOOT_ID_FILE")" "$first")" ]
+}
+
+@test "a reconfirmation refuses when the first confirmed invocation cannot be read or is gone" {
+  confirm_first
+  pin="$BATS_TEST_TMPDIR/confirmed-invocation"
+  cp "$CERALIVE_HEALTHCHECK_MARKER" "$BATS_TEST_TMPDIR/marker.first"
+  # A package change invalidates the receipt, so each rerun confirms in full.
+  printf 'Package: ceralive-device\nStatus: install ok installed\nVersion: 2\n' > "$CERALIVE_DPKG_STATUS_FILE"
+  for broken in unreadable malformed gone; do
+    rm -rf "$pin"
+    case "$broken" in
+      unreadable) mkdir "$pin" ;;
+      malformed) printf 'boot-id %s\ninvocation \n' "$(<"$CERALIVE_HEALTHCHECK_BOOT_ID_FILE")" > "$pin" ;;
+    esac
+    : > "$TEST_CALLS"
+    TEST_SVC_INVOCATION=ffffffffffffffffffffffffffffffff TEST_SVC_ENTER="$(uptime_now)" \
+      run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'not confirming again'* ]]
+    run ! grep -q mark-good "$TEST_CALLS"
+    cmp "$CERALIVE_HEALTHCHECK_MARKER" "$BATS_TEST_TMPDIR/marker.first"
+  done
+}
+
+@test "an unreadable marker without a pin refuses the first confirmation" {
+  rm -f "$CERALIVE_HEALTHCHECK_MARKER"
+  mkdir "$CERALIVE_HEALTHCHECK_MARKER"
+  run assess_boot
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'unreadable — cannot tell whether this boot was confirmed'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+  [ ! -e "$BATS_TEST_TMPDIR/confirmed-invocation" ]
+  [ ! -e "$CERALIVE_HEALTHY_STATE_FILE" ]
+}
+
+# Marker or pin reads that take 2 s once the guards are done, and a guard that
+# ends 1 s before the deadline: a read after the final sample would reach RAUC late.
+slow_marker_reads_after_guards() {
+  local tool real
+  mkdir -p "$BATS_TEST_TMPDIR/slow-bin"
+  for tool in grep sed cat head; do
+    real="$(command -v "$tool")"
+    cat > "$BATS_TEST_TMPDIR/slow-bin/$tool" <<SH
+#!/bin/bash
+if [ -e "$BATS_TEST_TMPDIR/stall.armed" ] && [ ! -e "$BATS_TEST_TMPDIR/stall.done" ]; then
+  for arg in "\$@"; do
+    if [ "\$arg" = "\$CERALIVE_HEALTHCHECK_MARKER" ] || [ "\$arg" = "$BATS_TEST_TMPDIR/confirmed-invocation" ]; then
+      read -r up idle < "\$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+      printf '%s.47 %s\n' "\$(( \${up%%.*} + 2 ))" "\$idle" > "\$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+      touch "$BATS_TEST_TMPDIR/stall.done"
+      break
+    fi
+  done
+fi
+exec "$real" "\$@"
+SH
+    chmod +x "$BATS_TEST_TMPDIR/slow-bin/$tool"
+  done
+  # The third readiness check is the guard right before the final sample
+  # (assessment, confirmation start, guard).
+  cat > "$BATS_TEST_TMPDIR/slow-bin/data-ready" <<SH
+#!/bin/bash
+echo readiness >> "$BATS_TEST_TMPDIR/readiness"
+if [ "\$(grep -c . "$BATS_TEST_TMPDIR/readiness")" = 3 ]; then
+  read -r up idle < "\$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  printf '%s.47 %s\n' "\$(( $1 - 1 ))" "\$idle" > "\$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  touch "$BATS_TEST_TMPDIR/stall.armed"
+fi
+SH
+  chmod +x "$BATS_TEST_TMPDIR/slow-bin/data-ready"
+  export CERALIVE_DATA_READY_BIN="$BATS_TEST_TMPDIR/slow-bin/data-ready"
+}
+
+@test "the marker is read before the final sample, so a slow read cannot carry RAUC past the deadline" {
+  printf 'HEALTHCHECK_TIMEOUT=60\n' > "$CERALIVE_HEALTHCHECK_CONF"
+  printf '110.00 200.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
+  export TEST_SVC_ENTER=20 TEST_SVC_WATCHDOG='1min 30s'
+  slow_marker_reads_after_guards 230
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  [ "$status" -eq 0 ]
+  PATH="$BATS_TEST_TMPDIR/slow-bin:$PATH" run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  [ "$status" -ne 0 ]
+  [ -e "$BATS_TEST_TMPDIR/stall.done" ]
+  [ "$(grep -c . "$BATS_TEST_TMPDIR/readiness")" = 3 ]
+  [[ "$output" == *'past its 230s deadline'* ]]
+  run ! grep -q mark-good "$TEST_CALLS"
+}
+
 @test "no confirmation before 60 s of boot uptime, past the stream start decision" {
   printf '45.00 90.00\n' > "$CERALIVE_HEALTHCHECK_UPTIME_FILE"
   export TEST_SVC_ENTER=10
