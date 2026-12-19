@@ -313,7 +313,10 @@ SH
   env "${sealed_suites[@]}" PATH="${fixture}/bin:${PATH}" bash -eu -c '
     source <(awk "/^run_mkosi_build\\(\\)/ {body=1} body {print} body && /^}/ {exit}" "$1/lib/orchestrate.sh")
     source "$1/lib/stages/mkosi.sh"
+    source "$1/lib/release-preset.sh"
     PIPELINE_DIR="$2" MKOSI_DIR="$2/mkosi" HERE="$1/lib" BOARD_ID=rock-5b-plus
+    # main() exports it, empty unless a dated Debian snapshot build is asked for.
+    CERALIVE_DEBIAN_SNAPSHOT=
     CERALIVE_SEALED_INPUTS="$2/sealed" CERALIVE_REL_MKOSI_WORKSPACE_DIR=.mkosi-workspace
     RAUC_KEYRING_FILE=/dev/null MKOSI_VERSION_PIN=26 MKOSI_BUILDER_IMAGE=fake
     ceralive_mkosi_cache_domain() { echo root; }
