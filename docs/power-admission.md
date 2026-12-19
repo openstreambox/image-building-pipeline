@@ -308,16 +308,22 @@ the next reading is compared with that. Without readings, a RAUC install is stil
 through its progress text, and the others are cut 10 minutes after they
 appeared. That is the trade: a cut costs one more install or sync. The stall
 clock starts when the drain starts: the writers it finds then are not
-progress. Each round compares it after that round's readings.
+progress. Each round reads RAUC's progress first (5 s when RAUC hangs), then
+takes the time, then reads the I/O counters, so a sync that writes during a
+hung read is seen in that round. Progress counts from the end of the readings
+that saw it.
 
 **The rule.** The drain returns when nothing runs. It also returns when every
 remaining item is cuttable and none has made progress for 600 s (`STALL_S`).
-That is noticed at most one round late, so a writer stalled since the drain
-started is let go 600 to about 611 s after the drain starts with RAUC hung
-(at most 615 s for rounds up to 15 s).
+That is noticed at most one round late, and the last check below adds one unit
+query, so a writer stalled since the drain started is let go 600 to about 611 s
+after the drain starts with RAUC hung (11 s rounds on the bench). Slower rounds
+move the bound by as much: a 15 s round with a 2 s unit query ends at 617 s.
 Before it lets go it takes dpkg's frontend lock without waiting and checks the
 writers once more. That check doesn't read RAUC while the drain's fence is in
-place: no install can start writing then, so it costs no further 5 s read. A
+place: no install can start writing then, so it costs no further 5 s read. It
+reads the I/O counters again, and a writer that moved since the round's
+readings keeps its window. A
 package install that started during the last readings holds that lock or shows
 up in the check, and the drain then waits for it. If the lock
 can't be taken for another reason (an I/O error, a read-only file system), the

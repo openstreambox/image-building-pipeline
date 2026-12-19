@@ -723,9 +723,13 @@ class Progress:
     the inactive slot, and a slow writer that does move keeps its window.
 
     The clock starts at `since` (the drain's start): the writers of the first
-    observation were there then, so they are not progress. Each observation is
-    timed after its readings, which on a hung RAUC take 5 s each: a reading
-    that shows no change says nothing moved up to its answer."""
+    observation were there then, so they are not progress. RAUC's progress is
+    read first (on a hung RAUC the read takes 5 s); the observation is timed
+    after it and before the cgroup counters, which are read last. Every reading
+    then answers at or after that time, so one that shows no change says
+    nothing moved up to it, and a writer that moved during the slow read is
+    seen by its counter. Progress counts from the end of the readings that saw
+    it."""
 
     def __init__(self, runner, now, since=None):
         self.runner, self.now = runner, now
@@ -768,24 +772,44 @@ class Progress:
         self.first = False
         self.seen |= writers
         keys = set(units)
+        readings = []
         if 'os-install' in writers:
             keys.add('rauc progress')
-        for key in sorted(keys):
-            value = rauc_progress(self.runner) if key == 'rauc progress' else self.unit_bytes(key)
-            if value is None:
-                continue
-            if key in self.samples and value != self.samples[key]:
-                moved = True
-            self.samples[key] = value
+            readings.append(('rauc progress', rauc_progress(self.runner)))
+        t = self.now()
+        readings += [(unit, self.unit_bytes(unit)) for unit in sorted(units)]
+        moved = self.compare(readings) or moved
         for key in set(self.samples) - keys:
             # A writer that has left starts from a first reading if it comes back.
             del self.samples[key]
         for unit in set(self.cgroups) - units:
             del self.cgroups[unit]
-        t = self.now()
         if moved:
-            self.moved_at = t
-        return t - self.moved_at
+            # It moved at most when its last reading answered.
+            self.moved_at = self.now()
+        return max(0.0, t - self.moved_at)
+
+    def compare(self, readings):
+        """Store the readings; True when one differs from the last good one."""
+        moved = False
+        for key, value in readings:
+            if value is None:
+                continue
+            if key in self.samples and value != self.samples[key]:
+                moved = True
+            self.samples[key] = value
+        return moved
+
+    def counters_moved(self, cuttable):
+        """Read the cuttable writers' I/O counters once more, right before the
+        drain lets go (RAUC's progress is not read again: on a hung RAUC that
+        takes 5 s). True, and the stall clock starts over, when one moved since
+        the round's readings."""
+        units = {measured_unit(item) for item in cuttable} - {None}
+        if not self.compare([(unit, self.unit_bytes(unit)) for unit in sorted(units)]):
+            return False
+        self.moved_at = self.now()
+        return True
 
 
 def hold_dpkg_lock():
@@ -846,11 +870,11 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
     writer that isn't cuttable keeps the drain waiting as long as it runs; the
     power targets' JobTimeoutSec backstop is the only bound on that.
 
-    The stall clock starts with the drain, and each round compares it after its
-    readings, so a writer that stalled before the shutdown is let go one round
-    after STALL_S at the latest (about 611 s with RAUC hung: two 5 s reads and
-    the 1 s sleep). The last check before letting go reads no RAUC state: with
-    the drain's fence in place no install can start writing."""
+    The stall clock starts with the drain and is compared once per round, so a
+    writer that stalled before the shutdown is let go at most one round plus
+    the last check's unit query after STALL_S (about 611 s with RAUC hung: two
+    5 s reads and the 1 s sleep). The last check before letting go reads no
+    RAUC state: with the drain's fence in place no install can start writing."""
     try:
         state = runner(['systemctl', 'is-system-running'], 10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
@@ -895,13 +919,16 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             # shows up now has had no window of its own yet. RAUC isn't read
             # again while the fence is in place: an install that hadn't started
             # writing can't start now, and one that had is a writer seen before
-            # (a read of a hung RAUC would only add 5 s to the cut).
+            # (a read of a hung RAUC would only add 5 s to the cut). The I/O
+            # counters are read once more: a sync that wrote since the round's
+            # readings keeps its window.
             held = hold_dpkg_lock()
             holding = held is not None and held is not False
             again = [] if held is False else busy_writers(runner=runner, check_dpkg=not holding,
                                                           check_rauc=not fenced)
             fresh = {writer_identity(item) for item in again} - progress.seen
-            if held is not False and not fresh and all(stall_cuttable(item) for item in again):
+            if held is not False and not fresh and all(stall_cuttable(item) for item in again) \
+                    and not progress.counters_moved(again):
                 wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
                      'These writes are stopped now; an interrupted OS install or slot sync leaves the other '
                      'slot marked bad, and the next update writes it again.')
@@ -910,7 +937,8 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
                 return 0
             if holding:
                 os.close(held)
-            log('A write started, or dpkg\'s lock could not be taken, while the drain was about to let go; it waits.')
+            log('A write started or moved, or dpkg\'s lock could not be taken, while the drain was about '
+                'to let go; it waits.')
         if waited >= ESCALATE_S and not escalated:
             escalated = True
             action, forced = shutdown_action(runner)

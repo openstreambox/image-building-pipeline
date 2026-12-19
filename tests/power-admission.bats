@@ -274,3 +274,10 @@ PY
   echo "$output"
   [ "$status" -eq 0 ]
 }
+
+@test "power admission: with RAUC hung a slot sync that writes during a hung read is not cut early" {
+  run env TMPDIR="$BATS_TEST_TMPDIR" timeout 120 python3 "$ROOT/tests/power-admission-contract.py" \
+    DrainHungRauc.test_a_slot_sync_that_writes_during_a_hung_read_keeps_its_window
+  echo "$output"
+  [ "$status" -eq 0 ]
+}

@@ -2569,11 +2569,14 @@ class Parsing(unittest.TestCase):
 class DrainHungRauc(unittest.TestCase):
     """The drain against a RAUC whose daemon hangs (SIGSTOPped mid-install):
     every Operation and Progress read ends at its 5 s timeout, so a round is
-    two 5 s reads, the owner lookups and the 1 s sleep. The status lines keep
-    their cadence and the cut lands inside STALL_S + 15 s of the drain's
-    start, whatever the round's phase. A fake clock; nothing sleeps."""
+    two 5 s reads, the owner lookups, the unit query and the 1 s sleep. The
+    status lines keep their cadence, the cut lands at most one round plus the
+    last check's unit query after STALL_S (inside 615 s for bench-sized
+    rounds), and a slot sync that writes during a hung read keeps its window.
+    A fake clock; nothing sleeps."""
 
     READ_S = 5
+    SYNC = 'ceralive-slot-sync.service'
 
     def setUp(self):
         proc = tempfile.mkdtemp(prefix='drain-proc-')
@@ -2586,9 +2589,9 @@ class DrainHungRauc(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.cgroups)
         fences = tempfile.mkdtemp(prefix='drain-fence-')
         self.addCleanup(shutil.rmtree, fences)
-        unit = Path(self.cgroups, 'system.slice', 'rauc.service')
-        unit.mkdir(parents=True)
-        (unit / 'io.stat').write_text('179:0 rbytes=0 wbytes=1048576 rios=1 wios=1 dbytes=0 dios=0\n')
+        for unit in ('rauc.service', self.SYNC):
+            Path(self.cgroups, 'system.slice', unit).mkdir(parents=True)
+            self.io(unit, 1048576)
         for p in (patch.object(broker, 'PROC_ROOT', proc),
                   patch.object(broker, 'CGROUP_ROOT', self.cgroups),
                   patch.object(broker, 'DPKG_LOCK', '/nonexistent/lock-frontend'),
@@ -2597,25 +2600,40 @@ class DrainHungRauc(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def hung_drain(self, lookup_s=0.0, start=81.0):
+    def io(self, unit, wbytes):
+        Path(self.cgroups, 'system.slice', unit, 'io.stat').write_text(
+            f'179:0 rbytes=0 wbytes={wbytes} rios=1 wios=1 dbytes=0 dios=0\n')
+
+    def hung_drain(self, lookup_s=0.0, units_s=0.0, sync_writes_at=None, start=81.0):
         """Run the drain with RAUC hung. lookup_s is what one bus-owner lookup
-        costs (it shifts the round's phase). Returns the drain's start, the
-        time of each status line and the time and text of the cut's wall."""
+        costs and units_s what one unit query costs (both shift the round's
+        phase). With sync_writes_at, a slot sync runs too and writes once,
+        that many seconds after the drain started. Returns the drain's start,
+        the time of each status line and the time and text of the cut's wall."""
         clock = [start]
+        self.io(self.SYNC, 1048576)
         system = FakeSystem()
         system.rauc_pid, system.rauc_unit, system.system_state = 4242, 'active', 'stopping'
+        if sync_writes_at is not None:
+            system.units = [self.SYNC]
         lines, walls = [], []
+        def advance(s):
+            if sync_writes_at is not None and clock[0] < start + sync_writes_at <= clock[0] + s:
+                self.io(self.SYNC, 2 * 1048576)
+            clock[0] += s
         def runner(argv, timeout):
             if property_get(argv) in ('Operation', 'Progress'):
-                clock[0] += self.READ_S
+                advance(self.READ_S)
                 return subprocess.CompletedProcess(argv, 1, '', 'Call failed: Connection timed out\n')
             if argv[:1] == ['busctl'] and 'GetConnectionUnixProcessID' in argv:
-                clock[0] += lookup_s
+                advance(lookup_s)
+            if argv[:2] == ['systemctl', 'list-units']:
+                advance(units_s)
             if argv[:1] == ['wall']:
                 walls.append((clock[0], argv[1]))
             return system(argv, timeout)
         def sleep(s):
-            clock[0] += s
+            advance(s)
             if clock[0] > start + 4 * 3600:
                 raise AssertionError(f'the drain still waits at {clock[0]} s')
         def log(message):
@@ -2626,11 +2644,15 @@ class DrainHungRauc(unittest.TestCase):
         return start, lines, walls
 
     PHASES = (0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
+    UNIT_QUERIES = (0.0, 0.3, 1.0, 2.0)
+
+    def round_s(self, lookup_s, units_s):
+        return 2 * self.READ_S + 2 * lookup_s + units_s + 1
 
     def test_status_lines_come_about_every_30_s_with_11_s_rounds(self):
         for lookup_s in self.PHASES:
             started, lines, _ = self.hung_drain(lookup_s)
-            round_s = 2 * self.READ_S + 2 * lookup_s + 1
+            round_s = self.round_s(lookup_s, 0.0)
             gaps = [b - a for a, b in zip(lines, lines[1:])]
             self.assertGreaterEqual(len(lines), 15, (lookup_s, lines))
             for gap in gaps:
@@ -2639,12 +2661,34 @@ class DrainHungRauc(unittest.TestCase):
 
     def test_a_hung_install_is_cut_within_615_s_of_the_drain_start(self):
         for lookup_s in self.PHASES:
-            started, _, walls = self.hung_drain(lookup_s)
-            self.assertEqual(len(walls), 1, (lookup_s, walls))
-            at, text = walls[0]
-            self.assertIn('Shutdown stops waiting for os-install (rauc.service)', text)
-            self.assertGreaterEqual(at - started, broker.STALL_S, (lookup_s, at - started, text))
-            self.assertLessEqual(at - started, broker.STALL_S + 15, (lookup_s, at - started, text))
+            for units_s in self.UNIT_QUERIES:
+                case = (lookup_s, units_s)
+                started, _, walls = self.hung_drain(lookup_s, units_s)
+                self.assertEqual(len(walls), 1, (case, walls))
+                at, text = walls[0]
+                cut = at - started
+                round_s = self.round_s(lookup_s, units_s)
+                self.assertIn('Shutdown stops waiting for os-install (rauc.service)', text)
+                self.assertGreaterEqual(cut, broker.STALL_S, (case, cut, text))
+                # At most one round late, plus the last check's unit query.
+                self.assertLessEqual(cut, broker.STALL_S + round_s + units_s + 1e-6, (case, cut, text))
+                if round_s + units_s <= 15:
+                    self.assertLessEqual(cut, 615, (case, cut, text))
+
+    def test_a_slot_sync_that_writes_during_a_hung_read_keeps_its_window(self):
+        # The sync writes once, at a moment swept across the rounds around the
+        # cut (inside the hung reads too): it must then get a full STALL_S.
+        for lookup_s in (0.0, 0.5, 1.0):
+            for tenth in range(5850, 6200, 3):
+                writes_at = tenth / 10
+                started, _, walls = self.hung_drain(lookup_s, 0.3, sync_writes_at=writes_at)
+                cuts = [wall for wall in walls if 'stops waiting for' in wall[1]]
+                self.assertEqual(len(cuts), 1, (lookup_s, writes_at, walls))
+                at, text = cuts[0]
+                cut = at - started
+                self.assertIn(self.SYNC, text)
+                if cut >= writes_at:
+                    self.assertGreaterEqual(cut - writes_at, broker.STALL_S, (lookup_s, writes_at, cut))
 
 
 if __name__ == '__main__':
