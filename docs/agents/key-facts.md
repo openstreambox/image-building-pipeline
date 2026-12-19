@@ -698,6 +698,7 @@ FROZEN contract constants, the scratch registry, `build_disk()` and `main()`.
 |---|---|
 | `lib/disk/repart.sh` | `stage_repart_dir` |
 | `lib/disk/slot.sh` | `det_uuid`, `populate_rootfs_slot`, `_populate_rootfs_slot_in_container` |
+| `lib/shared/slot-region.sh` | `write_slot_region`, also used by `lib/assemble-disk-x86.sh` |
 | `lib/disk/boot.sh` | `populate_boot_partition` |
 | `lib/disk/gap.sh` | `write_gap_bootloader` |
 | `lib/disk/verify.sh` | `verify_contract` |

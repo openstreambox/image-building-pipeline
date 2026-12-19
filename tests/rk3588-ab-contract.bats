@@ -638,3 +638,56 @@ EOF
   fi
   [ "$(allocated_bytes "$dir/punch.img")" -lt $(( 16 * 1024 * 1024 )) ]
 }
+
+# The x86 assembler lands rootfs_a through the same write_slot_region. A sparse dd
+# alone would seek over the slot image's zero blocks and leave whatever bytes
+# systemd-repart (or anything before it) put in that range. Dirty p2 right after
+# repart and require it to read back exactly as a clean build's p2, still sparse.
+@test "x86 assembly punches rootfs_a before its sparse write: no stale bytes survive" {
+  local cmd
+  for cmd in sgdisk systemd-repart mkfs.ext4 fallocate; do
+    command -v "$cmd" >/dev/null 2>&1 || skip "missing $cmd"
+  done
+  local dir="$BATS_TEST_TMPDIR/x86-slot" shim="$BATS_TEST_TMPDIR/shim-dirty-repart"
+  mkdir -p "$dir/tree/etc" "$dir/tmp" "$shim"
+  printf 'x86-slot-probe\n' >"$dir/tree/etc/hostname"
+
+  # Wraps the real systemd-repart, then writes 0xff over 1 MiB in the middle and
+  # the last 1 MiB of p2: blocks the small slot image leaves zero.
+  cat >"$shim/systemd-repart" <<SHIM
+#!/bin/sh
+"$(command -v systemd-repart)" "\$@" || exit
+for img; do :; done
+start=\$(sgdisk -i 2 "\$img" | sed -n 's/^First sector: \([0-9]*\).*/\1/p')
+size=\$(sgdisk -i 2 "\$img" | sed -n 's/^Partition size: \([0-9]*\).*/\1/p')
+for at in \$(( start + size / 2 )) \$(( start + size - 2048 )); do
+  head -c 1048576 /dev/zero | tr '\\0' '\\377' |
+    dd of="\$img" bs=512 seek="\$at" conv=notrunc iflag=fullblock status=none || exit
+  left=\$(dd if="\$img" bs=512 skip="\$at" count=2048 status=none | tr -d '\\377' | wc -c)
+  [ "\$left" -eq 0 ] || exit 1
+done
+: >"$dir/dirtied"
+SHIM
+  chmod +x "$shim/systemd-repart"
+
+  run env TMPDIR="$dir/tmp" bash "$PIPELINE_DIR/lib/assemble-disk-x86.sh" build \
+    --output "$dir/clean.raw" --no-format --rootfs-tree "$dir/tree"
+  [ "$status" -eq 0 ]
+  run env TMPDIR="$dir/tmp" PATH="$shim:$PATH" bash "$PIPELINE_DIR/lib/assemble-disk-x86.sh" build \
+    --output "$dir/dirty.raw" --no-format --rootfs-tree "$dir/tree"
+  [ "$status" -eq 0 ]
+  [ -e "$dir/dirtied" ]
+
+  local start size
+  start="$(part_field "$dir/dirty.raw" 2 'First sector')"
+  size="$(part_field "$dir/dirty.raw" 2 'Partition size')"
+  [ -n "$start" ] && [ -n "$size" ]
+  [ "$(part_field "$dir/clean.raw" 2 'First sector')" = "$start" ]
+  cmp <(dd if="$dir/clean.raw" bs=512 skip="$start" count="$size" status=none) \
+      <(dd if="$dir/dirty.raw" bs=512 skip="$start" count="$size" status=none)
+
+  if ! punch_frees_blocks "$dir"; then
+    skip "scratch filesystem does not free punched blocks; byte identity verified above"
+  fi
+  [ "$(allocated_bytes "$dir/dirty.raw")" -lt $(( 512 * 1024 * 1024 )) ]
+}

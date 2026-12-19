@@ -55,6 +55,10 @@ source "${HERE}/common.sh"
 # shellcheck source=lib/verify-disk.sh
 source "${HERE}/verify-disk.sh"
 
+# write_slot_region: the same punch-then-sparse slot write as the RK3588 assembler.
+# shellcheck source=lib/shared/slot-region.sh
+source "${HERE}/shared/slot-region.sh"
+
 # ---------------------------------------------------------------------------
 # Locations + contract constants. The x86 SLOT sizes come from the FROZEN repart
 # defs (reused verbatim); the ESP def is x86-specific (platform/x86/10-esp.conf).
@@ -150,11 +154,11 @@ populate_rootfs_a() {
     log_info "rootfs tree is root-owned — running mkfs.ext4 -d inside the builder container (rootless host cannot traverse 0700 system dirs)"
     _populate_rootfs_a_in_container "${rootfs_tree}" "${rootfs_img}" "${fs_uuid}"
   fi
-  # conv=sparse keeps the all-zero tail of the 4 GiB slot as a hole in the output
-  # .raw (the slot is mostly empty; flashing/compression restore the zeros) so the
-  # image does not balloon to its full nominal size on the build host.
-  dd if="${rootfs_img}" of="${img}" bs="${SECTOR}" seek="${start_sector}" \
-    conv=notrunc,sparse status=none
+  # write_slot_region punches p2 back to a hole, dropping the ext4 metadata
+  # systemd-repart's own format left there, then writes sparse: the 4 GiB slot's
+  # zeros stay holes and p2 reads back exactly as the slot image.
+  write_slot_region "${rootfs_img}" "${img}" "${start_sector}" "${size_bytes}" \
+    || { rm -f "${rootfs_img}"; die "could not write the rootfs_a slot image into ${img}"; }
   rm -f "${rootfs_img}"
   log_success "rootfs_a populated (${size_bytes} byte slot <- partition 2)"
 }
