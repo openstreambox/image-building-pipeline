@@ -168,7 +168,8 @@ agree:
   `requests[<id>]`, so newer requests can't hide its result.
 
 States: `admitted`, `waiting` (with what it waits for and `waited`, the
-seconds since admission, written again every 5 s), `submitting`,
+seconds since admission, recorded again about every 5 s of the same wait
+and when a restarted broker resumes it), `submitting`,
 `submitted`, `failed`, `uncertain`. A request that went ahead at the bound
 carries `went_ahead` (what it still waited for), `waited` (seconds) and a
 `detail` that says so in its `submitting` and `submitted` records. Brokers
@@ -325,9 +326,14 @@ what it waits for and what happens next.
 The broker and the drain read D-Bus properties (RAUC's `Operation` and
 `Progress`, logind's `PreparingForShutdown`) as `busctl --timeout=5 call …
 org.freedesktop.DBus.Properties Get`, not `busctl get-property`: on systemd 257
-get-property ignores `--timeout` and waits the 25 s D-Bus default, so a hung
-RAUC would stretch every drain round to about 50 s. A read of a hung daemon
-costs 5 s and counts as unreadable.
+get-property ignores `--timeout` and waits the 25 s D-Bus default. The image
+11 bench run on a ROCK 3 saw 25 s reads and drain rounds of about 50 s while
+RAUC hung. A Properties.Get call ends at its 5 s timeout, so a read of a hung
+daemon costs 5 s, well inside the 10 s limit the broker puts on every command,
+and counts as unreadable. RAUC's `Operation` reads as idle only when RAUC is
+not on the bus; any other error, a missing property included, counts as busy.
+A `Progress` value that isn't `(isi) <percent> "<message>" <depth>` is no
+sample.
 
 **The backstop.** systemd's stock `poweroff`, `reboot` and `halt` targets force
 the action after 30 minutes (`JobTimeoutSec=30min`, `JobTimeoutAction=*-force`).

@@ -707,6 +707,42 @@ class AdmissionBound(Draining):
         self.assertEqual(sum(l.startswith('WAITING') for l in lines), 1, lines)
         self.assertEqual(self.system.submissions(), [])
 
+    def test_waited_is_written_again_after_5_s_of_the_same_wait(self):
+        self.system.installing = True
+        self.admit('ceralive-button.service')
+        request_id = self.broker.committed['id']
+        self.pump(lambda: False, rounds=5)
+        start = self.clock[0]
+        self.clock[0] = start + 100
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.persisted(request_id)['waited'], 100)
+        self.clock[0] = start + 104
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.persisted(request_id)['waited'], 100)
+        self.clock[0] = start + 105
+        self.pump(lambda: False, rounds=5)
+        self.assertEqual(self.persisted(request_id)['waited'], 105)
+
+    def test_a_wait_that_could_not_be_recorded_is_told_once_it_is(self):
+        self.system.installing = True
+        real = broker.write_json
+        def failing(path, record):
+            if record.get('state') == 'waiting':
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            return real(path, record)
+        with patch.object(broker, 'write_json', failing):
+            conn, got = self.admit('ceralive-button.service')
+            self.addCleanup(conn.close)
+            request_id = self.broker.committed['id']
+            lines = list(got)
+            self.pump(lambda: lines.extend(self.lines(conn)) or False, rounds=5)
+            self.assertEqual(sum(l.startswith('WAITING') for l in lines), 0, lines)
+            self.assertNotEqual(self.persisted(request_id)['state'], 'waiting')
+        self.clock[0] += 1
+        self.pump(lambda: lines.extend(self.lines(conn)) or False, rounds=5)
+        self.assertEqual(sum(l.startswith('WAITING') for l in lines), 1, lines)
+        self.assertEqual(self.persisted(request_id)['state'], 'waiting')
+
     def test_a_request_that_joins_later_shares_the_first_ones_bound(self):
         self.system.installing = True
         self.admit('ceralive-button.service')
@@ -742,6 +778,9 @@ class AdmissionBound(Draining):
         self.broker.release()
         self.broker = self.new_broker()  # Restart=always: back a second later
         self.assertEqual(self.broker.committed['id'], request_id)
+        resumed = self.persisted(request_id)
+        self.assertEqual((resumed['state'], resumed['detail']), ('waiting', 'resumed after a broker restart'))
+        self.assertAlmostEqual(resumed['waited'], self.BOUND - 60, delta=1)
         self.clock[0] += 59
         self.pump(lambda: False, rounds=5)
         self.assertEqual(self.system.submissions(), [])
@@ -1555,6 +1594,35 @@ class Drain(unittest.TestCase):
         broken = lambda argv, t: subprocess.CompletedProcess(argv, 1, '', 'Failed to connect to bus\n')
         self.assertFalse(broker.rauc_installing(absent))
         self.assertTrue(broker.rauc_installing(broken))
+
+    def test_only_rauc_missing_from_the_bus_reads_as_idle(self):
+        def answer(rc, stdout='', stderr=''):
+            return lambda argv, t: subprocess.CompletedProcess(argv, rc, stdout, stderr)
+        idle = ('Call failed: The name de.pengutronix.rauc was not provided by any .service files\n',
+                'Call failed: The name de.pengutronix.rauc does not have an owner (NameHasNoOwner)\n',
+                'Error org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable\n')
+        busy = ('Call failed: No such property \'Operation\'\n',
+                'Call failed: No such interface \'de.pengutronix.rauc.Installer\' on object at path /\n',
+                'Call failed: Unknown interface de.pengutronix.rauc.Installer or property Operation.\n',
+                'Call failed: Connection timed out\n', '')
+        for stderr in idle:
+            self.assertFalse(broker.rauc_operation_busy(answer(1, stderr=stderr)), stderr)
+        for stderr in busy:
+            self.assertTrue(broker.rauc_operation_busy(answer(1, stderr=stderr)), stderr)
+        self.assertFalse(broker.rauc_operation_busy(answer(0, 'v s "idle"\n')))
+        for stdout in ('v s "installing"\n', 's "idle"\n', 'v i 3\n', ''):
+            self.assertTrue(broker.rauc_operation_busy(answer(0, stdout)), stdout)
+
+    def test_only_a_well_formed_progress_counts_as_a_sample(self):
+        def answer(rc, stdout):
+            return lambda argv, t: subprocess.CompletedProcess(argv, rc, stdout, '')
+        for stdout in ('v (isi) 40 "Copying image to rootfs.1" 1\n', 'v (isi) 0 "" 0\n',
+                       'v (isi) 100 "Installing \\"bundle\\" done" 2\n'):
+            self.assertEqual(broker.rauc_progress(answer(0, stdout)), stdout[2:].strip(), stdout)
+        for stdout in ('v (isi) garbage\n', 'v (isi) 40 "Copying" \n', 'v (isi) x "y" 1\n',
+                       'v (isi) 40 "unterminated 1\n', 'v s "idle"\n', '(isi) 40 "Copying" 1\n', ''):
+            self.assertIsNone(broker.rauc_progress(answer(0, stdout)), stdout)
+        self.assertIsNone(broker.rauc_progress(answer(1, 'v (isi) 40 "Copying image to rootfs.1" 1\n')))
 
 
 class DrainBound(Drain):

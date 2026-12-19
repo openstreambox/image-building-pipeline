@@ -222,7 +222,10 @@ def rauc_operation_busy(runner=run):
         return True
     if out.returncode == 0:
         return out.stdout.split() != ['s', '"idle"']
-    unknown = ('ServiceUnknown', 'was not provided by any .service', 'not activatable', 'No such')
+    # Only RAUC's absence from the bus: an error about the call itself (a
+    # missing property or interface) is no answer, so busy.
+    unknown = ('ServiceUnknown', 'was not provided by any .service', 'not activatable',
+               'NameHasNoOwner', 'does not have an owner')
     return not any(text in out.stderr for text in unknown)
 
 
@@ -691,6 +694,10 @@ def io_bytes(io_stat):
     return total
 
 
+# Installer.Progress as busctl prints it: percentage, message, nesting depth.
+PROGRESS_VALUE = re.compile(r'\(isi\) -?[0-9]+ "(?:[^"\\]|\\.)*" -?[0-9]+')
+
+
 def rauc_progress(runner=run):
     """RAUC's Installer.Progress as it prints, or None when unreadable."""
     try:
@@ -698,7 +705,7 @@ def rauc_progress(runner=run):
     except (OSError, subprocess.SubprocessError):
         return None
     text = out.stdout.strip()
-    return text if out.returncode == 0 and text.startswith('(isi) ') else None
+    return text if out.returncode == 0 and PROGRESS_VALUE.fullmatch(text) else None
 
 
 class Progress:
@@ -1263,14 +1270,15 @@ class Committer(threading.Thread):
                 detail = ', '.join(waiting)
                 if waited < bound:
                     if c.get('detail') != detail:
-                        broker.publish('waiting', detail=detail, waited=int(waited))
-                        c['refreshed'] = waited
+                        # Kept as told only once recorded: a failed write is
+                        # tried again on the next step, and then notifies.
+                        if broker.publish('waiting', detail=detail, waited=int(waited)):
+                            c['detail'], c['refreshed'] = detail, waited
                     elif waited - c.get('refreshed', waited) >= WAITED_REFRESH_S:
                         # The same wait, recorded again so `waited` stays current
                         # for a reader; clients were told WAITING already.
                         broker.publish('waiting', notify=False, quiet=True, detail=detail, waited=int(waited))
                         c['refreshed'] = waited
-                    c['detail'] = detail
                     return False
                 # The bound: go on to logind anyway. The shutdown drain waits
                 # for these writers and cuts only a stalled inactive-slot write.
@@ -1488,7 +1496,8 @@ class Broker:
                           '(failure recorded after a broker restart)')
             elif state in ('admitted', 'waiting', 'stuck'):
                 self.committed['stage'] = 'fence'
-                self.publish('waiting', detail='resumed after a broker restart')
+                self.publish('waiting', detail='resumed after a broker restart',
+                             waited=int(max(0.0, self.clock() - self.committed['since'])))
             else:
                 self.committed['stage'] = 'uncertain'
                 try:
