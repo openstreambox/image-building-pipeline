@@ -171,7 +171,7 @@ tests/resolv-conf-bind-mount.test.sh	shell	unit	default-shell	the resolv.conf bi
 tests/ceraui-build-stamps.test.sh	shell	unit	default-shell	CeraUI revision/version/build-id stamps on /data follow the booted slot after an OTA, package upgrades keep their own
 tests/interface-naming-path-match.test.sh	shell	unit	default-shell	.link Path= matches on both the retired-vendor and mainline ID_PATH spellings
 tests/board-quirk-udev-rules.test.sh	shell	unit	default-shell	the board-manifest-gated M.2 SIM quirk rows reach the LIVE ./build writer via the QUIRKS_* -> CERALIVE_BOARD_QUIRKS -> PassEnvironment plumbing, and reach ONLY boards that declare the quirk
-tests/runtime-watchdog.test.sh	shell	unit	default-shell	a systemd [Manager] drop-in hands the hardware watchdog to PID 1 (RuntimeWatchdogSec and RebootWatchdogSec), so a hung boot or reboot resets the board; the writer runs in the runtime image and both boot scripts pass watchdog.open_timeout
+tests/runtime-watchdog.test.sh	shell	unit	default-shell	a systemd [Manager] drop-in hands the hardware watchdog to PID 1 (RuntimeWatchdogSec and RebootWatchdogSec), so a hung boot or reboot resets the board; the platform layer installs it on arm64 only (x86 shares the runtime layer)
 mkosi/customize/test-quirks.sh	shell	unit	default-shell	hermetic dispatch_quirks unit test: usb_power_optimization + m2_modem_sim_workaround handlers invoked, hdmi_input_emi_shield logged-deferred with no handler, unknown quirk warns-and-continues (exit 0)
 tests/apt-preferences-baked.test.sh	shell	unit	default-shell	the origin-990 apt pin is baked identically on both tracks
 tests/apt-first-party-origin.test.sh	shell	integration	default-shell	real offline APT rejects foreign first-party candidates when ours is absent
