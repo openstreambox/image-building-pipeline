@@ -111,6 +111,26 @@ make_armbian_symlink_rootfs_tree() {
   mv "$tree/boot/initrd.img" "$tree/boot/initrd.img-$ver"
 }
 
+allocated_bytes() {
+  local blocks unit
+  read -r blocks unit < <(stat -c '%b %B' "$1")
+  printf '%s\n' $(( blocks * unit ))
+}
+
+# punch_frees_blocks <dir> — true when a hole punched into allocated data in <dir>
+# gives the blocks back, so allocation assertions mean something there.
+punch_frees_blocks() {
+  local probe="$1/.punch-probe" before
+  head -c 1048576 /dev/urandom >"$probe"
+  sync "$probe" 2>/dev/null || true
+  before="$(allocated_bytes "$probe")"
+  if fallocate --punch-hole --offset 0 --length 524288 "$probe" 2>/dev/null \
+      && [ "$(allocated_bytes "$probe")" -lt "$before" ]; then
+    rm -f "$probe"; return 0
+  fi
+  rm -f "$probe"; return 1
+}
+
 slot_contains_init() {
   local image="$1" part="$2" slot="$3"
   local start size slice
@@ -263,6 +283,12 @@ build_missing_artifact_image() {
   [ "$status" -eq 0 ]
   slot_contains_init "$image" 2 rootfs_a
   slot_contains_init "$image" 3 rootfs_b
+
+  # The two 4096 MiB slots are mostly zeros and must stay holes in the .raw, not
+  # 8 GiB of allocated zeros per image (the populate path, not only its helper).
+  if punch_frees_blocks "$BATS_TEST_TMPDIR"; then
+    [ "$(allocated_bytes "$image")" -lt $(( 512 * 1024 * 1024 )) ]
+  fi
 }
 
 @test "RK3588 boot paths identify the booted slot explicitly to RAUC" {
@@ -592,6 +618,7 @@ EOF
   for mode in punch nopunch; do
     img="$dir/$mode.img"
     cp "$dir/stale.img" "$img"
+    # shellcheck disable=SC2016 # the inner script expands its own environment
     run env PATH="$([ "$mode" = nopunch ] && printf '%s:' "$shim")$PATH" \
       SRC="$dir/slot.img" IMG="$img" START="$start" BYTES="$slot_bytes" \
       PIPELINE_DIR="$PIPELINE_DIR" bash -c '
@@ -603,15 +630,11 @@ EOF
   done
 
   # The punched write keeps the slot's zeros as holes: well under the 64 MiB slot,
-  # while the full dd reference allocates all of it. A scratch filesystem that
-  # cannot punch holes only proves the identical fallback above.
-  local probe="$dir/probe" blocks unit
-  truncate -s 1M "$probe"
-  if ! fallocate --punch-hole --offset 0 --length 65536 "$probe" 2>/dev/null; then
-    skip "scratch filesystem cannot punch holes; byte identity verified above"
+  # while the full dd reference allocates all of it. Only meaningful where punching
+  # really frees blocks and zero writes are stored densely; elsewhere the byte
+  # identity above is the whole proof.
+  if ! punch_frees_blocks "$dir" || [ "$(allocated_bytes "$dir/full.img")" -lt "$total" ]; then
+    skip "scratch filesystem does not show allocation; byte identity verified above"
   fi
-  read -r blocks unit < <(stat -c '%b %B' "$dir/punch.img")
-  [ $(( blocks * unit )) -lt $(( 16 * 1024 * 1024 )) ]
-  read -r blocks unit < <(stat -c '%b %B' "$dir/full.img")
-  [ $(( blocks * unit )) -ge "$total" ]
+  [ "$(allocated_bytes "$dir/punch.img")" -lt $(( 16 * 1024 * 1024 )) ]
 }
