@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "checked_at": "2026-11-19T18:14:22.657521+00:00",
+  "checked_at": "2026-12-16T01:23:55.917041+00:00",
   "releases": [
     {
       "component": "CeraUI",
-      "tag": "v2026.11.2",
-      "published_at": "2026-11-10T23:58:58Z",
+      "tag": "v2026.12.0",
+      "published_at": "2026-12-16T01:15:47Z",
       "packages": {
-        "ceralive-device[amd64]": "2026.11.2-20261110T235721.31b06d5",
-        "ceralive-device[arm64]": "2026.11.2-20261110T235725.31b06d5"
+        "ceralive-device[arm64]": "2026.12.0-20261216T011108.9f892b2",
+        "ceralive-device[amd64]": "2026.12.0-20261216T011218.9f892b2"
       }
     },
     {
@@ -21,11 +21,11 @@
     },
     {
       "component": "cerastream",
-      "tag": "v2026.9.8",
-      "published_at": "2026-09-24T00:13:24Z",
+      "tag": "v2026.12.0",
+      "published_at": "2026-12-15T03:38:08Z",
       "packages": {
-        "cerastream[amd64]": "2026.9.8",
-        "cerastream[arm64]": "2026.9.8"
+        "cerastream[amd64]": "2026.12.0",
+        "cerastream[arm64]": "2026.12.0"
       }
     },
     {
@@ -90,11 +90,11 @@
     },
     {
       "component": "srtla",
-      "tag": "v4.2.0",
-      "published_at": "2026-11-12T17:32:22Z",
+      "tag": "v4.3.0",
+      "published_at": "2026-11-30T16:13:02Z",
       "packages": {
-        "srtla[amd64]": "4.2.0",
-        "srtla[arm64]": "4.2.0"
+        "srtla[amd64]": "4.3.0",
+        "srtla[arm64]": "4.3.0"
       }
     }
   ]

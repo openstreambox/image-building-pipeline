@@ -908,13 +908,14 @@ to both architectures. When release builds produce different Debian versions per
 architecture, `package[amd64]=version` and `package[arm64]=version` override that
 generic entry. Resolution remains exact: the selected version is matched against
 the GPG-verified architecture index before its `.deb` is downloaded. The
-exceptions are two arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
+exceptions are three arm64 downstream rebuilds: `modemmanager`/`libmm-glib0`
 `1.24.2-2~ceralive.3+osb3`, with the fm350gl `+CGCONTRDP` fix, the two-digit AcT
 `+CREG`/`+CGREG`/`+CEREG` fix and the fm350gl radio cycle after `CME 5847`
 ([receipt](docs/first-party-pin-currency.md#downstream-modemmanager-rebuild-osb3--2026-12-01)),
-and the sender `srtla` `4.2.0+osb2`, with reloaded-uplink registration, fresh-link
-probation, signal handlers installed before startup and reload lookups off the packet loop
-([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-osb2-2026-11-30)).
+the sender `srtla` `4.3.0+git20261218.e4fa335.osb5`, the fork's sender on 4.3.0
+([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-on-430-osb5-2026-12-19)),
+and the engine `cerastream` `2026.9.8+osb4`, 2026.9.8 with the HDMI sound, bitrate and egress fixes
+([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-202698osb4-2026-12-19)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
 Every package a build takes from `--first-party-local-debs` is pinned in the
@@ -922,7 +923,7 @@ image to the version it installed (`/etc/apt/preferences.d/ceralive-local-overri
 priority 1001), so a newer apt.ceralive.tv build of the same name never becomes
 the candidate and the device never offers it as a package update.
 
-The engine pin is `cerastream=2026.9.8`. It retains the audio-meter,
+The engine pin is `cerastream=2026.9.8` (arm64: the rebuild above). It retains the audio-meter,
 idle-preview and teardown ownership of 2026.9.6, plus capture standby
 continuity from 2026.9.7. The canonical `gstreamer1.0-libuvcsrc` dependency
 and earlier composition fixes remain. The independent checksum receipt for
@@ -947,7 +948,7 @@ CeraUI is pinned to stable release v2026.11.2 (tag commit `31b06d5`) using its e
 per-architecture Debian versions, `2026.11.2-20261110T235721.31b06d5` (amd64) and
 `2026.11.2-20261110T235725.31b06d5` (arm64), confirmed against release asset names
 and the refreshed catalog. It retains the unified device update orchestrator.
-The owner selected this UI version for future images alongside sender `srtla=4.2.0`.
+The owner selected this UI version for future images alongside the sender, `srtla=4.2.0` at the time.
 APT serving and hardware were not checked for these pins.
 See the [combined pin receipt](docs/first-party-pin-currency.md#srtla-and-ceraui-pin-receipt--2026-11-12).
 This pin update does not build or qualify an image, or authorize an OS release.

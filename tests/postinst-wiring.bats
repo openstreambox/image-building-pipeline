@@ -617,11 +617,11 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
   [ "$(awk -F= '$1=="modemmanager[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb3" ]
   [ "$(awk -F= '$1=="libmm-glib0[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb3" ]
-  # The third +osb pin is the arm64 srtla sender (its own test below).
-  [ "$(grep -c '+osb' "$pins")" -eq 3 ]
+  # The other downstream pins are the arm64 srtla sender and the arm64 engine (own tests below).
+  [ "$(grep -c 'osb[1-9]' "$pins")" -eq 4 ]
   # Each downstream pin has exactly one reviewed sha256 row, and the manifest lists nothing else.
   local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt" row
-  [ "$(awk '$1 !~ /^#/ && NF' "$shas" | wc -l)" -eq 3 ]
+  [ "$(awk '$1 !~ /^#/ && NF' "$shas" | wc -l)" -eq 4 ]
   for row in modemmanager libmm-glib0; do
     [ "$(awk -v f="${row}_1.24.2-2~ceralive.3+osb3_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
   done
@@ -632,16 +632,32 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   done
 }
 
-@test "srtla: arm64 sender is the downstream +osb2 rebuild, amd64 keeps 4.2.0" {
+@test "srtla: arm64 sender is the downstream osb5 build on 4.3.0, amd64 keeps 4.3.0" {
   local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
-  # CeraLive's 4.2.0 plus reloaded-uplink registration, fresh-link probation, signal handlers
-  # installed before startup, and reload lookups off the packet loop.
-  # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
-  [ "$(awk -F= '$1=="srtla[arm64]"{print $2}' "$pins")" = "4.2.0+osb2" ]
-  [ "$(awk -F= '$1=="srtla"{print $2}' "$pins")" = "4.2.0" ]
+  # The fork's sender at e4fa335, built on CeraLive's 4.3.0: the earlier +osb2 changes plus the
+  # later link and reload fixes. It is a release of openstreambox/srtla-send-rs, not on
+  # apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
+  [ "$(awk -F= '$1=="srtla[arm64]"{print $2}' "$pins")" = "4.3.0+git20261218.e4fa335.osb5" ]
+  [ "$(awk -F= '$1=="srtla"{print $2}' "$pins")" = "4.3.0" ]
   ! grep -q '^srtla\[amd64\]' "$pins"
+  dpkg --compare-versions 4.3.0 lt "4.3.0+git20261218.e4fa335.osb5"
+  dpkg --compare-versions "4.3.0+git20261218.e4fa335.osb5" lt 4.3.1
   local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt"
-  [ "$(awk -v f="srtla_4.2.0+osb2_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+  [ "$(awk -v f="srtla_4.3.0+git20261218.e4fa335.osb5_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+}
+
+@test "cerastream: arm64 engine is the downstream +osb4 build of 2026.9.8, amd64 keeps 2026.9.8" {
+  local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
+  # The engine on 2026.9.8 plus the HDMI sound, bitrate and egress fixes, IPC schema unchanged.
+  # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
+  [ "$(awk -F= '$1=="cerastream[arm64]"{print $2}' "$pins")" = "2026.9.8+osb4" ]
+  [ "$(awk -F= '$1=="cerastream"{print $2}' "$pins")" = "2026.9.8" ]
+  ! grep -q '^cerastream\[amd64\]' "$pins"
+  dpkg --compare-versions 2026.9.8+osb4 ge 2026.9.8
+  dpkg --compare-versions 2026.9.8 lt 2026.9.8+osb4
+  dpkg --compare-versions 2026.9.8+osb4 lt 2026.9.9
+  local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt"
+  [ "$(awk -v f="cerastream_2026.9.8+osb4_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
 }
 
 @test "reviewed Debian rebuilds: arm64 NetworkManager and wpa_supplicant are pinned, staged and installed by the app layer" {

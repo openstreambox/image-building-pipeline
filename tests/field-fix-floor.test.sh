@@ -33,8 +33,13 @@ FLOORS=(
   "modemmanager[arm64]|1.24.2-2~ceralive.3+osb3|FM350 stays registered without data after CME 5847"
   "libmm-glib0[arm64]|1.24.2-2~ceralive.3+osb3|libmm-glib0 must match the patched ModemManager"
   # A stop or reload during uplink setup killed the sender by signal and left a
-  # stale stats file; a reload that added a link stalled every link on DNS.
-  "srtla[arm64]|4.2.0+osb2|sender killed during uplink setup, reload stalls on DNS"
+  # stale stats file; a reload that added a link stalled every link on DNS (both
+  # since 4.2.0+osb2). A path that died while its link stayed associated kept its
+  # share of the stream, and a fresh link could carry data before it delivered.
+  "srtla[arm64]|4.3.0+git20261218.e4fa335.osb5|sender keeps a dead path in the bond, reload stalls on DNS"
+  # A single link that came back after a short cut left the bitrate near the
+  # floor, and HDMI sound stayed off after the source returned.
+  "cerastream[arm64]|2026.9.8+osb4|bitrate stuck low after a link returns, HDMI sound lost"
 )
 
 # pin_of FILE KEY: the version a manifest pins KEY to, empty when it has no row.
@@ -78,7 +83,8 @@ echo " negative control"
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "${SCRATCH}"; finish; exit $?' EXIT
 sed -e 's/^\(modemmanager\[arm64\]\)=.*/\1=1.24.2-2~ceralive.3+osb2/' \
-    -e 's/^\(srtla\[arm64\]\)=.*/\1=4.2.0+osb1/' \
+    -e 's/^\(srtla\[arm64\]\)=.*/\1=4.2.0+osb2/' \
+    -e 's/^\(cerastream\[arm64\]\)=.*/\1=2026.9.8+osb3/' \
     -e '/^libmm-glib0\[arm64\]=/d' \
     "${MANIFEST}" >"${SCRATCH}/old.txt"
 SAVED_PASS="${PASS}" SAVED_FAIL="${FAIL}"
@@ -88,9 +94,9 @@ if check_floors "${SCRATCH}/old.txt" >"${SCRATCH}/old.out"; then
 else
   PASS="${SAVED_PASS}" FAIL="${SAVED_FAIL}"
   failed="$(grep -c '^  FAIL ' "${SCRATCH}/old.out")"
-  if [[ "${failed}" -eq 3 ]]; then
-    ok "an older manifest fails all three floors"
+  if [[ "${failed}" -eq 4 ]]; then
+    ok "an older manifest fails all four floors"
   else
-    bad "an older manifest failed ${failed} of 3 floors"
+    bad "an older manifest failed ${failed} of 4 floors"
   fi
 fi

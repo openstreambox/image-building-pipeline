@@ -65,7 +65,9 @@ class PinCurrencyTest(unittest.TestCase):
     def engine_pin(self, version: str) -> None:
         pins = self.root / "manifests/first-party-deb-versions.txt"
         lines = pins.read_text().splitlines()
-        pins.write_text("\n".join(f"cerastream={version}" if line.startswith("cerastream=") else line for line in lines) + "\n")
+        # The incident fixtures pin one engine version for both architectures.
+        pins.write_text("\n".join(f"cerastream={version}" if line.startswith("cerastream=") else line for line in lines
+                                  if not line.startswith("cerastream[")) + "\n")
         registry = self.root / "versions.yaml"
         import re
         registry.write_text(re.sub(r"(cerastream:\n.*?  pin: )\S+", rf"\g<1>v{version}", registry.read_text(), count=1, flags=re.S))
@@ -276,28 +278,41 @@ class PinCurrencyTest(unittest.TestCase):
         self.assertEqual(rebuilt_from("4.2.0+osb1"), "4.2.0")
         self.assertEqual(rebuilt_from("4.2.0"), "4.2.0")
         self.assertEqual(rebuilt_from("1.24.2-2~ceralive.3+osb2"), "1.24.2-2~ceralive.3+osb2")
-        for bad in ("4.2.0+osb0", "4.2.0+local1", "4.2.0+osb1+osb2", "4.2.0~osb1"):
+        # A build from a commit after the release names that commit and still sorts below the next release.
+        self.assertEqual(release_version("v4.3.0+git20261218.e4fa335.osb5"), "4.3.0+git20261218.e4fa335.osb5")
+        self.assertEqual(compare("4.3.0+git20261218.e4fa335.osb5", "4.3.0"), 1)
+        self.assertEqual(compare("4.3.0+git20261218.e4fa335.osb5", "4.3.0+git20261214.cd3723a.osb4"), 1)
+        self.assertEqual(compare("4.3.0+git20261218.e4fa335.osb5", "4.3.1"), -1)
+        self.assertEqual(rebuilt_from("4.3.0+git20261218.e4fa335.osb5"), "4.3.0")
+        self.assertEqual(compare("2026.9.8+osb4", "2026.9.8"), 1)
+        self.assertEqual(compare("2026.9.8+osb4", "2026.9.9"), -1)
+        self.assertEqual(rebuilt_from("2026.9.8+osb4"), "2026.9.8")
+        for bad in ("4.2.0+osb0", "4.2.0+local1", "4.2.0+osb1+osb2", "4.2.0~osb1",
+                    "4.3.0+git20261218.e4fa335.osb0", "4.3.0+git2026121.e4fa335.osb5",
+                    "4.3.0+git20261218.e4fa33.osb5", "4.3.0+git20261218.E4FA335.osb5",
+                    "4.3.0+git20261218.e4fa335", "4.3.0+git20261218.e4fa335.osb5+osb6"):
             with self.assertRaises(PinError, msg=bad):
                 release_version(bad)
 
     def test_sender_downstream_rebuild_passes_and_newer_release_reads_stale(self) -> None:
         result = self.run_guard()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CURRENT srtla srtla[arm64]: pinned=4.2.0+osb2", result.stdout)
+        self.assertIn("CURRENT srtla srtla[arm64]: pinned=4.3.0+git20261218.e4fa335.osb5", result.stdout)
         release = next(row for row in self.data["releases"] if row["component"] == "srtla")
-        release["tag"] = "v4.2.1"
-        release["packages"] = {key: "4.2.1" for key in release["packages"]}
+        release["tag"] = "v4.3.1"
+        release["packages"] = {key: "4.3.1" for key in release["packages"]}
         self.save_catalog()
         result = self.run_guard()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("STALE srtla srtla[arm64]", result.stdout)
 
-    def test_bare_rebuild_pins_are_limited_to_arm64_srtla(self) -> None:
+    def test_bare_rebuild_pins_are_limited_to_arm64_srtla_and_engine(self) -> None:
         pins = self.root / "manifests/first-party-deb-versions.txt"
         original = pins.read_text()
         for line, old, new in (
             ("cerastream", "cerastream=2026.9.3", "cerastream=2026.9.3+osb1"),
-            ("srtla[amd64]", "srtla=4.2.0\n", "srtla=4.2.0\nsrtla[amd64]=4.2.0+osb1\n"),
+            ("cerastream[amd64]", "cerastream=2026.9.3\n", "cerastream=2026.9.3\ncerastream[amd64]=2026.9.3+osb1\n"),
+            ("srtla[amd64]", "srtla=4.3.0\n", "srtla=4.3.0\nsrtla[amd64]=4.3.0+osb1\n"),
         ):
             with self.subTest(line):
                 self.assertIn(old, original)
@@ -324,7 +339,7 @@ class PinCurrencyTest(unittest.TestCase):
 
     def test_sender_rebuild_must_name_the_registry_release(self) -> None:
         pins = self.root / "manifests/first-party-deb-versions.txt"
-        pins.write_text(pins.read_text().replace("srtla[arm64]=4.2.0+osb2", "srtla[arm64]=4.1.0+osb2"))
+        pins.write_text(pins.read_text().replace("srtla[arm64]=4.3.0+git20261218.e4fa335.osb5", "srtla[arm64]=4.2.0+osb2"))
         result = self.run_guard()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("registry/package mismatch: srtla srtla[arm64]", result.stdout + result.stderr)
