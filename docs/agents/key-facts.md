@@ -3188,10 +3188,13 @@ FAT rename is the residual risk; a board with a damaged `boot.scr` needs Maskrom
 copy is the FIELD selector: `boot-payload` strips the selector's `flashed-images-only`
 regions (today the ROCK 5B+ B-key slot power hold) and adds `boot.scr.keep`, the body hashes
 of the current flashed selector and of every earlier one in
-`mkosi/platform/boot/flashed-selector-bodies.txt`, which the sync leaves in place: a flashed
-card keeps the selector it was flashed with across later selector changes. Every change to
-`boot.scr.cmd` appends its flashed body there. A change in boot behaviour goes to the field
-only once a boot-tested fallback exists.
+`mkosi/platform/boot/flashed-selector-bodies.txt` (production and bench-label bodies), which
+the sync leaves in place: a flashed card keeps the selector it was flashed with across later
+selector changes. A keep list that exists but cannot be searched makes the sync write nothing.
+Every change to `boot.scr.cmd` appends its production and bench flashed bodies there; the file
+is append-only. Limit: an older rootfs (rollback, downgrade) only knows the bodies recorded
+when it was built. A change in boot behaviour goes to the field only once a boot-tested
+fallback exists.
 Guard: `tests/boot-script-sync.test.sh`.
 
 **The A/B selector must define its OWN scratch address — an inherited `loadaddr`

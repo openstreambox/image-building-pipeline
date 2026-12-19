@@ -328,9 +328,15 @@ install_boot_partition() {
 # boot.scr with any of those bodies in place, so it never replaces a flashed selector,
 # this build's or an older one, with the field one.
 install_boot_payload() {
-  local dest="${1:-}" stage flashed history="${SCRIPT_DIR}/flashed-selector-bodies.txt" keep
+  local dest="${1:-}" stage flashed history="${SCRIPT_DIR}/flashed-selector-bodies.txt"
+  local body recorded
   [[ -n "${dest}" ]] || die "boot-payload: destination dir is required"
   [[ -r "${history}" ]] || die "boot-payload: ${history} is missing"
+  recorded="$(awk '!/^[[:space:]]*(#|$)/ { print $1 }' "${history}")" \
+    || die "boot-payload: cannot read ${history}"
+  [[ -n "${recorded}" ]] || die "boot-payload: ${history} lists no selector body"
+  grep -qvxE '[0-9a-f]{64}' <<<"${recorded}" \
+    && die "boot-payload: ${history} has a line that is not a SHA-256"
   command -v mkimage >/dev/null 2>&1 \
     || die "mkimage (u-boot-tools) not found — cannot compile the boot.scr shipped in the rootfs"
   stage="$(mktemp -d)"
@@ -338,15 +344,14 @@ install_boot_payload() {
   CERALIVE_SELECTOR_VARIANT=field install_boot_partition "${stage}" \
     && CERALIVE_SELECTOR_VARIANT=flashed install_boot_partition "${flashed}" \
     || { rm -rf "${stage}" "${flashed}"; die "boot-payload: boot.scr compilation failed"; }
+  body="$(tail -c +65 "${flashed}/boot.scr" | sha256sum | awk '{ print $1 }')" || body=""
+  [[ "${body}" =~ ^[0-9a-f]{64}$ ]] \
+    || { rm -rf "${stage}" "${flashed}"; die "boot-payload: cannot hash the flashed selector body"; }
   mkdir -p "${dest}"
   install -m 0644 "${stage}/boot.scr" "${dest}/boot.scr"
   (cd "${dest}" && sha256sum boot.scr >boot.scr.sha256)
-  keep="$({ tail -c +65 "${flashed}/boot.scr" | sha256sum | awk '{ print $1 }'
-    awk '!/^[[:space:]]*(#|$)/ { print $1 }' "${history}"; } | awk '!seen[$0]++')"
   rm -rf "${stage}" "${flashed}"
-  grep -qvxE '[0-9a-f]{64}' <<<"${keep}" \
-    && die "boot-payload: ${history} has a line that is not a SHA-256"
-  printf '%s\n' "${keep}" >"${dest}/boot.scr.keep"
+  printf '%s\n%s\n' "${body}" "${recorded}" | awk '!seen[$0]++' >"${dest}/boot.scr.keep"
   chmod 0644 "${dest}/boot.scr.keep"
   log "boot.scr payload staged in ${dest}"
 }
