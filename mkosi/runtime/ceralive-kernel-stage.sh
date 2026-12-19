@@ -29,6 +29,9 @@ ATTEMPT="" DEB="" PACKAGE="" VERSION="" DEB_SHA="" RELEASE=""
 BOOTED_SLOT="" BOOTED_NAME="" BOOTED_SLOT_OBJECT="" TARGET_NAME="" OVERLAY="" BASE_IDENTITY=""
 declare -A STATE_TIMESTAMPS=()
 TRANSACTION=0 COMMITTED=0
+# Set from the staging record until mark-bad: the other slot is still untouched,
+# so an exit restores PREVIOUS_STATE (HAD_STATE: there was one) instead of unwinding.
+UNTOUCHED=0 HAD_STATE=0 PREVIOUS_STATE=""
 CHILD_MOUNTS=()
 
 log() { printf '%s: %s\n' "${PROG}" "$*" >&2; }
@@ -147,6 +150,13 @@ stage_exit() {
     wait "${WORKER_PID}" 2>/dev/null || true
   fi
   stage_cleanup_mounts || rc=75
+  # A refusal or cancellation before mark-bad has changed only the state
+  # record: put it back and leave the other slot as it is. Only if that fails
+  # does the unwind below run.
+  if [[ "${TRANSACTION}" -eq 1 && "${COMMITTED}" -eq 0 && "${UNTOUCHED}" -eq 1 ]]; then
+    restore_state_record || log "restoring the previous kernel state record failed"
+    rc=75
+  fi
   if [[ "${TRANSACTION}" -eq 1 && "${COMMITTED}" -eq 0 ]]; then
     "${RAUC_BIN}" status mark-bad other >/dev/null || log "mark-bad failed"
     write_invalid_overlay || log "invalid overlay persistence failed"
@@ -154,6 +164,15 @@ stage_exit() {
     rc=75
   fi
   exit "${rc}"
+}
+
+restore_state_record() {
+  if (( HAD_STATE )); then
+    kernel_atomic_write "${STATE}" "${PREVIOUS_STATE}" || return 1
+  else
+    rm -f -- "${STATE}" && "${SYNC_BIN}" "${UPDATE_STATE_DIR}" || return 1
+  fi
+  TRANSACTION=0
 }
 
 die() {
@@ -331,27 +350,19 @@ stage_main() {
   gate_fallback_hold run || die "${REFUSE_REASON}"
 
   mkdir -p "${UPDATE_STATE_DIR}" || die state_directory_failed
-  local previous_state="" had_state=0
   if [[ -e "${STATE}" ]]; then
-    previous_state="$(<"${STATE}")" || die staging_state_failed
-    had_state=1
+    PREVIOUS_STATE="$(<"${STATE}")" || die staging_state_failed
+    HAD_STATE=1
   fi
   STATE_TIMESTAMPS=()
+  UNTOUCHED=1
   TRANSACTION=1
   write_state staging "" || die staging_state_failed
   # Recheck after the synced state write, right before the first change to the
-  # other slot. A refusal here has changed nothing but the state file: restore
-  # it and leave the other slot as it is. Only if that fails does the exit
-  # handler unwind as for any interrupted staging.
-  if ! gate_boot_stable; then
-    local refusal="${REFUSE_REASON}"
-    if (( had_state )); then
-      kernel_atomic_write "${STATE}" "${previous_state}" && TRANSACTION=0
-    else
-      rm -f -- "${STATE}" && "${SYNC_BIN}" "${UPDATE_STATE_DIR}" && TRANSACTION=0
-    fi
-    die "${refusal}"
-  fi
+  # other slot. Until mark-bad, a refusal, a failure or TERM/INT has changed
+  # nothing but the state record; the exit handler restores it.
+  gate_boot_stable || die "${REFUSE_REASON}"
+  UNTOUCHED=0
   "${RAUC_BIN}" status mark-bad other >/dev/null || die mark_bad_failed
   rm -f -- "${SYNC_RECEIPT_FILE}" || die receipt_retirement_failed
   delete_adaptive_index "${OTHER_SLOT_NAME}" || die index_retirement_failed

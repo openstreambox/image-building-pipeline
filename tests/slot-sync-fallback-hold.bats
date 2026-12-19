@@ -317,6 +317,38 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   [ -z "$(grep 'mark-bad' "${FIXTURE}/events")" ]
 }
 
+@test "a stage cancelled during the recheck's pulse wait restores the record, not the other slot" {
+  run mirror confirm
+  [ "$status" -eq 0 ]
+  # A fresh pulse at the first gate; at the recheck after the staging record the
+  # pulse is 20 s old (90 s watchdog), so the recheck waits, and TERM arrives.
+  printf '699000000\n' >"${FIXTURE}/app-pulse"
+  APP_WATCHDOG="1min 30s" APP_PULSE_AFTER=1:680000000 TERM_ON_SLEEP=1 run stage_run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *kernel_interrupted* ]]
+  [ -s "${FIXTURE}/sleeps" ]
+  [ ! -e "${FIXTURE}/state/kernel-state.json" ]
+  [ -z "$(grep 'mark-bad' "${FIXTURE}/events" 2>/dev/null)" ]
+  [ "$(cat "${FIXTURE}/eligibility")" = good ]
+  [ "$(jq -r .status "${FIXTURE}/state/slot-overlay-B.json")" = confirmed ]
+  # With an earlier finished record, that record comes back byte for byte.
+  rm -f "${FIXTURE}/app-samples" "${FIXTURE}/sleeps"
+  run stage_run
+  [ "$status" -eq 0 ]
+  jq -c '.state = "succeeded"' "${FIXTURE}/state/kernel-state.json" >"${FIXTURE}/previous-state.json"
+  cp "${FIXTURE}/previous-state.json" "${FIXTURE}/state/kernel-state.json"
+  printf good >"${FIXTURE}/eligibility"
+  : >"${FIXTURE}/events"
+  rm -f "${FIXTURE}/app-samples"
+  printf '699000000\n' >"${FIXTURE}/app-pulse"
+  APP_WATCHDOG="1min 30s" APP_PULSE_AFTER=1:680000000 TERM_ON_SLEEP=1 run stage_run
+  [ "$status" -eq 75 ]
+  [[ "$output" == *kernel_interrupted* ]]
+  cmp "${FIXTURE}/previous-state.json" "${FIXTURE}/state/kernel-state.json"
+  [ -z "$(grep 'mark-bad' "${FIXTURE}/events")" ]
+  [ "$(cat "${FIXTURE}/eligibility")" = good ]
+}
+
 @test "the stability sample uses uptime read after systemd answered" {
   run mirror confirm
   [ "$status" -eq 0 ]

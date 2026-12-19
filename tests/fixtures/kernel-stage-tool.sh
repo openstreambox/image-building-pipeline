@@ -43,7 +43,9 @@ case "${tool}" in
     esac ;;
   pulse-sleep)
     printf '%s\n' "$*" >>"${FIXTURE}/sleeps"
-    [[ ! -e "${FIXTURE}/next-pulse" ]] || mv "${FIXTURE}/next-pulse" "${FIXTURE}/app-pulse" ;;
+    [[ ! -e "${FIXTURE}/next-pulse" ]] || mv "${FIXTURE}/next-pulse" "${FIXTURE}/app-pulse"
+    # Cancel the stage while it waits for a pulse (TERM, as systemd stops it).
+    [[ "${TERM_ON_SLEEP:-0}" != 1 ]] || kill -TERM "${STAGE_PID}" ;;
   busctl) printf 's "%s"\n' "${TEST_RAUC_OPERATION:-idle}" ;;
   systemctl)
     # The boot stability gate: by default mark-good is active and the app runs
@@ -52,6 +54,7 @@ case "${tool}" in
     # app-pulse file the pulse-sleep stub advances. After APP_REPLACED_AFTER
     # samples the app reports another invocation, as after a restart.
     # APP_SAMPLE_UPTIME sets the boot uptime as the query returns.
+    # APP_PULSE_AFTER=N:stamp reports that pulse stamp from sample N+1 on.
     if [[ "$1" == show ]]; then
       case "$2" in
         ceralive-mark-good.service)
@@ -65,11 +68,13 @@ case "${tool}" in
           invocation="${APP_INVOCATION:-0123456789abcdef0123456789abcdef}"
           [[ -n "${APP_REPLACED_AFTER:-}" ]] && (( samples > APP_REPLACED_AFTER )) &&
             invocation=fedcba9876543210fedcba9876543210
+          pulse="${APP_PULSE:-$(cat "${FIXTURE}/app-pulse" 2>/dev/null || echo 0)}"
+          [[ -n "${APP_PULSE_AFTER:-}" ]] && (( samples > ${APP_PULSE_AFTER%%:*} )) &&
+            pulse="${APP_PULSE_AFTER#*:}"
           printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\nActiveEnterTimestampMonotonic=%s\n' \
             "${APP_STATE:-active}" "${APP_SUB:-running}" "${APP_RESTARTS:-0}" "${APP_ENTER:-100000000}"
           printf 'InvocationID=%s\nWatchdogUSec=%s\nWatchdogTimestampMonotonic=%s\n' \
-            "${invocation}" "${APP_WATCHDOG:-0}" \
-            "${APP_PULSE:-$(cat "${FIXTURE}/app-pulse" 2>/dev/null || echo 0)}" ;;
+            "${invocation}" "${APP_WATCHDOG:-0}" "${pulse}" ;;
         *) exit 1 ;;
       esac
       exit 0
