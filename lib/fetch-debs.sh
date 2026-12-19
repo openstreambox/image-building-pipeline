@@ -257,6 +257,9 @@ main() {
   log_info "=== fetch-debs (mkosi staging) ==="
   log_info "channel=${CHANNEL} arch=${ARCH} dest=${DEST} dry_run=${DRY_RUN:-0}"
 
+  # Before the BSP and userspace stages, so a build that cannot finish downloads nothing.
+  require_debian_rebuild_source
+
   local debs="${DEST}/debs"
   run_or_plan mkdir -p "${debs}"
   if [[ -n "${auto_dry_run}" && -d "${DEST}" ]]; then

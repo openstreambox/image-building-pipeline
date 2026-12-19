@@ -420,8 +420,11 @@ the network and AKM (CVE-2026-78807).
 - **Not Debian packages and not first-party apps:** they are listed in
   `manifests/debian-rebuild-debs.txt` (package, version, architecture, sha256), not in
   `FIRST_PARTY_APT_PKGS`, and are never fetched. A build supplies them with
-  `--first-party-local-debs`. The fetcher accepts them only at the listed version and
-  bytes and fails if one is missing for the target architecture. They lock with origin
+  `--first-party-local-debs` of `ci/build-hardware-candidates.sh`, or with
+  `CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR` for `./build`. The fetcher accepts them only at
+  the listed version and bytes and fails if one is missing for the target architecture,
+  also when no directory is given at all. The manifest header names the two variables with
+  which a build on the stock packages opts out. They lock with origin
   `first-party-local-override`, and the app layer installs and pins them as runtime
   packages (`RUNTIME_APP_PKGS`), the same way it installs `libmm-glib0`.
 - **Against stock** (wpa against `2:2.10-24+deb13u2`): the same file lists, conffiles
