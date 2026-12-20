@@ -941,6 +941,9 @@ case "${1:-}" in
   show)
     [ "${2:-}" = -P ] && [ "${3:-}" = ActiveState ] || exit 2
     for f in ${OTA_SHOW_FAIL:-}; do [ "$f" = "$4" ] && exit 1; done
+    # OTA_SHOW_HOOK runs on each query of OTA_SHOW_HOOK_UNIT (cerastream.service).
+    [ "$4" != "${OTA_SHOW_HOOK_UNIT:-cerastream.service}" ] || [ -z "${OTA_SHOW_HOOK:-}" ] ||
+      eval "$OTA_SHOW_HOOK"
     cat "$OTA_UNITS/$4" 2>/dev/null || echo inactive ;;
   stop)
     echo inactive >"$OTA_UNITS/$2"
@@ -955,9 +958,13 @@ SH
   cat > "$bin/rauc" <<'SH'
 #!/bin/bash
 echo "rauc $*" >>"$OTA_LOG"
+[ ! -e "$CERALIVE_MANUAL_UPDATE_FLAG" ] || echo "manual-update flag set" >>"$OTA_LOG"
 if [ -n "${OTA_RAUC_SIGNAL:-}" ]; then
   kill -s "$OTA_RAUC_SIGNAL" "$PPID"
-  trap - "$OTA_RAUC_SIGNAL"; kill -s "$OTA_RAUC_SIGNAL" $$
+  # OTA_RAUC_SIGNAL_UPDATER_ONLY: the client survives and exits OTA_RAUC_RC.
+  if [ -z "${OTA_RAUC_SIGNAL_UPDATER_ONLY:-}" ]; then
+    trap - "$OTA_RAUC_SIGNAL"; kill -s "$OTA_RAUC_SIGNAL" $$
+  fi
 fi
 exit "${OTA_RAUC_RC:-0}"
 SH
@@ -986,7 +993,8 @@ ota_proc() {
 # run_ota_guard [VAR=value...] — render the shipped updater against a
 # provisioned CONF (BUNDLE_URL set) and mounted DATA, then run it with the
 # stubs, a fake /proc ($BATS_TEST_TMPDIR/proc), the stream marker at
-# $OTA_MARKER (absent unless a test creates it) and the given extra
+# $OTA_MARKER (absent unless a test creates it), the manual-update flag in
+# the same directory and the given extra
 # environment. Populates bats $status/$output; the calls are in $OTA_LOG.
 run_ota_guard() {
   local data="$BATS_TEST_TMPDIR/data"
@@ -1004,6 +1012,7 @@ run_ota_guard() {
     CERALIVE_STREAMING_MARKER="$OTA_MARKER" \
     CERALIVE_UPDATE_PROC="$BATS_TEST_TMPDIR/proc" \
     CERALIVE_UPDATE_LOCK_PATH="$BATS_TEST_TMPDIR/manual-update.lock" \
+    CERALIVE_MANUAL_UPDATE_FLAG="$BATS_TEST_TMPDIR/run/ceralive/manual-update" \
     PATH="$bin:$PATH" "$@" bash "$script"
 }
 

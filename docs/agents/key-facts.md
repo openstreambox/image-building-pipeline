@@ -4441,13 +4441,23 @@ any of:
   `deactivating` and `auto-restart` refuse too. Don't drop the receiver
   check: a single image runs either role.
 
-Evidence that cannot be read (the marker's directory, `/proc`, or a unit's
-state) refuses the update. On an idle box the script stops
-`cerastream.service` for the install, checks again (a stream that started
-before the stop took effect is refused), and starts it again however the run
-ends: success, failure, refusal or INT/TERM/HUP. The installed slot is never
-activated here, so the encoder runs beside it until the idle-shutdown
+Evidence that cannot be read (the marker's directory, `/proc`, a listed
+process's name, or a unit's state) refuses the update. On an idle box the
+script sets `/run/ceralive/manual-update`, checks once more with the marker
+read last, stops `cerastream.service` for the install, checks again (a
+stream that started before the stop took effect is refused), and starts it
+again however the run ends: success, failure, refusal or INT/TERM/HUP. A
+signal that arrives while `rauc install` runs is held until rauc returns, so
+a completed install still drops the mark-good marker. The installed slot is
+never activated here, so the encoder runs beside it until the idle-shutdown
 activation. Proof: `run-tests` section 16.
+
+A stream launched between that last check and the stop is still cut by the
+stop. The flag is the image's half of closing this: it is set before the
+last check, only while `/run/lock/ceralive-update.lock` is held, and removed
+on exit. A launch admission that writes the stream marker first and then
+refuses while the flag stands with the lock held cannot pass together with
+the updater's check. A flag without the lock held is stale and means nothing.
 
 **`/data` migration MUST seed the `public` frontend symlink — else `/` 404s** [EXISTS]
 

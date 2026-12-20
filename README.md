@@ -1483,7 +1483,9 @@ live when any of these hold:
 If any of that cannot be read, the update is refused. On an idle device the
 script stops `cerastream.service` for the install, so no stream can start
 during it, and starts it again afterwards whether the install succeeded,
-failed or was interrupted. Proof: `run-tests` section 16.
+failed or was interrupted. While it runs it holds
+`/run/ceralive/manual-update` (set before its last check, removed on exit)
+for a stream launch to refuse on. Proof: `run-tests` section 16.
 
 ## Offline-First Boot Readiness
 

@@ -1074,6 +1074,7 @@ EOF
 # ===========================================================================
 
 ota_marker() { printf '%s\n' "$BATS_TEST_TMPDIR/run/ceralive/streaming"; }
+ota_flag() { printf '%s\n' "$BATS_TEST_TMPDIR/run/ceralive/manual-update"; }
 
 # ota_refused_untouched — the run refused before touching the encoder or rauc.
 ota_refused_untouched() {
@@ -1082,6 +1083,7 @@ ota_refused_untouched() {
   [[ "$output" != *"installing RAUC bundle"* ]]
   if grep -Eq '^(rauc|systemctl (stop|start))' "$OTA_LOG"; then return 1; fi
   [ "$(ota_unit_state cerastream.service)" = active ]
+  [ ! -e "$(ota_flag)" ]
 }
 
 @test "ota guard: an idle box stops cerastream, installs, then starts it again" {
@@ -1099,6 +1101,8 @@ rauc install https://apt.ceralive.tv/stable/x.raucb
 systemctl start cerastream.service" ]
   [ "$(ota_unit_state cerastream.service)" = active ]
   [ ! -e "$BATS_TEST_TMPDIR/data/ceralive/.slot-marked-good" ]
+  grep -Fxq 'manual-update flag set' "$OTA_LOG"
+  [ ! -e "$(ota_flag)" ]
 }
 
 @test "ota guard: an idle box with cerastream already stopped leaves it stopped" {
@@ -1168,11 +1172,16 @@ systemctl start cerastream.service" ]
   [[ "$output" == *"cannot read stream marker $(ota_marker) (Not a directory)"* ]]
 }
 
-@test "ota guard: a process list that cannot be read refuses" {
+@test "ota guard: a process list or a listed process name that cannot be read refuses" {
   ota_unit cerastream.service active
   run_ota_guard CERALIVE_UPDATE_PROC="$BATS_TEST_TMPDIR/no-proc"
   ota_refused_untouched
   [[ "$output" == *"cannot read process list $BATS_TEST_TMPDIR/no-proc"* ]]
+  ota_proc 1 systemd
+  mkdir -p "$BATS_TEST_TMPDIR/proc/555/comm"
+  run_ota_guard
+  ota_refused_untouched
+  [[ "$output" == *"cannot read process name $BATS_TEST_TMPDIR/proc/555/comm"* ]]
 }
 
 @test "ota guard: a unit state that cannot be read refuses" {
@@ -1186,6 +1195,45 @@ systemctl start cerastream.service" ]
   run_ota_guard OTA_SHOW_FAIL=cerastream.service
   ota_refused_untouched
   [[ "$output" == *"cannot read cerastream.service state; refusing to update"* ]]
+}
+
+@test "ota guard: a stream marker written during the encoder query refuses before the stop" {
+  ota_unit cerastream.service active
+  mkdir -p "$(dirname "$(ota_marker)")"
+  run_ota_guard OTA_SHOW_HOOK=": >'$(ota_marker)'"
+  ota_refused_untouched
+  [[ "$output" == *"stream live: stream marker $(ota_marker) is present"* ]]
+}
+
+@test "ota guard: the manual-update flag is set before the last check and removed on every exit" {
+  local persist="$PIPELINE_DIR/mkosi/customize/postinst.d/persistence.sh"
+  grep -Fq 'UPDATING="${CERALIVE_MANUAL_UPDATE_FLAG:-/run/ceralive/manual-update}"' "$persist"
+  ota_unit cerastream.service active
+  mkdir -p "$(dirname "$(ota_marker)")"
+  # A launch that sees no flag writes its marker; the first check runs before
+  # the flag and passes, the last one runs after it and reads the marker.
+  run_ota_guard OTA_SHOW_HOOK_UNIT=srtla-send.service \
+    OTA_SHOW_HOOK="[ ! -e '$(ota_flag)' ] || : >'$(ota_marker)'"
+  ota_refused_untouched
+  [ "$(grep -c '^systemctl show -P ActiveState srtla-send.service' "$OTA_LOG")" -eq 2 ]
+  rm -f "$(ota_marker)"
+  run_ota_guard
+  [ "$status" -eq 0 ]
+  [ ! -e "$(ota_flag)" ]
+  run_ota_guard OTA_RAUC_RC=7
+  [ "$status" -eq 7 ]
+  [ ! -e "$(ota_flag)" ]
+  run_ota_guard OTA_RAUC_SIGNAL=TERM
+  [ "$status" -eq 143 ]
+  [ ! -e "$(ota_flag)" ]
+  # The updater cannot set the flag: refused, encoder untouched.
+  rm -rf "$BATS_TEST_TMPDIR/run/ceralive"
+  mkdir -p "$BATS_TEST_TMPDIR/run/ceralive/manual-update/x"
+  run_ota_guard
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not set $(ota_flag); refusing to update"* ]]
+  if grep -Eq '^(rauc|systemctl (stop|start))' "$OTA_LOG"; then return 1; fi
+  [ -d "$(ota_flag)/x" ]
 }
 
 @test "ota guard: a stream that starts as cerastream stops refuses and starts cerastream again" {
@@ -1230,6 +1278,28 @@ systemctl start cerastream.service" ]
     [ "$status" -eq "$code" ]
     [[ "$output" != *"installed to inactive slot"* ]]
     [ "$(tail -n1 "$OTA_LOG")" = 'systemctl start cerastream.service' ]
+    [ "$(ota_unit_state cerastream.service)" = active ]
+  done
+}
+
+@test "ota guard: a signal to the updater alone waits for rauc and keeps its outcome" {
+  local sig code
+  for sig in INT:130 TERM:143 HUP:129; do
+    code="${sig#*:}"; sig="${sig%:*}"
+    ota_unit cerastream.service active
+    mkdir -p "$BATS_TEST_TMPDIR/data/ceralive"
+    touch "$BATS_TEST_TMPDIR/data/ceralive/.slot-marked-good"
+    run_ota_guard OTA_RAUC_SIGNAL="$sig" OTA_RAUC_SIGNAL_UPDATER_ONLY=1
+    [ "$status" -eq "$code" ]
+    [[ "$output" == *"interrupted; the install to the inactive slot completed"* ]]
+    [ ! -e "$BATS_TEST_TMPDIR/data/ceralive/.slot-marked-good" ]
+    [ "$(tail -n1 "$OTA_LOG")" = 'systemctl start cerastream.service' ]
+    [ "$(ota_unit_state cerastream.service)" = active ]
+    touch "$BATS_TEST_TMPDIR/data/ceralive/.slot-marked-good"
+    run_ota_guard OTA_RAUC_SIGNAL="$sig" OTA_RAUC_SIGNAL_UPDATER_ONLY=1 OTA_RAUC_RC=7
+    [ "$status" -eq "$code" ]
+    [[ "$output" != *"install to the inactive slot completed"* ]]
+    [ -e "$BATS_TEST_TMPDIR/data/ceralive/.slot-marked-good" ]
     [ "$(ota_unit_state cerastream.service)" = active ]
   done
 }

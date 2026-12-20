@@ -701,17 +701,14 @@ PROC="${CERALIVE_UPDATE_PROC:-/proc}"
 # live and 2 when the state cannot be read.
 live_state() {
     local err svc state dir comm
-    if err="$(LC_ALL=C stat -c %F -- "$STREAMING" 2>&1)"; then
-        echo "stream marker $STREAMING is present"; return 1
-    fi
-    case "$err" in
-        *': No such file or directory') ;;
-        *) echo "cannot read stream marker $STREAMING (${err##*: })"; return 2 ;;
-    esac
     [[ -d "$PROC" && -r "$PROC" && -x "$PROC" ]] || {
         echo "cannot read process list $PROC"; return 2; }
     for dir in "$PROC"/[0-9]*; do
-        read -r comm 2>/dev/null <"$dir/comm" || continue
+        if ! read -r comm 2>/dev/null <"$dir/comm"; then
+            # A process that exited is gone; one still listed is unknown.
+            [[ -e "$dir" ]] || continue
+            echo "cannot read process name $dir/comm"; return 2
+        fi
         if [[ "$comm" == srtla_send ]]; then
             echo "srtla_send is running (pid ${dir##*/})"; return 1
         fi
@@ -724,6 +721,15 @@ live_state() {
             *) echo "$svc is $state"; return 1 ;;
         esac
     done
+    # Last, so the final check reads CeraUI's marker as late as possible:
+    # CeraUI writes it before it launches a stream.
+    if err="$(LC_ALL=C stat -c %F -- "$STREAMING" 2>&1)"; then
+        echo "stream marker $STREAMING is present"; return 1
+    fi
+    case "$err" in
+        *': No such file or directory') ;;
+        *) echo "cannot read stream marker $STREAMING (${err##*: })"; return 2 ;;
+    esac
     return 0
 }
 
@@ -741,6 +747,15 @@ require_idle() {
 # started again however the script ends: success, failure, refusal or signal.
 # (Interrupting the rauc client does not cancel an install raucd has begun;
 # the encoder then runs beside it, as it does during a CeraUI OS update.)
+#
+# A stream launched between the last check and the stop would be cut by the
+# stop. The flag below is this side of closing that: it is set before the
+# last check, while the update lock is held, and removed on exit. A launch
+# admission that writes the stream marker first and then refuses while the
+# flag stands with the lock held cannot pass together with this check. A
+# flag without the lock held is stale (the updater died) and means nothing.
+UPDATING="${CERALIVE_MANUAL_UPDATE_FLAG:-/run/ceralive/manual-update}"
+UPDATING_SET=0
 STOPPED_CERASTREAM=0
 restore_cerastream() {
     (( STOPPED_CERASTREAM )) || return 0
@@ -755,18 +770,30 @@ restore_cerastream() {
 on_exit() {
     local rc=$?
     restore_cerastream || { (( rc )) || rc=1; }
+    if (( UPDATING_SET )); then rm -f -- "$UPDATING"; fi
     exit "$rc"
 }
+# A signal that arrives while rauc runs is held until rauc returns, so an
+# install that completed still drops the mark-good marker before the exit.
+INSTALLING=0
+PENDING_SIGNAL=0
+on_signal() {
+    if (( INSTALLING )); then PENDING_SIGNAL=$1; else exit "$1"; fi
+}
 trap on_exit EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 require_idle
 encoder="$(systemctl show -P ActiveState cerastream.service 2>/dev/null)" || encoder=""
+[[ -n "$encoder" ]] || die "cannot read cerastream.service state; refusing to update"
+{ mkdir -p -- "$(dirname -- "$UPDATING")" && : >"$UPDATING"; } ||
+    die "could not set $UPDATING; refusing to update"
+UPDATING_SET=1
+require_idle
 case "$encoder" in
     inactive|failed) ;;
-    '') die "cannot read cerastream.service state; refusing to update" ;;
     *)
         echo "ceralive-update: no stream is live; stopping cerastream.service for the install"
         STOPPED_CERASTREAM=1
@@ -777,12 +804,21 @@ case "$encoder" in
 esac
 
 echo "ceralive-update: installing RAUC bundle from $CONF (BUNDLE_URL=$BUNDLE_URL)"
-rauc install "$BUNDLE_URL"
-
+INSTALLING=1
+rc=0
+rauc install "$BUNDLE_URL" || rc=$?
 # Force the staged slot to re-prove streaming health after activation before it is
 # confirmed: /data is shared across A/B, so the new slot must NOT inherit this
 # slot's mark-good marker (task 29). The boot healthcheck re-creates it on success.
-rm -f "$DATA/ceralive/.slot-marked-good"
+if (( rc == 0 )); then rm -f "$DATA/ceralive/.slot-marked-good"; fi
+INSTALLING=0
+if (( PENDING_SIGNAL )); then
+    if (( rc == 0 )); then
+        echo "ceralive-update: interrupted; the install to the inactive slot completed" >&2
+    fi
+    exit "$PENDING_SIGNAL"
+fi
+if (( rc )); then echo "ceralive-update: rauc install failed (exit $rc)" >&2; exit "$rc"; fi
 
 restore_cerastream || die "installed to inactive slot, but cerastream.service is not running"
 echo "ceralive-update: installed to inactive slot but not activated; activate it at a clean idle shutdown before reboot."
