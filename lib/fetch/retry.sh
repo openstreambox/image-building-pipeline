@@ -74,9 +74,28 @@ fetch_scratch_cleanup() {
 }
 
 # Clean, then re-raise so the caller still observes death-by-signal (128+n)
-# rather than a fabricated clean exit.
+# rather than a fabricated clean exit. Between fetch_signals_defer and
+# fetch_signals_resume a signal is only recorded (the first one wins) and is
+# re-raised on resume, so a step that creates a directory and records it for
+# cleanup is never split by the cleanup itself.
+FETCH_SIGNAL_DEFER=0
+FETCH_SIGNAL_PENDING=""
+fetch_signals_defer() {
+  FETCH_SIGNAL_DEFER=1
+}
+fetch_signals_resume() {
+  local sig="${FETCH_SIGNAL_PENDING}"
+  FETCH_SIGNAL_DEFER=0
+  FETCH_SIGNAL_PENDING=""
+  [[ -z "${sig}" ]] || fetch_scratch_signal_cleanup "${sig}"
+  return 0
+}
 fetch_scratch_signal_cleanup() {
   local sig="$1"
+  if (( FETCH_SIGNAL_DEFER )); then
+    [[ -n "${FETCH_SIGNAL_PENDING}" ]] || FETCH_SIGNAL_PENDING="${sig}"
+    return 0
+  fi
   fetch_scratch_cleanup
   trap - "${sig}" EXIT
   kill -s "${sig}" -- "$$"

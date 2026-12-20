@@ -48,17 +48,19 @@ build_libv4l0_compat_deb() {
     || die "SOURCE_DATE_EPOCH must be an integer (got '${epoch}')"
   install -d -m 0755 "${debs}"
 
-  # Register the work dir before creating it. mktemp -d would create it first,
-  # and a signal before the append would leave it behind; this way a signal at
-  # any point finds the path already registered. A failed mkdir drops the entry
-  # so cleanup never removes a directory this build did not create.
-  local work out tmp
-  work="$(mktemp -u "${debs}/.libv4l-0-compat.XXXXXXXXXX")"
-  FETCH_CLEANUP_DIRS+=("${work}")
-  mkdir -m 0700 -- "${work}" || {
-    unset 'FETCH_CLEANUP_DIRS[-1]'
-    die "could not create libv4l-0 compatibility work dir ${work}"
-  }
+  # mktemp -d creates a directory only this call owns; it is recorded for the
+  # fetch cleanup with signals deferred, so a signal can neither land between
+  # creation and record (a leak) nor make cleanup remove a path this build did
+  # not create. A deferred signal is re-raised once the record is made.
+  local work="" out tmp
+  fetch_signals_defer
+  if work="$(mktemp -d "${debs}/.libv4l-0-compat.XXXXXXXXXX")"; then
+    FETCH_CLEANUP_DIRS+=("${work}")
+  else
+    work=""
+  fi
+  fetch_signals_resume
+  [[ -n "${work}" ]] || die "could not create libv4l-0 compatibility work dir in ${debs}"
   out="${debs}/libv4l-0_${LIBV4L0_COMPAT_VERSION}_arm64.deb"
   tmp="${work}/libv4l-0.deb"
 

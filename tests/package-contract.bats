@@ -809,9 +809,8 @@ PY
   [ -L "$link" ]
   [ "$(readlink "$link")" = "/usr/lib/aarch64-linux-gnu/libv4l2.so.0.0.0" ]
 
-  grep -Fq 'work="$(mktemp -u "${debs}/.libv4l-0-compat.XXXXXXXXXX")"' \
+  grep -Fq 'if work="$(mktemp -d "${debs}/.libv4l-0-compat.XXXXXXXXXX")"; then' \
     "$REPO_ROOT/lib/fetch/userspace.sh"
-  grep -Fq 'mkdir -m 0700 -- "${work}"' "$REPO_ROOT/lib/fetch/userspace.sh"
   grep -Fq 'tmp="${work}/libv4l-0.deb"' \
     "$REPO_ROOT/lib/fetch/userspace.sh"
   run ! grep -Fq 'tmp="${out}.tmp"' "$REPO_ROOT/lib/fetch/userspace.sh"
@@ -876,6 +875,40 @@ PY
   [ "$status" -eq 143 ]
   [[ "$output" != *unreachable* ]]
   [ -z "$(find "$sigdebs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
+
+  # Creation fails because another writer holds the chosen name, and a signal is
+  # pending when it returns: the build exits on the signal and leaves the other
+  # writer's directory alone, since it never became this build's to clean up.
+  local foreigndebs="$base/foreign/debs"
+  mkdir -p "$foreigndebs"
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    claim() {
+      command mkdir -p -- "$1" && : >"$1/owned-elsewhere"
+      kill -TERM "$$"
+      return 1
+    }
+    mktemp() {
+      if [[ " $* " == *" -d "* && "$*" == *.libv4l-0-compat.* ]]; then
+        local template="${*: -1}"
+        claim "${template%/*}/.libv4l-0-compat.foreign"
+        return 1
+      fi
+      command mktemp "$@"
+    }
+    mkdir() {
+      if [[ "$*" == *.libv4l-0-compat.* ]]; then
+        claim "${@: -1}"
+        return 1
+      fi
+      command mkdir "$@"
+    }
+    build_libv4l0_compat_deb "$2"
+    echo "unreachable"
+  ' bash "$FETCH_DEBS" "$foreigndebs"
+  [ "$status" -eq 143 ]
+  [[ "$output" != *unreachable* ]]
+  [ "$(find "$foreigndebs" -name owned-elsewhere | wc -l)" -eq 1 ]
 
   run ! grep -Eq '^[[:space:]]*trap[[:space:]]' "$REPO_ROOT/lib/fetch/userspace.sh"
 }
