@@ -45,7 +45,13 @@
 #
 # shellcheck shell=bash
 
-set -uo pipefail
+# errexit is on for the whole gate, by choice: an unchecked command that fails
+# unexpectedly aborts the gate non-zero, so nothing is declared flashable. A read
+# whose failure is itself a verdict (missing file, wrong magic) is guarded with
+# `|| true` or an `if`, and reports a [FAIL] line. Set here rather than inherited
+# from a sourced library, so the gate's failure mode does not depend on which
+# libraries it happens to source.
+set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIPELINE_DIR="$(cd "${HERE}/.." && pwd)"
@@ -623,9 +629,8 @@ check_rootfs_populated() {
   fi
   debugfs_dump_resolved "${tmp}" /etc/rauc/ceralive-keyring.pem "${embedded_keyring}" || artifacts_ok=0
   # A missing artifact leaves its magic empty and fails the checks below. Without
-  # `|| true` the failed dd ends the whole gate: lib/rauc-bundle-inspect.sh turns on
-  # errexit, so the gate would stop before reporting this FAIL and before the
-  # cleanup further down.
+  # `|| true` the failed dd ends the whole gate under its errexit (set at the top),
+  # before reporting this FAIL and before the cleanup further down.
   kernel_magic="$(dd if="${kernel}" bs=1 skip=56 count=4 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || true
   dtb_magic="$(dd if="${dtb}" bs=1 count=4 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || true
   initrd_magic="$(dd if="${initrd}" bs=1 count=6 status=none 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || true

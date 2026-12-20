@@ -448,4 +448,11 @@ printf '%s\n' "${hash_error_output}"
 grep -Fq '[FAIL] Bootloader second-stage FIT:' <<<"${hash_error_output}"
 grep -Fq "could not hash payload for image 'firmware'" <<<"${hash_error_output}"
 
+# The gate declares its own errexit before it sources any library, so its
+# fail-closed abort does not depend on a library's shell options.
+first_set="$(grep -n -m1 -E '^set ' "${PREFLASH}")"
+first_source="$(grep -n -m1 -E '^source ' "${PREFLASH}" | cut -d: -f1)"
+[[ "${first_set#*:}" == "set -euo pipefail" ]]
+(( ${first_set%%:*} < first_source ))
+
 printf 'preflash external-data FIT extent/hash contract: PASS\n'
