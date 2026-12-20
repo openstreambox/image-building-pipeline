@@ -603,7 +603,7 @@ judged by when it actually reached NULL.
 
 ## Downstream engine rebuild 2026.12.0+osb1 (2026-12-19)
 
-On arm64 the image selects `cerastream` `2026.12.0+osb1`. amd64 keeps
+On arm64 the image selected `cerastream` `2026.12.0+osb1`. amd64 keeps
 CeraLive's `2026.12.0`. The build is CeraLive's v2026.12.0 plus the 16 commits
 merged on its main branch after the tag (control, preview and plugin lifetime
 fixes and the adaptive bitrate recovery), and five engine fixes on top:

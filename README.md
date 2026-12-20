@@ -982,7 +982,7 @@ image to the version it installed (`/etc/apt/preferences.d/ceralive-local-overri
 priority 1001), so a newer apt.ceralive.tv build of the same name never becomes
 the candidate and the device never offers it as a package update.
 
-The engine pin is `cerastream=2026.12.0` (arm64 takes the `+osb1` build of it
+The engine pin is `cerastream=2026.12.0` (arm64 takes the `+osb3` build of it
 above), the minimum version required by CeraUI v2026.12.0. The engine provides
 `cerastream-ipc-1` and depends on `gstreamer1.0-libuvcsrc`. The Rust sender is
 pinned to `srtla=4.3.0` (arm64 takes the osb5 build of it above); see the
