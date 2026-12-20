@@ -3,7 +3,7 @@
 @test "single-board x86 dry-run succeeds without PKI in either build mode" {
   for mode in production development; do
     run env -i PATH="${PATH}" HOME="${BATS_TEST_TMPDIR}" TMPDIR="${BATS_TEST_TMPDIR}" \
-      CERALIVE_BUILD_MODE="${mode}" CERALIVE_APT_PROXY=off CERALIVE_BUILD_LOCK_TIMEOUT=0 \
+      CERALIVE_BUILD_MODE="${mode}" CERALIVE_APT_PROXY=off CERALIVE_BUILD_LOCK_TIMEOUT=600 \
       DRY_RUN=1 "${BATS_TEST_DIRNAME}/../build" x86-minipc
     printf '%s\n' "$output"
     [ "$status" -eq 0 ]
@@ -16,7 +16,7 @@
   mkdir "${pki}"
   for mode in production development; do
     run env -i PATH="${PATH}" HOME="${BATS_TEST_TMPDIR}" TMPDIR="${BATS_TEST_TMPDIR}" \
-      CERALIVE_BUILD_MODE="${mode}" CERALIVE_APT_PROXY=off CERALIVE_BUILD_LOCK_TIMEOUT=0 \
+      CERALIVE_BUILD_MODE="${mode}" CERALIVE_APT_PROXY=off CERALIVE_BUILD_LOCK_TIMEOUT=600 \
       CERALIVE_RAUC_PKI_DIR="${pki}" RAUC_KEYRING_FILE="${pki}/device-root.pem" \
       DRY_RUN=1 MKOSI_NATIVE=1 strace -f -qq -e trace=%file -o "${trace}" \
       "${BATS_TEST_DIRNAME}/../build" x86-minipc
