@@ -55,6 +55,7 @@ ARCH=arm64 SOURCE_DATE_EPOCH=1780000000 DEBS="$stage/debs" LIB="$HERE/lib" check
   die() { printf "%s\n" "$*" >&2; exit 1; }
   log_success() { :; }
   assert_deb_identity() { [[ "$(dpkg-deb -f "$1" Package)" == "$2" && "$(dpkg-deb -f "$1" Version)" == "$3" && "$(dpkg-deb -f "$1" Architecture)" == "$4" ]]; }
+  source "$LIB/fetch/retry.sh"
   source "$LIB/fetch/userspace.sh"
   build_libv4l0_compat_deb "$DEBS"
 '
