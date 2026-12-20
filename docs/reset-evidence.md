@@ -74,7 +74,8 @@ entries predate clock synchronization. The archive on `/data` is the durable cop
 The SoC reset status (`CRU GLB_RST_ST`) and watchdog `bootstatus` read 0 after
 every kind of reset on ROCK 5B+, so neither is used. The RK806 PMIC latches its
 last power-on reason in `ON_SOURCE` (0x74): 0x40 after a cold power-on, 0x10
-after a warm reset (reboot, panic, watchdog). `ceralive-reset-witness.service`
+after a warm reset (reboot, panic, watchdog), as long as the PMIC's reset
+function is 0. `ceralive-reset-witness.service`
 reads 0x72 (`SYS_CFG3`), 0x74 and 0x75 (`OFF_SOURCE`) once per boot and logs one
 line, for example:
 
@@ -84,7 +85,8 @@ reset witness: 2026-12-19T20:00:00Z boot_id=... status=ok pmic=spi2.0 on_source=
 
 The same line is appended to `/data/ceralive/reset-witness.log`, which keeps the
 newest 100 boots; nothing is written when `/data` is not mounted. Raw values are
-always logged; only 0x40 and 0x10 are decoded, anything else is `unknown`.
+always logged. `cause` is decoded only with `rst_fun` 0 and only for 0x40 and
+0x10; anything else is `unknown`.
 `rst_fun` is `SYS_CFG3` bits 7:6, the PMIC's response to a SoC reset: 0 cycles
 every rail (DRAM included), 1 and 2 keep the rails up. The time is the boot's
 wall clock, which can be wrong before time sync; `boot_id` matches the journal.
@@ -101,8 +103,15 @@ sudo journalctl -u ceralive-reset-witness.service
 cat /data/ceralive/reset-witness.log
 ```
 
-The 0x40 and 0x10 values were measured with the reset function the image ships
-today. If it changes, qualify the warm-reset value again before relying on it.
+With `rst_fun` 1 the PMIC does not refresh `ON_SOURCE` on a warm reset. On a
+ROCK 5B+ it read 0x40 after a power cut and still 0x40 after two reboots and a
+panic, so `cause` is `unknown`. That includes the boot after a power cut: a
+kernel that selects function 1 sets it before the witness reads the register.
+Function 1 also stays set after a change to a kernel that does not select it,
+until power is removed. The witness therefore goes by the register and not by the kernel
+version. To tell the two apart in that mode, look in the pstore archive: a
+console record from the previous boot means that RAM kept power, so it was a
+warm reset. No record fits a power cut but does not prove one.
 
 ## Qualification still required
 

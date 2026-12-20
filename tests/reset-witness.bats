@@ -47,16 +47,34 @@ regs() {
 
 @test "power-on, unknown sources and every reset function decode" {
   pmic spi2.0 master
-  regs spi2.0 40 40 00
+  regs spi2.0 02 40 00
   run bash "$WITNESS"
-  [[ "$output" == *'on_source=0x40 cause=power-on'*'sys_cfg3=0x40 rst_fun=1:reset-registers'* ]]
+  [[ "$output" == *'on_source=0x40 cause=power-on off_source=0x00 sys_cfg3=0x02 rst_fun=0:restart-pmu'* ]]
+  regs spi2.0 02 22 00
+  run bash "$WITNESS"
+  [[ "$output" == *'on_source=0x22 cause=unknown off_source=0x00 sys_cfg3=0x02 rst_fun=0:restart-pmu'* ]]
   regs spi2.0 9f 22 05
   run bash "$WITNESS"
   [[ "$output" == *'on_source=0x22 cause=unknown off_source=0x05 sys_cfg3=0x9f rst_fun=2:reset-notify'* ]]
   regs spi2.0 C0 1A 00
   run bash "$WITNESS"
   [[ "$output" == *'on_source=0x1a cause=unknown'*'sys_cfg3=0xc0 rst_fun=3:reset-notify'* ]]
-  [ "$(wc -l < "$LOG")" = 3 ]
+  [ "$(wc -l < "$LOG")" = 4 ]
+}
+
+@test "no cause is claimed when the reset function keeps the rails up" {
+  pmic spi2.0 master
+  # 42 is function 1 as read on a board; 82 and c2 are the two other functions.
+  for cfg3 in 42 82 c2; do
+    for on in 40 10; do
+      regs spi2.0 "$cfg3" "$on" 00
+      run bash "$WITNESS"
+      [ "$status" -eq 0 ]
+      [[ "$output" == *"status=ok pmic=spi2.0 on_source=0x$on cause=unknown off_source=0x00 sys_cfg3=0x$cfg3 rst_fun="[123]:* ]]
+    done
+  done
+  run grep -c 'cause=unknown' "$LOG"
+  [ "$output" = 6 ]
 }
 
 @test "the system power controller is chosen over another RK806" {
@@ -98,7 +116,7 @@ regs() {
   [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0x10 cause=warm-reset off_source=0xXX sys_cfg3=0x00 rst_fun=0:restart-pmu'* ]]
   printf '72: XX\n74: 40\n75: 00\n' > "$T/regmap/spi2.0/registers"
   run bash "$WITNESS"
-  [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0x40 cause=power-on off_source=0x00 sys_cfg3=0xXX rst_fun=unknown'* ]]
+  [[ "$output" == *'status=unreadable pmic=spi2.0 on_source=0x40 cause=unknown off_source=0x00 sys_cfg3=0xXX rst_fun=unknown'* ]]
 }
 
 @test "nothing is written when /data is not mounted" {
