@@ -538,9 +538,9 @@ row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
 
-## Downstream engine rebuild 2026.12.0+osb3 (2026-12-20)
+## Downstream engine rebuild 2026.12.0+osb4 (2026-12-20)
 
-On arm64 the image now selects `cerastream` `2026.12.0+osb3`. amd64 keeps
+On arm64 the image now selects `cerastream` `2026.12.0+osb4`. amd64 keeps
 CeraLive's `2026.12.0`. It is the `+osb2` build below plus these fixes:
 
 - bitrate: an interrupted line or a pause of the input is told apart from a full
@@ -552,24 +552,27 @@ CeraLive's `2026.12.0`. It is the `+osb2` build below plus these fixes:
   program source that stopped in PipeWire is reopened, and ALSA drift past 200 ms
   is re-anchored instead of slewed;
 - meter: a PipeWire source is judged by its latest node answer, and zero-filled
-  buffers from a stopped source count as no delivery.
+  buffers from a stopped source count as no delivery;
+- stop: an end of stream confirmed only after the 1.5 s cutoff still releases the
+  session, where it used to stay fenced until the watchdog restarted the engine.
 
-- **Source:** commit `2d84937bd0748944d55cd893ccaec59694b527e3`, which has
+- **Source:** commit `f9c085a860314b54ae89b9eab90c4c2ab5fbbf3d`, which has
   `+osb2`'s `240032763bcf8973f068f3070856ae7952926a93` as an ancestor. IPC
   `SCHEMA_VERSION` is unchanged at `0.32.0`. Between the two commits nothing under
   `ci` changed, nor did `Cargo.toml` or `Cargo.lock`. The release workflow is the
   same, and the CI workflow differs in one line.
 - **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
-  commit time (`1797770595`).
+  commit time (`1797783005`).
 - **Package check:** the `+osb1` install check, with `cerastream --version`
-  printing `2026.12.0+2d84937`.
+  printing `2026.12.0+f9c085a`.
 - **CeraUI contract:** CeraUI requires `cerastream (>= 2026.12.0)` and
   `cerastream-ipc-1`. This package meets both.
-- **Ordering:** `2026.12.0+osb2 < 2026.12.0+osb3 < 2026.12.1`.
+- **Ordering:** `2026.12.0+osb2 < 2026.12.0+osb3 < 2026.12.0+osb4 < 2026.12.1`.
+  `+osb3` was a bench build without the stop fix and never belongs on an image.
 
 | Package (arm64) | sha256 |
 |---|---|
-| `cerastream_2026.12.0+osb3_arm64.deb` | `a63d29a4ece2df57b321c0c9b532dbbd42070b41dacc9a3527d60849b6e186e7` |
+| `cerastream_2026.12.0+osb4_arm64.deb` | `77ecc0fc84baf5c6e1db95baa7a09c6c031fc7c1c8dde04f33dc4e3f3ea6aab5` |
 
 ## Downstream engine rebuild 2026.12.0+osb2 (2026-12-19)
 
