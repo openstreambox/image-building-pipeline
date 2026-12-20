@@ -17,13 +17,20 @@ BROKER = '/run/ceralive-power/request.sock'
 # A pending request is published as a shared attention condition; its LED hint
 # makes the attention consumer blink the indicator fast until the request ends.
 ATTENTION = '/run/ceralive/attention/power-button-request.json'
-# A confirming double tap: the second press starts 0.13 to 0.35 s after the
-# first release. The lower bound keeps one press whose contact opens briefly
-# (seen once as 70 ms down, 115 ms up, 125 ms down on a ROCK 5B+) from reading
-# as two taps; deliberate fast double taps measured 139 to 181 ms apart. The
-# upper bound refuses two separate clicks (385 ms and more apart). Whole
-# microseconds, as evdev stamps them, so float error cannot move the bounds.
-TAP_GAP_US = (130_000, 350_000)
+# A confirming double tap, judged by the gap from the first release to the
+# second press. Recorded on three ROCK 5B+ boards: ordinary double clicks leave
+# 123 to 363 ms, separate quick clicks 386 ms and more. One press whose contact
+# opened briefly left 115 ms (70 ms down, 115 ms up, 125 ms down), too close to
+# the shortest double click to tell them apart by the gap. The presses can: a
+# split shares one press between two pieces, a double click has two whole ones.
+# So a gap below TAP_GAP_US counts only from TAP_SHORT_GAP_US on and between
+# two presses of at least TAP_FULL_PRESS_US. A split press then has to be down
+# for 0.4 s or more and open near its middle to pass; no recorded click is that
+# long. Whole microseconds, as evdev stamps them, so float error cannot move
+# the bounds.
+TAP_GAP_US = (130_000, 380_000)
+TAP_SHORT_GAP_US = 100_000
+TAP_FULL_PRESS_US = 150_000
 # A power-off hold is armed after HOLD_S of continuous key-down and requested
 # when the key is released, at most HOLD_MAX_S after the press. Firing while the
 # key is still down cannot be made safe: evdev and EVIOCGKEY report the input
@@ -156,12 +163,20 @@ def indicate_request(pending, ttl, path=ATTENTION, clock=time.time):
         logging.warning('Could not update the pending-request indicator', exc_info=True)
 
 
+def double_tap(first, gap, second):
+    """Whether two presses and the gap between them, in us, are one double tap."""
+    if TAP_GAP_US[0] <= gap <= TAP_GAP_US[1]:
+        return True
+    return TAP_SHORT_GAP_US <= gap < TAP_GAP_US[0] and min(first, second) >= TAP_FULL_PRESS_US
+
+
 class Gestures:
     def __init__(self, light, poweroff, edges=lambda: None, indicate=lambda pending, ttl: None,
                  hold_poweroff=False):
         self.light, self.poweroff, self.edges = light, poweroff, edges
         self.indicate = indicate
         self.hold_poweroff = hold_poweroff
+        # tap: the last counted tap's release time and its length.
         self.down = self.tap = self.observed_down = None
         self.spent = self.armed = False  # spent: this press can no longer act
         self.press_edges = None
@@ -310,8 +325,9 @@ class Gestures:
                 return
             self.light('status', 0)
             if self.request and self.request[2] <= pressed <= now < self.request[0]:
-                if (self.tap is not None and
-                        TAP_GAP_US[0] <= round((pressed - self.tap) * 1_000_000) <= TAP_GAP_US[1]):
+                if self.tap is not None and double_tap(
+                        *(round(span * 1_000_000) for span in
+                          (self.tap[1], pressed - self.tap[0], duration))):
                     self.expire(current_time())  # final decision after callbacks
                     if not self.request:
                         return
@@ -319,7 +335,7 @@ class Gestures:
                     self.end_request(current_time(), confirmed=True)  # consume first
                     reply('CONFIRMED')
                     return
-                self.tap = now
+                self.tap = (now, duration)
         # Autorepeat and unmatched releases never start a gesture.
 
 

@@ -6,7 +6,7 @@ KEY_POWER (116) without grabbing the input device. It offers:
 | Gesture | Result |
 | --- | --- |
 | Tap under 500 ms | Status hook only |
-| Two taps, the second pressed 130 to 350 ms after the first release | One confirmation, only for an active request |
+| Two taps, the second pressed 130 to 380 ms after the first release, or 100 to 130 ms if both taps last 150 ms or more | One confirmation, only for an active request |
 | Hold of any length (default) | Nothing in software: the press ends as a `cancel`. The PMIC's hardware hold below still applies |
 | With `--hold-poweroff` only: continuous hold for 3 s, then release before 10 s | Power-off on the release, through the power admission broker (`power-admission.md`): passes CeraUI's stream lock, waits for a running update; release before 3 s cancels, and a key still down at 10 s is ignored until released (a key really held that long has already met the 6 s hardware hold). A refused or unanswered request is logged and shown as `failed`; the daemon keeps running and the next hold asks again |
 | Hardware hold, 6 s on ROCK 5B+ | The RK806 cuts power by itself: a hard off with no clean shutdown, whatever Linux is doing. Existing PMIC behaviour; no registers or firmware changed (below) |
@@ -30,15 +30,39 @@ observation time, never in the past. Immediately before shutdown the service
 drains all pending batches (bounded to 256 reads), requires a complete decoder
 and a positive EVIOCGKEY KEY_POWER state. Read/ioctl uncertainty denies the hold.
 
-The double-tap window is measured from the first release to the second press.
-Its lower bound is there because a switch contact can open for longer than the
-PMIC's 20 ms debounce in the middle of one press. One such press arrived as
-70 ms down, 115 ms up and 125 ms down, which a window starting at zero would
-accept as a confirmation. Deliberate fast double taps on the same hardware
-measured 139 to 181 ms from release to press; separate single clicks were 385 ms
-or more apart. The margins are small, so timing alone does not prove intent:
-treat the double tap as presence on the box, not as the only check on a handover.
-`test_recorded_traces` replays these recorded edges.
+The double-tap window is measured from the first release to the second press,
+130 to 380 ms. It was set from the key edges recorded on three ROCK 5B+ boards:
+
+| Recorded | Gap |
+| --- | --- |
+| Double clicks, fast or "normal" | 123 to 363 ms |
+| Separate quick clicks | 386 ms and more |
+| One press split by its own contact | 115 ms (70 ms down, 115 ms up, 125 ms down) |
+
+The lower bound is there because a switch contact can open for longer than the
+PMIC's 20 ms debounce in the middle of one press, which a window starting at
+zero would accept as a confirmation. The shortest double click and the split
+press are only 8 ms apart, so the gap alone cannot separate them. A gap of 100
+to 130 ms therefore counts only between two presses of at least 150 ms each:
+a split shares one press between its pieces, a double click has two whole ones.
+What is left is a press held for 0.4 s or more whose contact opens near its
+middle; the longest recorded click is 371 ms.
+
+The upper bound stays below the shortest gap between separate clicks. 500 ms
+would turn each recorded pair of separate quick clicks into an approval and
+would not add a single recorded double click. A refused pair costs little: the
+request stays open, the fast blink goes on, and the next tap can pair with the
+last one.
+
+The margins are small, so timing alone does not prove intent: treat the double
+tap as presence on the box, not as the only check on a handover.
+`test_recorded_traces` replays every recorded pair under the previous rule
+(130 to 350 ms) and this one.
+
+A kernel that reports the PMIC's long-press interrupt does so as a key of its
+own (KEY_VENDOR, 360). The service reads only KEY_POWER, so that key neither
+counts as a tap nor breaks a pair, and the press it belongs to is too long to
+be a tap.
 
 ### Why the hold is off by default
 
@@ -264,7 +288,7 @@ name, `/proc/bus/input/devices` entry, stable udev path and measured timings:
   drop-in order a short tap cleanly powers off (`60-ceralive-power-key.conf`).
 - [ ] With service running, verify the inhibitor is present; tap shows status
   after the light hook is wired and never shuts down. No duplicate logind action.
-- [ ] Measure double-tap acceptance either side of 130 and 350 ms, with no client,
+- [ ] Measure double-tap acceptance either side of 130 and 380 ms, with no client,
   pending client, expired request, disconnect and concurrent clients. Only the
   current owner gets one confirmation; no pairing/reset occurs by itself.
 - [ ] Default (no switch): release at 0.5, 1, 3.5 and 5.5 s, idle and during a

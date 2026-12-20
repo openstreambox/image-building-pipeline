@@ -16,6 +16,14 @@ setup() { ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"; }
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_double_tap_gap Gestures.test_gap_bounds_in_event_time Gestures.test_recorded_traces
   [ "$status" -eq 0 ]
 }
+@test "power button: a short gap counts only between two full presses" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_short_gap_needs_two_full_presses Gestures.test_recorded_clicks_split_by_a_short_opening
+  [ "$status" -eq 0 ]
+}
+@test "power button: a separate long-press key is never a tap" {
+  run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_long_press_key_is_no_tap
+  [ "$status" -eq 0 ]
+}
 @test "power button: by default no hold of any length powers off; with --hold-poweroff a full hold does on its release" {
   run python3 "$ROOT/tests/power-button-contract.py" Gestures.test_hold_switch Replays.test_switch_off_replays Socket.test_observed_hold_switch_off
   [ "$status" -eq 0 ]

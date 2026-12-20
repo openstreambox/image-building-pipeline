@@ -410,10 +410,10 @@ class Gestures(unittest.TestCase):
             self.g.key(0, 10.35, **kwargs)
         self.assertEqual(self.replies, ['TIMEOUT'])
 
-    def replay(self, presses, start=10):
+    def replay(self, presses, start=10, ttl=60):
         """Press and release times in seconds after start, under one open request."""
         self.setUp()
-        self.g.request_confirm(start - .5, 60, self.replies.append)
+        self.g.request_confirm(start - .5, ttl, self.replies.append)
         for down, up in presses:
             self.g.key(1, start + down)
             self.g.key(0, start + up)
@@ -421,48 +421,106 @@ class Gestures(unittest.TestCase):
 
     def test_double_tap_gap(self):
         for gap, confirmed in ((.1, False), (.129, False), (.13, True), (.25, True),
-                               (.35, True), (.351, False), (.4, False)):
+                               (.35, True), (.38, True), (.381, False), (.5, False)):
             self.assertEqual(self.replay(((0, .1), (.1 + gap, .2 + gap))),
                              ['CONFIRMED'] if confirmed else [], gap)
         # A refused second press can still start a pair with the next one.
         self.assertEqual(self.replay(((0, .1), (.15, .25), (.48, .55))), ['CONFIRMED'])
         self.assertEqual(self.replay(((0, .1), (.5, .6), (.75, .85))), ['CONFIRMED'])
 
+    def test_short_gap_needs_two_full_presses(self):
+        for first, gap, second, confirmed in (
+                (.15, .1, .15, True), (.15, .129, .15, True), (.3, .115, .3, True),
+                (.15, .099, .15, False), (.3, .05, .3, False),
+                (.149, .115, .3, False), (.3, .115, .149, False), (.07, .115, .125, False),
+                (.149, .13, .149, True)):
+            pair = ((0, first), (first + gap, first + gap + second))
+            self.assertEqual(self.replay(pair), ['CONFIRMED'] if confirmed else [], pair)
+        # The lengths are those of the pair itself: a refused short press that
+        # re-arms as the first tap does not borrow an earlier one's length.
+        self.assertEqual(self.replay(((0, .2), (.25, .3), (.41, .61))), [])
+        self.assertEqual(self.replay(((0, .05), (.1, .3), (.41, .61))), ['CONFIRMED'])
+
     def test_gap_bounds_in_event_time(self):
-        for sec, gap_usec, confirmed in ((100, 130000, True), (1000, 350000, True),
-                                         (100, 129999, False), (1000, 350001, False),
-                                         (581599, 130000, True), (581599, 350000, True)):
+        for sec, gap_usec, length_usec, confirmed in (
+                (100, 130000, 80000, True), (1000, 380000, 80000, True),
+                (100, 129999, 80000, False), (1000, 380001, 80000, False),
+                (581599, 130000, 80000, True), (581599, 380000, 80000, True),
+                (100, 100000, 150000, True), (581599, 100000, 150000, True),
+                (100, 99999, 150000, False), (581599, 129999, 149999, False)):
             self.setUp()
             decoder = b.Input(self.g, event_clock=True)
             self.g.request_confirm(sec - 1, 60, self.replies.append)
             release = sec * 1_000_000
             press = release + gap_usec
-            for at, value in ((release - 80000, 1), (release, 0), (press, 1), (press + 80000, 0)):
+            for at, value in ((release - length_usec, 1), (release, 0),
+                              (press, 1), (press + length_usec, 0)):
                 decoder.feed(b.EVENT.pack(at // 1_000_000, at % 1_000_000, 1, 116, value), sec)
-            self.assertEqual(self.replies, ['CONFIRMED'] if confirmed else [], (sec, gap_usec))
+            self.assertEqual(self.replies, ['CONFIRMED'] if confirmed else [],
+                             (sec, gap_usec, length_usec))
 
     def test_recorded_traces(self):
-        """Power key edges recorded from the evdev node of two ROCK 5B+ boards."""
-        # Deliberate fast double taps: second press 139 to 181 ms after the release.
-        pairs = (((0, .125), (.306, .483)), ((0, .136), (.287, .451)),
-                 ((0, .162), (.323, .518)), ((0, .154), (.293, .448)),
-                 ((0, .105), (.269, .411)), ((0, .146), (.299, .387)),
-                 ((0, .080), (.230, .310)))
-        for pair in pairs:
-            self.assertEqual(self.replay(pair), ['CONFIRMED'], pair)
-        # One held press whose contact opened for 115 ms between two pieces,
-        # inside a round of separate single presses.
-        held_round = ((0, .028), (2.723, 2.793), (2.907, 3.032), (5.555, 5.909))
-        self.assertEqual(self.replay(held_round), [])
-        # Separate quick clicks, holds of about half a second, slow pairs.
-        clicks = ((0, .236), (.622, .922), (1.409, 1.685), (2.102, 2.442), (2.857, 3.228))
-        holds = ((0, .481), (.834, 1.349), (1.884, 2.451), (3.44, 3.795), (5.046, 5.349))
-        slow = ((0, .080), (1.080, 1.160))
-        for trace in (clicks, holds, slow):
-            self.assertEqual(self.replay(trace), [], trace)
+        """Every recorded pair under the previous rule and this one.
+
+        The traces run through the same gesture code, with a request open
+        throughout even where none was when they were recorded."""
+        def previous(first, gap, second):
+            return 130_000 <= gap <= 350_000
+        for name, presses, before, after in RECORDED:
+            origin = presses[0][0]
+            trace = [((down - origin) / 1000, (up - origin) / 1000) for down, up in presses]
+            ttl = trace[-1][1] + 1  # open throughout, however long the trace
+            with patch.object(b, 'double_tap', previous):
+                self.assertEqual(self.replay(trace, ttl=ttl), ['CONFIRMED'] if before else [],
+                                 ('previous', name))
+            self.assertEqual(self.replay(trace, ttl=ttl), ['CONFIRMED'] if after else [],
+                             ('current', name))
+
+    def test_recorded_clicks_split_by_a_short_opening(self):
+        """No recorded click confirms when its contact opens for under 130 ms.
+
+        Only a press held for 0.4 s or more can, and only if it opens near
+        its middle: the remaining risk of accepting gaps below 130 ms."""
+        def splits(length):
+            return [(first, gap) for gap in range(20, 130, 5)
+                    for first in range(5, length - gap, 5)
+                    if b.double_tap(first * 1000, gap * 1000, (length - gap - first) * 1000)]
+        singles = {up - down for board in (BOARD_A, BOARD_B, BOARD_C) for down, up in board}
+        clicks = sorted(length for length in singles if length < 400)
+        self.assertEqual(clicks[-1], 371)
+        for length in clicks:
+            self.assertEqual(splits(length), [], length)
+        held = splits(481)  # the shortest recorded half-second hold
+        self.assertTrue(held)
+        for first, gap in held:
+            self.assertGreaterEqual(min(first, 481 - gap - first), 150)
+
+    def test_long_press_key_is_no_tap(self):
+        """The kernel may report a long press as its own key (KEY_VENDOR, 360),
+        pressed and released at once while KEY_POWER is still down."""
+        def feed(events):
+            self.setUp()
+            decoder = b.Input(self.g, event_clock=True)
+            self.g.request_confirm(9, 60, self.replies.append)
+            for at, code, value in events:
+                usec = round(at * 1_000_000)
+                for kind, number, state in ((1, code, value), (0, 0, 0)):
+                    decoder.feed(b.EVENT.pack(10 + usec // 1_000_000, usec % 1_000_000,
+                                              kind, number, state), 10)
+            return self.replies
+        long_press = [(0, 116, 1), (1, 360, 1), (1, 360, 0), (1.2, 116, 0)]
+        self.assertEqual(feed(long_press), [])
+        self.assertEqual(feed(long_press + [(1.4, 116, 1), (1.5, 116, 0)]), [])
+        self.assertEqual(feed([(0, 116, 1), (.1, 116, 0)] +
+                              [(at + .3, code, value) for at, code, value in long_press]), [])
+        # It neither counts as a tap nor breaks the pair after it.
+        self.assertEqual(feed([(0, 360, 1), (0, 360, 0), (.2, 360, 1), (.2, 360, 0)]), [])
+        self.assertEqual(feed(long_press + [(2, 116, 1), (2.1, 116, 0),
+                                            (2.3, 116, 1), (2.4, 116, 0)]), ['CONFIRMED'])
+        self.assertFalse(self.off)
 
 
-# Power key edges (press, release) in ms, recorded on two ROCK 5B+ boards.
+# Power key edges (press, release) in ms, recorded on three ROCK 5B+ boards.
 # Board A: rounds of single clicks, half-second holds and slow and fast pairs.
 BOARD_A = ((0, 236), (622, 921), (1408, 1684), (2101, 2442), (2857, 3228),
            (7308, 7789), (8142, 8657), (9191, 9759), (10748, 11103), (12354, 12657),
@@ -474,9 +532,45 @@ BOARD_A = ((0, 236), (622, 921), (1408, 1684), (2101, 2442), (2857, 3228),
 # (363072 to 363381) split into two pieces by a 115 ms contact gap.
 BOARD_B = ((0, 51), (28848, 28890), (293008, 293141), (360348, 360376),
            (363072, 363141), (363256, 363381), (365904, 366258), (600871, 600918))
+# Board C: double clicks as a person does them when asked for "a normal double
+# click", one pair asked to be slow, then holds of 1.2, 4.4 and 5.5 s.
+BOARD_C = ((0, 329), (274783, 274980), (275196, 275465), (287558, 287741), (287864, 288048),
+           (296066, 296235), (296469, 296726), (302650, 302913), (303276, 303560),
+           (311426, 311629), (311815, 312036), (315866, 316076), (316249, 316503),
+           (324444, 324679), (325276, 325621), (331545, 331816), (332532, 332863),
+           (343665, 344833), (355555, 359981), (371598, 377066))
 # Board B's paired client re-asked for confirmation 1.2 s after every
 # TIMEOUT, from this time (ms, same origin) until the presses above.
 BOARD_B_ASKS = (-398821, 366500)
+
+# Name, presses, confirmed by the previous rule (a gap of 130 to 350 ms), by
+# this one. Pairs recorded with no request open are replayed as if one was.
+RECORDED = (
+    ('A double click 1', BOARD_A[10:12], True, True),
+    ('A double click 2', BOARD_A[12:14], True, True),
+    ('A double click 3', BOARD_A[14:16], True, True),
+    ('A double click 4', BOARD_A[16:18], True, True),
+    ('A double click 5', BOARD_A[18:20], True, True),
+    ('A double click 6', BOARD_A[20:22], True, True),
+    ('A separate quick clicks', BOARD_A[:5], False, False),
+    ('A half-second holds', BOARD_A[5:10], False, False),
+    ('A closing click', BOARD_A[22:], False, False),
+    ('B separate clicks', BOARD_B[:4], False, False),
+    ('B split press', BOARD_B[4:6], False, False),
+    ('B split press and its neighbours', BOARD_B, False, False),
+    ('B injected slow pair', ((0, 80), (1080, 1160)), False, False),
+    ('B injected double tap', ((0, 80), (230, 310)), True, True),
+    ('C single click', BOARD_C[:1], False, False),
+    ('C double click 1, request open', BOARD_C[3:5], False, True),
+    ('C double click 2, request open', BOARD_C[7:9], False, True),
+    ('C double click 3, request open', BOARD_C[11:13], True, True),
+    ('C slow pair, request open', BOARD_C[15:17], False, False),
+    ('C pair before request 1', BOARD_C[1:3], True, True),
+    ('C pair before request 2', BOARD_C[5:7], True, True),
+    ('C pair before request 3', BOARD_C[9:11], True, True),
+    ('C pair before request 4', BOARD_C[13:15], False, False),
+    ('C holds', BOARD_C[17:], False, False),
+)
 
 
 class InputCore:
