@@ -12,6 +12,14 @@ huella del kernel; las revisiones del paquete avanzan para evitar reutilizar
 bytes publicados. Se necesita compilar y publicar el kernel correspondiente
 antes de ensamblar una imagen de producción; este borrador no lo publica.
 
+En la ROCK 5B+ la reserva sola no basta: en su modo de reinicio predeterminado, el
+PMIC RK806 se reinicia con cada reinicio del SoC y la DRAM pierde la alimentación.
+Desde `7.2.0-ceralive17+osb3`, su árbol de dispositivos define
+`rockchip,reset-mode = <1>`, que restablece los registros del PMIC y mantiene la
+alimentación. En una ROCK 5B+ con esa propiedad, el registro se conservó tras un
+reinicio, un pánico y un reinicio por watchdog; un corte de energía lo borró.
+ROCK 5B y Orange Pi 5 Plus mantienen el modo predeterminado: no se han medido.
+
 `Storage=external` y `Unlink=yes` usan el archivador estándar. El servicio
 requiere el montaje de `/data` y la preparación de tmpfiles. Un bind privado
 del servicio conecta `/data/ceralive/pstore` con `/var/lib/systemd/pstore`.
