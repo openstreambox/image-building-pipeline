@@ -518,9 +518,62 @@ the image carries now; the hash below is the first candidate's.
 |---|---|
 | `ceralive-device_2026.12.1-20261219T171939.0f785414_arm64.deb` | `a69a7b5204ad03a66c882a3103d1ef0342694bb513e776b20fdf34a608124f45` |
 
+## Image 11 CeraUI, third candidate (2026-12-20)
+
+The third image 11 candidate replaces the CeraUI build of the second one. The
+version pins stay where the section above describes them. The build is held by its
+row in `manifests/first-party-local-sha256.txt`.
+
+- **Source:** commit `24ea9d5a3e2c17e60ae7ca3b9927a80364a3fbb7`, 23 commits after the
+  second candidate's `705ea498d6`, which is an ancestor.
+- **What changed:** Start and Stop settle on evidence from the engine after its
+  connection was lost: a lost Start stays owed until its session is seen or the
+  engine is replaced, a Stop that lost the engine recovers, and the HUD and System
+  Logs show an unconfirmed stream as such. Start is refused while the manual OS
+  updater runs.
+- **Engine contract:** the package depends on `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. The engine pin below meets both.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
+
+## Downstream engine rebuild 2026.12.0+osb3 (2026-12-20)
+
+On arm64 the image now selects `cerastream` `2026.12.0+osb3`. amd64 keeps
+CeraLive's `2026.12.0`. It is the `+osb2` build below plus these fixes:
+
+- bitrate: an interrupted line or a pause of the input is told apart from a full
+  line, the rate resumes from the last live value after standby, and the send
+  buffer threshold follows the session's latency and packet size;
+- egress: media carries its production time, only what is late is dropped, and the
+  backlog after a hold is released in steps the line can carry;
+- sound: embedded audio is queued so a paused feed can't freeze the program, a
+  program source that stopped in PipeWire is reopened, and ALSA drift past 200 ms
+  is re-anchored instead of slewed;
+- meter: a PipeWire source is judged by its latest node answer, and zero-filled
+  buffers from a stopped source count as no delivery.
+
+- **Source:** commit `2d84937bd0748944d55cd893ccaec59694b527e3`, which has
+  `+osb2`'s `240032763bcf8973f068f3070856ae7952926a93` as an ancestor. IPC
+  `SCHEMA_VERSION` is unchanged at `0.32.0`. Between the two commits nothing under
+  `ci` changed, nor did `Cargo.toml` or `Cargo.lock`. The release workflow is the
+  same, and the CI workflow differs in one line.
+- **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
+  commit time (`1797770595`).
+- **Package check:** the `+osb1` install check, with `cerastream --version`
+  printing `2026.12.0+2d84937`.
+- **CeraUI contract:** CeraUI requires `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. This package meets both.
+- **Ordering:** `2026.12.0+osb2 < 2026.12.0+osb3 < 2026.12.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb3_arm64.deb` | `a63d29a4ece2df57b321c0c9b532dbbd42070b41dacc9a3527d60849b6e186e7` |
+
 ## Downstream engine rebuild 2026.12.0+osb2 (2026-12-19)
 
-On arm64 the image now selects `cerastream` `2026.12.0+osb2`. amd64 keeps
+On arm64 the image selected `cerastream` `2026.12.0+osb2`. amd64 keeps
 CeraLive's `2026.12.0`. It is the `+osb1` build below plus the audio meter
 fixes: the PipeWire meter and probe sources end with EOS before release, a
 stalled capture open no longer holds the meter, the meter source is re-probed

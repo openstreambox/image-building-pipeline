@@ -970,9 +970,9 @@ and the sender `srtla` `4.3.0+git20261218.e4fa335.osb5`, the fork's sender on 4.
 with fresh-link probation, non-blocking reload joins, stall detection on SRT ACK
 evidence and bounded REG3 waits
 ([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-on-430-osb5-2026-12-19)),
-and the engine `cerastream` `2026.12.0+osb2`, 2026.12.0 with the later bitrate,
-egress and audio meter fixes
-([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-2026120osb2-2026-12-19)).
+and the engine `cerastream` `2026.12.0+osb3`, 2026.12.0 with the later bitrate,
+egress, sound and audio meter fixes
+([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-2026120osb3-2026-12-20)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
 The arm64 `ceralive-device` (CeraUI) is held the same way: its version pin stays at
