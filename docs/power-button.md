@@ -45,8 +45,10 @@ zero would accept as a confirmation. The shortest double click and the split
 press are only 8 ms apart, so the gap alone cannot separate them. A gap of 100
 to 130 ms therefore counts only between two presses of at least 150 ms each:
 a split shares one press between its pieces, a double click has two whole ones.
-What is left is a press held for 0.4 s or more whose contact opens near its
-middle; the longest recorded click is 371 ms.
+A split with such a short opening passes only if the whole press lasts 0.4 s or
+more and opens near its middle; the longest recorded click is 371 ms. From 130
+to 380 ms the press lengths do not count, so one press whose contact opens for
+that long would confirm. The one split on record opened for 115 ms.
 
 The upper bound stays below the shortest gap between separate clicks. 500 ms
 would turn each recorded pair of separate quick clicks into an approval and

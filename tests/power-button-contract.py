@@ -459,6 +459,24 @@ class Gestures(unittest.TestCase):
             self.assertEqual(self.replies, ['CONFIRMED'] if confirmed else [],
                              (sec, gap_usec, length_usec))
 
+    def test_press_length_bound_in_event_time(self):
+        """A press of exactly 500 ms is no tap, however its float length rounds."""
+        for second in (16, 1000, 16384, 524288):  # edges either side of a power of two
+            for long_first in (True, False):
+                for length, confirmed in ((499999, True), (500000, False)):
+                    for gap in (110000, 130000, 380000):
+                        first, last = (length, 200000) if long_first else (200000, length)
+                        self.setUp()
+                        decoder = b.Input(self.g, event_clock=True)
+                        self.g.request_confirm(second - 2, 60, self.replies.append)
+                        down = second * 1_000_000 - (100000 if long_first else first + gap + 100000)
+                        edges = (down, down + first, down + first + gap, down + first + gap + last)
+                        for at, value in zip(edges, (1, 0, 1, 0)):
+                            decoder.feed(b.EVENT.pack(at // 1_000_000, at % 1_000_000,
+                                                      1, 116, value), second)
+                        self.assertEqual(self.replies, ['CONFIRMED'] if confirmed else [],
+                                         (second, long_first, length, gap))
+
     def test_recorded_traces(self):
         """Every recorded pair under the previous rule and this one.
 
@@ -480,7 +498,8 @@ class Gestures(unittest.TestCase):
         """No recorded click confirms when its contact opens for under 130 ms.
 
         Only a press held for 0.4 s or more can, and only if it opens near
-        its middle: the remaining risk of accepting gaps below 130 ms."""
+        its middle: the remaining risk of accepting gaps below 130 ms. An
+        opening of 130 to 380 ms is not covered; press lengths do not count there."""
         def splits(length):
             return [(first, gap) for gap in range(20, 130, 5)
                     for first in range(5, length - gap, 5)
@@ -513,7 +532,14 @@ class Gestures(unittest.TestCase):
         self.assertEqual(feed(long_press + [(1.4, 116, 1), (1.5, 116, 0)]), [])
         self.assertEqual(feed([(0, 116, 1), (.1, 116, 0)] +
                               [(at + .3, code, value) for at, code, value in long_press]), [])
-        # It neither counts as a tap nor breaks the pair after it.
+        # It leaves the press it belongs to down, and a pair around it whole.
+        feed(long_press[:3])
+        self.assertEqual(self.g.down, 10)
+        for at in (.05, .2, .35):  # in the first tap, between the two, in the second
+            pair = [(0, 116, 1), (.1, 116, 0), (.3, 116, 1), (.4, 116, 0),
+                    (at, 360, 1), (at, 360, 0)]
+            self.assertEqual(feed(sorted(pair, key=lambda event: event[0])), ['CONFIRMED'], at)
+        # It does not count as a tap, and the next pair after it confirms.
         self.assertEqual(feed([(0, 360, 1), (0, 360, 0), (.2, 360, 1), (.2, 360, 0)]), [])
         self.assertEqual(feed(long_press + [(2, 116, 1), (2.1, 116, 0),
                                             (2.3, 116, 1), (2.4, 116, 0)]), ['CONFIRMED'])

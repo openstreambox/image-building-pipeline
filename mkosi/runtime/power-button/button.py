@@ -24,10 +24,13 @@ ATTENTION = '/run/ceralive/attention/power-button-request.json'
 # the shortest double click to tell them apart by the gap. The presses can: a
 # split shares one press between two pieces, a double click has two whole ones.
 # So a gap below TAP_GAP_US counts only from TAP_SHORT_GAP_US on and between
-# two presses of at least TAP_FULL_PRESS_US. A split press then has to be down
-# for 0.4 s or more and open near its middle to pass; no recorded click is that
-# long. Whole microseconds, as evdev stamps them, so float error cannot move
-# the bounds.
+# two presses of at least TAP_FULL_PRESS_US. To pass with such a short opening,
+# a split press has to last 0.4 s or more and open near its middle; no recorded
+# click is that long. Inside TAP_GAP_US the press lengths do not count, so a
+# contact that opens for that long in one press passes. A tap is shorter than
+# TAP_MAX_US. Whole microseconds, as evdev stamps them, so float error cannot
+# move the bounds.
+TAP_MAX_US = 500_000
 TAP_GAP_US = (130_000, 380_000)
 TAP_SHORT_GAP_US = 100_000
 TAP_FULL_PRESS_US = 150_000
@@ -176,7 +179,7 @@ class Gestures:
         self.light, self.poweroff, self.edges = light, poweroff, edges
         self.indicate = indicate
         self.hold_poweroff = hold_poweroff
-        # tap: the last counted tap's release time and its length.
+        # tap: the last counted tap's release time and its length in us.
         self.down = self.tap = self.observed_down = None
         self.spent = self.armed = False  # spent: this press can no longer act
         self.press_edges = None
@@ -319,15 +322,15 @@ class Gestures:
                 self.armed = False
                 self.release_hold(duration)
                 return
-            if duration < 0 or duration >= 0.5:
+            length = round(duration * 1_000_000)
+            if not 0 <= length < TAP_MAX_US:
                 self.tap = None
                 self.light('cancel', 0)
                 return
             self.light('status', 0)
             if self.request and self.request[2] <= pressed <= now < self.request[0]:
                 if self.tap is not None and double_tap(
-                        *(round(span * 1_000_000) for span in
-                          (self.tap[1], pressed - self.tap[0], duration))):
+                        self.tap[1], round((pressed - self.tap[0]) * 1_000_000), length):
                     self.expire(current_time())  # final decision after callbacks
                     if not self.request:
                         return
@@ -335,7 +338,7 @@ class Gestures:
                     self.end_request(current_time(), confirmed=True)  # consume first
                     reply('CONFIRMED')
                     return
-                self.tap = (now, duration)
+                self.tap = (now, length)
         # Autorepeat and unmatched releases never start a gesture.
 
 
