@@ -61,8 +61,8 @@ change, not for shipping the dormant unit:
    stop, forced kill and restart. All paths in `argv` are absolute; the
    unit's working directory is not CeraUI's.
 4. **Updates.** Mutual exclusion between starting the sender and the legacy
-   `ceralive-update` operation (its `is-active` snapshot misses `activating`
-   and `auto-restart`), and ownership of the `/run/ceralive/streaming`
+   `ceralive-update` operation (it refuses on any `srtla-send.service` state
+   but `inactive` or `failed`, but that is a check, not a lock), and ownership of the `/run/ceralive/streaming`
    activation marker through adoption, restart, stop and sender failure.
 
 ## What already depends on the name
@@ -70,7 +70,8 @@ change, not for shipping the dormant unit:
 - cerastream's packaged unit reportedly has `After=srtla-send.service`
   (ordering only; it neither starts the sender nor waits for readiness).
 - The legacy `ceralive-update` OTA guard refuses to install while
-  `srtla-send.service` is active.
+  `srtla-send.service` is in any state but `inactive` or `failed`, or while
+  a process named `srtla_send` runs.
 - `ceralive-modem-usbspeed` and `ceralive-modem-carrierlock` hold back while a
   process named `srtla_send` runs; the launcher's exec keeps that name.
 

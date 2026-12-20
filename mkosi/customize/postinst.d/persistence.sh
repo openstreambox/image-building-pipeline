@@ -658,6 +658,8 @@ EOF
   # script; hawkBit is dormant and CeraUI orchestrates automatic OS updates. Installs a
 # RAUC bundle whose URL is read from persistent /data, and is inert until an
 # operator sets BUNDLE_URL there; the post-reboot mark-good is the task-29 gate.
+# Refuses while a stream is live; on an idle box it stops cerastream.service
+# for the install and starts it again afterwards, whatever the outcome.
 set -euo pipefail
 CONF="${data_root}/ceralive/update.conf"
 DATA="${data_root}"
@@ -685,11 +687,94 @@ LOCK="${CERALIVE_UPDATE_LOCK_PATH:-/run/lock/ceralive-update.lock}"
 exec 9>"$LOCK"
 flock -n -x 9 || die "update lock busy: $LOCK"
 
-for svc in cerastream.service srtla.service srtla-send.service; do
-    if systemctl is-active --quiet "$svc" 2>/dev/null; then
-        die "stream active ($svc); refusing to update"
+# The update is refused while a stream is live, not while the encoder service
+# merely runs: cerastream.service is always on and idles between streams.
+# Live means any of: CeraUI's stream marker exists (the same file
+# ceralive-rauc-activate checks; empty for a stream, "carrying" for client
+# traffic), an srtla_send process runs, or an srtla unit is anything but
+# inactive or failed. Evidence that cannot be read refuses the update too:
+# only a marker that does not exist proves idle.
+STREAMING="${CERALIVE_STREAMING_MARKER:-/run/ceralive/streaming}"
+PROC="${CERALIVE_UPDATE_PROC:-/proc}"
+
+# Prints why the box is not idle. Returns 0 when idle, 1 when a stream is
+# live and 2 when the state cannot be read.
+live_state() {
+    local err svc state dir comm
+    if err="$(LC_ALL=C stat -c %F -- "$STREAMING" 2>&1)"; then
+        echo "stream marker $STREAMING is present"; return 1
     fi
-done
+    case "$err" in
+        *': No such file or directory') ;;
+        *) echo "cannot read stream marker $STREAMING (${err##*: })"; return 2 ;;
+    esac
+    [[ -d "$PROC" && -r "$PROC" && -x "$PROC" ]] || {
+        echo "cannot read process list $PROC"; return 2; }
+    for dir in "$PROC"/[0-9]*; do
+        read -r comm 2>/dev/null <"$dir/comm" || continue
+        if [[ "$comm" == srtla_send ]]; then
+            echo "srtla_send is running (pid ${dir##*/})"; return 1
+        fi
+    done
+    for svc in srtla.service srtla-send.service; do
+        state="$(systemctl show -P ActiveState "$svc" 2>/dev/null)" || state=""
+        case "$state" in
+            inactive|failed) ;;
+            '') echo "cannot read $svc state"; return 2 ;;
+            *) echo "$svc is $state"; return 1 ;;
+        esac
+    done
+    return 0
+}
+
+require_idle() {
+    local reason rc=0
+    reason="$(live_state)" || rc=$?
+    case "$rc" in
+        0) ;;
+        1) die "stream live: $reason; refusing to update" ;;
+        *) die "$reason; refusing to update" ;;
+    esac
+}
+
+# cerastream is stopped for the install so no stream can start during it, and
+# started again however the script ends: success, failure, refusal or signal.
+# (Interrupting the rauc client does not cancel an install raucd has begun;
+# the encoder then runs beside it, as it does during a CeraUI OS update.)
+STOPPED_CERASTREAM=0
+restore_cerastream() {
+    (( STOPPED_CERASTREAM )) || return 0
+    STOPPED_CERASTREAM=0
+    if systemctl start cerastream.service; then
+        echo "ceralive-update: started cerastream.service again"
+    else
+        echo "ceralive-update: could not start cerastream.service again; start it by hand" >&2
+        return 1
+    fi
+}
+on_exit() {
+    local rc=$?
+    restore_cerastream || { (( rc )) || rc=1; }
+    exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+require_idle
+encoder="$(systemctl show -P ActiveState cerastream.service 2>/dev/null)" || encoder=""
+case "$encoder" in
+    inactive|failed) ;;
+    '') die "cannot read cerastream.service state; refusing to update" ;;
+    *)
+        echo "ceralive-update: no stream is live; stopping cerastream.service for the install"
+        STOPPED_CERASTREAM=1
+        systemctl stop cerastream.service || die "could not stop cerastream.service"
+        # A stream that started before the stop took effect is refused here.
+        require_idle
+        ;;
+esac
 
 echo "ceralive-update: installing RAUC bundle from $CONF (BUNDLE_URL=$BUNDLE_URL)"
 rauc install "$BUNDLE_URL"
@@ -699,6 +784,7 @@ rauc install "$BUNDLE_URL"
 # slot's mark-good marker (task 29). The boot healthcheck re-creates it on success.
 rm -f "$DATA/ceralive/.slot-marked-good"
 
+restore_cerastream || die "installed to inactive slot, but cerastream.service is not running"
 echo "ceralive-update: installed to inactive slot but not activated; activate it at a clean idle shutdown before reboot."
 exit 0
 EOF

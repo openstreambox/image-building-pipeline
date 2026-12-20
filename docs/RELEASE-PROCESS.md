@@ -1505,9 +1505,10 @@ same shipped scripts without hardware):
    intervention**.
 5. The `OTA-during-stream guard` (`ceralive-update`, see root `AGENTS.md` /
    this repo's `docs/agents/key-facts.md` KEY FACTS) additionally refuses to even **start**
-   installing an update while `cerastream.service` / `srtla.service` /
-   `srtla-send.service` is active — a bad bundle pushed during a live
-   broadcast doesn't get a chance to interrupt it in the first place.
+   installing an update while a stream is live (CeraUI's stream marker, an
+   `srtla_send` process, or an active `srtla.service` / `srtla-send.service`),
+   and stops the idle encoder for the install — a bad bundle pushed during a
+   live broadcast doesn't get a chance to interrupt it in the first place.
 
 The A/B contract covers the **ModemManager 1.24 closure** the same way it covers
 every other baked package: the nine fork `.deb`s (`modemmanager` +
