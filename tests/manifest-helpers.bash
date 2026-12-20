@@ -980,9 +980,12 @@ if [ -n "${OTA_RAUC_SIGNAL_GROUP:-}${OTA_RAUC_READER_FILE:-}" ]; then
   if [ -n "${OTA_RAUC_READER_FILE:-}" ]; then
     for _ in $(seq 100); do [ -s "$OTA_RAUC_READER_FILE" ] && break; sleep 0.02; done
     reader="$(cat "$OTA_RAUC_READER_FILE")"
+    [ -n "$reader" ] || { echo "rauc stub: no reader pid" >>"$OTA_LOG"; exit 97; }
     kill "$reader" 2>/dev/null || :
-    while [ -e "/proc/$reader" ] &&
-      ! grep -q ') Z ' "/proc/$reader/stat" 2>/dev/null; do sleep 0.02; done
+    for _ in $(seq 250); do
+      [ -e "/proc/$reader" ] && ! grep -q ') Z ' "/proc/$reader/stat" 2>/dev/null || break
+      sleep 0.02
+    done
     echo "rauc: 50% writing slot" 2>/dev/null || echo "rauc progress write failed" >>"$OTA_LOG"
   fi
   exit "${OTA_RAUC_RC:-0}"

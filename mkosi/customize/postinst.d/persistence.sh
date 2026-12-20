@@ -785,7 +785,9 @@ on_signal() {
 # A reader that goes away (`| grep` that exits, a dropped ssh session) must
 # not kill this script or the rauc client with SIGPIPE: a death by SIGPIPE
 # skips on_exit and leaves the encoder stopped and the flag set. Children
-# inherit the ignore.
+# inherit the ignore: a rauc client whose progress write then fails with
+# EPIPE may go on or exit non-zero, and either way the raucd wait below
+# keeps the lock and the encoder stop until raucd is idle.
 trap '' PIPE
 trap on_exit EXIT
 trap 'on_signal 129' HUP
