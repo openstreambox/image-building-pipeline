@@ -46,6 +46,9 @@ grep -Ev '[+.]osb[1-9][0-9]*$' "${PIPELINE_DIR}/manifests/first-party-deb-versio
 export FIRST_PARTY_DEB_VERSIONS_FILE="${RUN_DIR}/first-party-deb-versions.txt"
 # Likewise it opts out of the reviewed Debian rebuilds, which have the same source.
 export DEBIAN_REBUILD_REQUIRED="" DEBIAN_REBUILD_DEBS_FILE=/dev/null
+# And of the reviewed local files, so the released CeraUI may come through the transport here.
+export FIRST_PARTY_LOCAL_SHA256_REQUIRED="" FIRST_PARTY_LOCAL_SHA256_FILE="${RUN_DIR}/first-party-local-sha256.txt"
+: >"${FIRST_PARTY_LOCAL_SHA256_FILE}"
 : >"${RESULTS_LOG}"
 
 pass() { printf 'PASS %s\n' "$1" | tee -a "${RESULTS_LOG}"; }

@@ -241,6 +241,8 @@ CTX="${RUN_DIR}/ctx"
 mkdir -p "${CTX}/repo/tests/fixtures"
 cp -a "${PIPELINE_DIR}/lib" "${PIPELINE_DIR}/manifests" "${CTX}/repo/"
 cp "${FIRST_PARTY_DEB_VERSIONS_FILE}" "${CTX}/repo/manifests/first-party-deb-versions.txt"
+# No reviewed local files either: every released package comes through apt here.
+: >"${CTX}/repo/manifests/first-party-local-sha256.txt"
 cp -a "${TESTS_DIR}/fixtures/apt-sandbox" "${CTX}/repo/tests/fixtures/"
 cp -a "${REPO_ROOT}/versions.yaml" "${CTX}/repo/"
 # A checkout made under umask 077 would leave these unreadable to the rootless
