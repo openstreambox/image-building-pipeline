@@ -209,26 +209,56 @@ first_party_is_downstream_rebuild() {
 # first_party_refuse_remote_rebuilds <pkg=version>... — a downstream rebuild (+osbN or +git….osbN)
 # exists only as the reviewed local file. Never ask a transport or a sealed import for it: a
 # signed index carrying that version under another digest would otherwise stand in for the
-# reviewed bytes.
+# reviewed bytes. The same holds for a package whose version pin is a published release but which
+# has a reviewed local file (CeraUI): the release must not quietly replace the reviewed build.
 first_party_refuse_remote_rebuilds() {
-  local spec
+  local spec reviewed
   for spec in "$@"; do
     ! first_party_is_downstream_rebuild "${spec#*=}" \
       || die "first-party ${spec} is a reviewed downstream rebuild; it comes only from --first-party-local-debs on a non-sealed build, never from ${APT_CERALIVE_URL} or a sealed import"
+    reviewed="$(first_party_reviewed_local "${spec%%=*}")" \
+      || die "no single reviewed sha256 for ${spec%%=*}/${ARCH} in ${FIRST_PARTY_LOCAL_SHA256_FILE:-<unset>}"
+    [[ -z "${reviewed}" ]] \
+      || die "first-party ${spec} would replace the reviewed local file ${reviewed#*$'\t'}; supply that file with --first-party-local-debs on a non-sealed build"
   done
 }
 
-# first_party_reviewed_rebuild_sha <package_version_arch.deb> — the reviewed sha256 rows for a
-# downstream rebuild that apt.ceralive.tv does not carry (nothing when the manifest is missing).
-first_party_reviewed_rebuild_sha() {
-  [[ -f "${FIRST_PARTY_LOCAL_SHA256_FILE:-}" ]] || return 0
-  awk -v f="$1" '$1 !~ /^#/ && NF == 2 && $2 == f {print $1}' "${FIRST_PARTY_LOCAL_SHA256_FILE}"
+# first_party_reviewed_local <package> — "sha256<TAB>file name" of the reviewed local file of
+# <package> for ${ARCH}, or nothing when it has none. A missing manifest, a malformed row, a
+# second row for the package or no row for one in FIRST_PARTY_LOCAL_SHA256_REQUIRED fails, so a
+# broken manifest never reads as "not reviewed".
+first_party_reviewed_local() {
+  local row
+  if [[ ! -f "${FIRST_PARTY_LOCAL_SHA256_FILE:-}" ]]; then
+    log_error "reviewed first-party sha256 manifest is missing: ${FIRST_PARTY_LOCAL_SHA256_FILE:-<unset>}"
+    return 1
+  fi
+  row="$(awk -v pkg="$1" -v arch="${ARCH}" '
+    $1 ~ /^#/ || NF == 0 { next }
+    NF != 2 || $1 !~ /^[0-9a-f]{64}$/ \
+      || $2 !~ /^[a-z0-9][a-z0-9+.-]+_[0-9][A-Za-z0-9.+~-]*_(arm64|amd64|all)\.deb$/ { bad = $0; exit }
+    { split($2, name, "_") }
+    name[1] == pkg && (name[3] == arch ".deb" || name[3] == "all.deb") {
+      if (found != "") { bad = $0; exit }
+      found = $1 "\t" $2
+    }
+    END {
+      if (bad != "") { printf "invalid or duplicate row: %s\n", bad > "/dev/stderr"; exit 2 }
+      if (found != "") print found
+    }
+  ' "${FIRST_PARTY_LOCAL_SHA256_FILE}")" || return 1
+  if [[ -z "${row}" && " ${FIRST_PARTY_LOCAL_SHA256_REQUIRED:-} " == *" ${ARCH}:$1 "* ]]; then
+    log_error "${FIRST_PARTY_LOCAL_SHA256_FILE} has no row for $1 (${ARCH}), which must have one"
+    return 1
+  fi
+  [[ -z "${row}" ]] || printf '%s\n' "${row}"
 }
 
 # debian_rebuild_rows: "package<TAB>version<TAB>sha256" for each reviewed Debian rebuild
 # row of ${ARCH} in DEBIAN_REBUILD_DEBS_FILE. A malformed or duplicate row fails, so a
 # broken manifest never reads as "no rebuilds". Every ${ARCH} entry of
 # DEBIAN_REBUILD_REQUIRED must have a row; with none required a missing manifest is empty.
+# A first-party package is refused here: its one row belongs in FIRST_PARTY_LOCAL_SHA256_FILE.
 debian_rebuild_rows() {
   local rows entry required=()
   for entry in ${DEBIAN_REBUILD_REQUIRED:-}; do
@@ -243,6 +273,11 @@ debian_rebuild_rows() {
   for entry in "${required[@]}"; do
     [[ $'\n'"${rows}" == *$'\n'"${entry}"$'\t'* ]] && continue
     log_error "reviewed Debian rebuild manifest ${DEBIAN_REBUILD_DEBS_FILE} has no row for required rebuild ${entry} (${ARCH})"
+    return 1
+  done
+  for entry in "${FIRST_PARTY_APT_PKGS[@]}"; do
+    [[ $'\n'"${rows}" == *$'\n'"${entry}"$'\t'* ]] || continue
+    log_error "reviewed Debian rebuild manifest ${DEBIAN_REBUILD_DEBS_FILE} lists the first-party package ${entry}; its row belongs in ${FIRST_PARTY_LOCAL_SHA256_FILE:-<unset>}"
     return 1
   done
   [[ -z "${rows}" ]] || printf '%s\n' "${rows}"
@@ -306,24 +341,25 @@ first_party_local_overrides() {
       || die "first-party local override architecture/identity mismatch for ${pkg}: ${deb_arch} (expected ${ARCH})"
     overridden["${pkg}"]="${version}"
     sha="$(sha256sum "${file}" | cut -d' ' -f1)"
-    # A package pinned to a downstream rebuild (+osbN or +git….osbN) accepts only that version and the one
-    # reviewed sha256 listed for it; a missing manifest, row or malformed digest refuses it.
-    pinned=""
-    [[ -n "${rebuild_version[${pkg}]:-}" ]] || pinned="$(first_party_pinned_version "${pkg}")"
     if [[ -n "${rebuild_version[${pkg}]:-}" ]]; then
       # A reviewed Debian rebuild: exactly the manifest's version and bytes.
       [[ "${version}" == "${rebuild_version[${pkg}]}" ]] \
         || die "first-party local override ${pkg}=${version} is not the reviewed rebuild ${pkg}=${rebuild_version[${pkg}]}"
       [[ "${sha}" == "${rebuild_sha[${pkg}]}" ]] \
         || die "first-party local override ${pkg}=${version} has sha256 ${sha}, not the reviewed ${rebuild_sha[${pkg}]}"
-    elif first_party_is_downstream_rebuild "${pinned}"; then
-      reviewed="$(first_party_reviewed_rebuild_sha "${pkg}_${pinned}_${deb_arch}.deb")"
-      [[ "${reviewed}" =~ ^[0-9a-f]{64}$ ]] \
+    else
+      # Every other override needs its one reviewed sha256 row and must be that file. A package
+      # pinned to a downstream rebuild (+osbN or +git….osbN) must also have that version.
+      pinned="$(first_party_pinned_version "${pkg}")"
+      first_party_is_downstream_rebuild "${pinned}" || pinned="${version}"
+      reviewed="$(first_party_reviewed_local "${pkg}")" && [[ -n "${reviewed}" ]] \
         || die "no single reviewed sha256 for ${pkg}_${pinned}_${deb_arch}.deb in ${FIRST_PARTY_LOCAL_SHA256_FILE:-<unset>}"
       [[ "${version}" == "${pinned}" ]] \
         || die "first-party local override ${pkg}=${version} is not the reviewed rebuild ${pkg}=${pinned}"
-      [[ "${sha}" == "${reviewed}" ]] \
-        || die "first-party local override ${pkg}=${version} has sha256 ${sha}, not the reviewed ${reviewed}"
+      [[ "${pkg}_${version#*:}_${deb_arch}.deb" == "${reviewed#*$'\t'}" ]] \
+        || die "first-party local override ${pkg}_${version#*:}_${deb_arch}.deb is not the reviewed ${reviewed#*$'\t'}"
+      [[ "${sha}" == "${reviewed%%$'\t'*}" ]] \
+        || die "first-party local override ${pkg}=${version} has sha256 ${sha}, not the reviewed ${reviewed%%$'\t'*}"
     fi
     # Debian file names leave out the epoch (wpasupplicant 2:2.10-24... is wpasupplicant_2.10-24..._arm64.deb).
     filename="${pkg}_${version#*:}_${deb_arch}.deb"

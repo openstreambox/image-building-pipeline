@@ -975,6 +975,8 @@ egress and audio meter fixes
 ([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-2026120osb2-2026-12-19)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
+The arm64 `ceralive-device` (CeraUI) is held the same way: its version pin stays at
+CeraLive's release, and its row in that file names the one build the image carries.
 Every package a build takes from `--first-party-local-debs` is pinned in the
 image to the version it installed (`/etc/apt/preferences.d/ceralive-local-override`,
 priority 1001), so a newer apt.ceralive.tv build of the same name never becomes

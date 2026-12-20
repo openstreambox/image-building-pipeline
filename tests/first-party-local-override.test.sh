@@ -25,6 +25,16 @@ make_deb() {
 
 mkdir -p "${WORK}/overrides" "${WORK}/cache"
 make_deb ceralive-device 99.2 arm64 "${WORK}/overrides/local.deb"
+# Every local override needs its reviewed sha256 row. list_reviewed writes one for each given deb.
+list_reviewed() {
+  local out="$1" deb; shift
+  for deb in "$@"; do
+    printf '%s  %s_%s_%s.deb\n' "$(sha256sum "${deb}" | cut -d' ' -f1)" "$(dpkg-deb -f "${deb}" Package)" \
+      "$(dpkg-deb -f "${deb}" Version)" "$(dpkg-deb -f "${deb}" Architecture)"
+  done >"${out}"
+}
+export FIRST_PARTY_LOCAL_SHA256_FILE="${WORK}/reviewed-sha"
+list_reviewed "${FIRST_PARTY_LOCAL_SHA256_FILE}" "${WORK}/overrides/local.deb"
 export TEST_PINS="${WORK}/pins" TEST_OVERRIDE="${WORK}/overrides" TEST_ROOT="${WORK}"
 # The shipped reviewed Debian rebuild manifest requires its arm64 debs in every override
 # directory; the cases that are not about it run without rebuild rows.
@@ -142,6 +152,7 @@ reject actions 'refused in GitHub Actions' CI=true GITHUB_ACTIONS=true CERALIVE_
 make_deb wrong-name 99.2 arm64 "${TEST_OVERRIDE}/local.deb"
 reject unknown 'unknown first-party local override package' CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${TEST_OVERRIDE}"
 make_deb ceralive-device 99.2 arm64 "${TEST_OVERRIDE}/local.deb"
+list_reviewed "${FIRST_PARTY_LOCAL_SHA256_FILE}" "${TEST_OVERRIDE}/local.deb"
 cp "${TEST_OVERRIDE}/local.deb" "${TEST_OVERRIDE}/duplicate.deb"
 reject duplicate 'duplicate first-party local override package' CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${TEST_OVERRIDE}"
 rm "${TEST_OVERRIDE}/duplicate.deb"
@@ -150,6 +161,7 @@ reject architecture 'architecture/identity mismatch' CERALIVE_FIRST_PARTY_LOCAL_
 make_deb ceralive-device 99.2 all "${TEST_OVERRIDE}/local.deb"
 reject arch-all-disallowed 'architecture/identity mismatch' CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${TEST_OVERRIDE}"
 make_deb ceralive-modem-support 99.2 all "${TEST_OVERRIDE}/local.deb"
+list_reviewed "${FIRST_PARTY_LOCAL_SHA256_FILE}" "${TEST_OVERRIDE}/local.deb"
 if env DEST="${WORK}/arch-all" CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${TEST_OVERRIDE}" \
     bash -c 'source "$1"; FIRST_PARTY_APT_PKGS=(ceralive-modem-support); FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_PINS"; mkdir -p "$DEST/debs"; fetch_first_party "$DEST/debs"' \
       _ "${ROOT}/lib/fetch-debs.sh" >"${WORK}/arch-all.log" 2>&1; then
@@ -226,6 +238,7 @@ else
 fi
 
 make_deb ceralive-device 99.2 arm64 "${TEST_OVERRIDE}/local.deb"
+list_reviewed "${FIRST_PARTY_LOCAL_SHA256_FILE}" "${TEST_OVERRIDE}/local.deb"
 export TEST_LOCK_DEST="${WORK}/locked"
 mkdir -p "${TEST_LOCK_DEST}/debs"
 if env DEST="${TEST_LOCK_DEST}" CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${TEST_OVERRIDE}" bash -c '
@@ -434,6 +447,90 @@ else
 fi
 export TEST_REBUILD_PINS="${WORK}/rebuild-pins" TEST_REBUILD_SHA="${WORK}/rebuild-sha"
 
+# CeraUI: the version pin stays a published release, so only the sha256 row names the build the
+# image carries. The row holds it exactly as a +osbN pin holds the engine.
+CU="${WORK}/ceraui"
+mkdir -p "${CU}"
+make_deb ceralive-device 1.1-train arm64 "${CU}/reviewed.deb"
+make_deb ceralive-device 1.2-train arm64 "${CU}/other-version.deb"
+make_deb ceralive-device 1.0 arm64 "${CU}/released.deb"
+make_deb ceralive-device 1.0 amd64 "${CU}/amd64.deb"
+make_deb srtla 9.9 arm64 "${CU}/unlisted.deb"
+dpkg-deb -R "${CU}/reviewed.deb" "${CU}/x"
+printf 'other\n' >"${CU}/x/usr/share/ceralive/fixture"
+dpkg-deb --root-owner-group -b "${CU}/x" "${CU}/other-bytes.deb" >/dev/null 2>&1
+printf 'ceralive-device=1.0\nsrtla=1.0\n' >"${CU}/pins"
+list_reviewed "${CU}/sha" "${CU}/reviewed.deb"
+list_reviewed "${CU}/sha-none" "${CU}/unlisted.deb"
+cat "${CU}/sha" "${CU}/sha" >"${CU}/sha-duplicate"
+# Two versions of one package: which one is reviewed is then unclear, so neither is.
+list_reviewed "${CU}/sha-two-versions" "${CU}/reviewed.deb" "${CU}/other-version.deb"
+sed 's/^...//' "${CU}/sha" >"${CU}/sha-malformed"
+# ceraui_case <name> <arch> <sha manifest> <package> [deb]: without a deb no override directory is set.
+# CU_ENV holds extra environment for the fetch.
+CU_ENV=()
+ceraui_case() {
+  local name="$1" arch="$2" manifest="$3" pkg="$4" deb="${5:-}" dir=()
+  rm -rf "${CU}/in" "${CU}/run-${name}" "${CALLS}" && mkdir -p "${CU}/in" "${CU}/run-${name}/debs"
+  if [[ -n "${deb}" ]]; then
+    cp "${CU}/${deb}" "${CU}/in/x.deb"
+    dir=(CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${CU}/in")
+  fi
+  env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR "${dir[@]}" "${CU_ENV[@]}" PATH="${STUB}:${PATH}" DEST="${CU}/run-${name}" ARCH="${arch}" \
+    CERALIVE_DEBCACHE=0 FIRST_PARTY_LOCAL_SHA256_FILE="${CU}/${manifest}" TEST_PKG="${pkg}" TEST_CU_PINS="${CU}/pins" bash -c '
+    source "$1"
+    FIRST_PARTY_APT_PKGS=("$TEST_PKG")
+    FIRST_PARTY_DEB_VERSIONS_FILE="$TEST_CU_PINS"
+    fetch_first_party "$DEST/debs"
+  ' _ "${ROOT}/lib/fetch-debs.sh" >"${CU}/${name}.log" 2>&1
+}
+ceraui_reject() {
+  local name="$1" expected="$2"; shift 2
+  if ceraui_case "${name}" "$@"; then
+    bad "CeraUI ${name}: accepted"
+  elif [[ -e "${CALLS}" ]]; then
+    bad "CeraUI ${name}: reached a transport: $(<"${CALLS}")"
+  elif grep -Fq "${expected}" "${CU}/${name}.log"; then
+    ok "CeraUI ${name}: refused before any download"
+  else
+    bad "CeraUI ${name}: wrong refusal: $(<"${CU}/${name}.log")"
+  fi
+}
+if ceraui_case reviewed arm64 sha ceralive-device reviewed.deb; then
+  ok 'the reviewed CeraUI package is accepted on a released version pin'
+else
+  bad "reviewed CeraUI package rejected: $(<"${CU}/reviewed.log")"
+fi
+ceraui_reject other-bytes 'has sha256' arm64 sha ceralive-device other-bytes.deb
+ceraui_reject other-version 'is not the reviewed ceralive-device_1.1-train_arm64.deb' arm64 sha ceralive-device other-version.deb
+ceraui_reject released-version 'is not the reviewed ceralive-device_1.1-train_arm64.deb' arm64 sha ceralive-device released.deb
+ceraui_reject not-supplied 'would replace the reviewed local file ceralive-device_1.1-train_arm64.deb' arm64 sha ceralive-device
+ceraui_reject no-row 'no single reviewed sha256' arm64 sha-none ceralive-device reviewed.deb
+ceraui_reject no-row-not-supplied 'has no row for ceralive-device (arm64), which must have one' arm64 sha-none ceralive-device
+ceraui_reject no-manifest 'no single reviewed sha256' arm64 absent ceralive-device reviewed.deb
+ceraui_reject no-manifest-not-supplied 'no single reviewed sha256' arm64 absent ceralive-device
+for broken in duplicate two-versions malformed; do
+  ceraui_reject "${broken}-row" 'no single reviewed sha256' arm64 "sha-${broken}" ceralive-device reviewed.deb
+done
+# The environment cannot switch the requirement off.
+CU_ENV=(FIRST_PARTY_LOCAL_SHA256_REQUIRED=)
+ceraui_reject no-row-cleared-requirement 'has no row for ceralive-device (arm64), which must have one' arm64 sha-none ceralive-device
+# A row in the Debian rebuild manifest must not stand in for the CeraUI row, with or without one.
+printf 'ceralive-device 1.0 arm64 %s\n' "$(sha256sum "${CU}/released.deb" | cut -d' ' -f1)" >"${CU}/debian-row"
+CU_ENV=(DEBIAN_REBUILD_DEBS_FILE="${CU}/debian-row")
+ceraui_reject debian-row 'lists the first-party package ceralive-device' arm64 sha ceralive-device released.deb
+ceraui_reject debian-row-only 'lists the first-party package ceralive-device' arm64 sha-none ceralive-device released.deb
+ceraui_reject debian-row-not-supplied 'lists the first-party package ceralive-device' arm64 sha ceralive-device
+CU_ENV=()
+# The rule is not a list of two packages: any other first-party override needs its row too.
+ceraui_reject unlisted-package 'no single reviewed sha256' arm64 sha srtla unlisted.deb
+# amd64 has no reviewed CeraUI and keeps the release: the fetch goes on to the transport.
+if ! ceraui_case amd64-release amd64 sha ceralive-device && [[ -e "${CALLS}" ]]; then
+  ok 'amd64 without a row still asks the transport for the released CeraUI'
+else
+  bad "amd64 release fetch was stopped: $(<"${CU}/amd64-release.log")"
+fi
+
 # Reviewed Debian rebuilds (manifests/debian-rebuild-debs.txt): Debian package names the
 # override accepts only at the listed version and bytes, and requires for that architecture.
 DR="${WORK}/debian-rebuild"
@@ -444,6 +541,7 @@ make_deb wpasupplicant 2:1.0-1 arm64 "${DR}/src/wpa-stock.deb"
 make_deb ceralive-device 99.2 arm64 "${DR}/src/device.deb"
 make_deb network-manager 1.0-1+r.1 amd64 "${DR}/src/nm-amd64.deb"
 make_deb ceralive-device 99.2 amd64 "${DR}/src/device-amd64.deb"
+list_reviewed "${FIRST_PARTY_LOCAL_SHA256_FILE}" "${DR}/src/device.deb" "${DR}/src/device-amd64.deb"
 # Same identity, other bytes.
 rm -rf "${WORK}/package" && mkdir -p "${WORK}/package/DEBIAN" "${WORK}/package/usr/share/ceralive"
 printf 'Package: network-manager\nVersion: 1.0-1+r.1\nArchitecture: arm64\nMaintainer: Fixture <test@example.com>\nDescription: Local test package\n' \

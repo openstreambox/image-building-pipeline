@@ -58,6 +58,29 @@ Version comparison uses Debian's numeric comparator after removing an optional
 `+ceralive.10` is **newer** than `+ceralive.9`; that suffix is never discarded
 as SemVer build metadata. Unknown version schemes fail closed.
 
+## Reviewed local packages
+
+`manifests/first-party-local-sha256.txt` is the only place that pins the sha256 of
+a first-party package supplied with `--first-party-local-debs`. Receipts in this
+document describe a build; the fetch reads the manifest. The Debian rebuilds and
+`moblink-lend` follow the same rules from `manifests/debian-rebuild-debs.txt`.
+
+- A supplied package must match its one row in version, architecture and sha256.
+  Without a row it is refused, also when its version pin is a published release.
+- A package with a row is never downloaded. If its file is not supplied, the
+  first-party fetch stops before its own transport instead of taking the released
+  version.
+- A `+osbN` or `.osbN` version pin must have a row, and so must arm64
+  `ceralive-device` (`FIRST_PARTY_LOCAL_SHA256_REQUIRED` in `lib/fetch-debs.sh`).
+  CeraUI's version pin stays at CeraLive's release, so its row alone names the
+  build the image carries.
+- A missing manifest, a malformed row or a second row for a package is refused,
+  and so is a first-party package listed in `debian-rebuild-debs.txt`.
+
+To change the CeraUI build, replace its row in the same commit that records the
+new source. For an unreviewed local build, point `FIRST_PARTY_LOCAL_SHA256_FILE`
+at a copy of the manifest with that package's row changed.
+
 ## Release evidence and network policy
 
 PR CI deliberately uses a **committed catalog**, not a live GitHub request (release
@@ -868,7 +891,9 @@ an AcT of 11 that the one-digit patterns don't match, so the modem stays at
   malformed digest refuses it. A different version (for example the released
   `ceralive.3` or the earlier `+osb1`) or different bytes is refused. Without
   the override the fetch fails before any download: a `+osbN` pin is never
-  requested from apt or curl.
+  requested from apt or curl. Since 2026-12-20 the same check covers every
+  first-party package a build supplies locally, whatever its version pin
+  ([rules](#reviewed-local-packages)).
   The build's `first-party-local-override.json` and lock record the sha256:
 
 | Package (arm64) | sha256 |

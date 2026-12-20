@@ -33,6 +33,10 @@ grep -Ev '[+.]osb[1-9][0-9]*$' "${PIPELINE_DIR}/manifests/first-party-deb-versio
 export FIRST_PARTY_DEB_VERSIONS_FILE="${RUN_DIR}/first-party-deb-versions.txt"
 # Likewise it opts out of the reviewed Debian rebuilds, which have the same source.
 export DEBIAN_REBUILD_REQUIRED="" DEBIAN_REBUILD_DEBS_FILE=/dev/null
+# And of the reviewed local files, so the released CeraUI may come through the transport here;
+# each fetch below also clears FIRST_PARTY_LOCAL_SHA256_REQUIRED after sourcing the script.
+export FIRST_PARTY_LOCAL_SHA256_FILE="${RUN_DIR}/first-party-local-sha256.txt"
+: >"${FIRST_PARTY_LOCAL_SHA256_FILE}"
 
 cat >"${FAKE_BIN}/apt-get" <<'SH'
 #!/usr/bin/env bash
@@ -195,7 +199,7 @@ run_fetch_first_party() {
 		CERALIVE_DEBCACHE_DIR="${cache_dir}" \
 		CERALIVE_REMOTE_CACHE=0 \
 		"$@" \
-		bash -c 'source "$1"; fetch_first_party "$2"' bash "${FETCH_DEBS}" "${dest}"
+		bash -c 'source "$1"; FIRST_PARTY_LOCAL_SHA256_REQUIRED=""; fetch_first_party "$2"' bash "${FETCH_DEBS}" "${dest}"
 	}
 
 prepare_fake_curl_repo() {
@@ -261,7 +265,7 @@ run_fetch_first_party_curl() {
 		CERALIVE_DEBCACHE_DIR="${cache_dir}" \
 		CERALIVE_REMOTE_CACHE=0 \
 		"$@" \
-		bash -c 'source "$1"; fetch_first_party "$2"' bash "${FETCH_DEBS}" "${dest}"
+		bash -c 'source "$1"; FIRST_PARTY_LOCAL_SHA256_REQUIRED=""; fetch_first_party "$2"' bash "${FETCH_DEBS}" "${dest}"
 }
 
 expect_success() {

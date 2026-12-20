@@ -620,9 +620,9 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   [ "$(awk -F= '$1=="libmm-glib0[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb4" ]
   # The other downstream pins are the arm64 srtla sender and the arm64 engine (own tests below).
   [ "$(grep -c 'osb[1-9]' "$pins")" -eq 4 ]
-  # Each downstream pin has exactly one reviewed sha256 row, and the manifest lists nothing else.
+  # Each downstream pin has exactly one reviewed sha256 row; the only other row is CeraUI's (below).
   local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt" row
-  [ "$(awk '$1 !~ /^#/ && NF' "$shas" | wc -l)" -eq 4 ]
+  [ "$(awk '$1 !~ /^#/ && NF' "$shas" | wc -l)" -eq 5 ]
   for row in modemmanager libmm-glib0; do
     [ "$(awk -v f="${row}_1.24.2-2~ceralive.3+osb4_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
   done
@@ -631,6 +631,19 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
     case "$pkg" in modemmanager|libmm-glib0) continue ;; esac
     ! grep -q "^${pkg}\[" "$pins" || { echo "unexpected arch row for $pkg"; false; }
   done
+}
+
+@test "CeraUI: the arm64 package has one reviewed sha256 row and the fetch requires it" {
+  local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt"
+  # Its version pin stays a CeraLive release, so nothing but this row holds the image to one build.
+  [ "$(awk '$1 ~ /^[0-9a-f]{64}$/ && NF == 2 && $2 ~ /^ceralive-device_[^_]+_arm64\.deb$/' "$shas" | wc -l)" -eq 1 ]
+  [ "$(grep -c 'ceralive-device_' "$shas")" -eq 1 ]
+  run env -u FIRST_PARTY_LOCAL_SHA256_FILE FIRST_PARTY_LOCAL_SHA256_REQUIRED= ARCH=arm64 \
+    bash -c 'source "$1" >/dev/null; printf "%s\n" "$FIRST_PARTY_LOCAL_SHA256_REQUIRED"; first_party_reviewed_local ceralive-device' \
+    _ "$PIPELINE_DIR/lib/fetch-debs.sh"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "arm64:ceralive-device" ]
+  [[ "${lines[1]}" == *$'\tceralive-device_'*_arm64.deb ]]
 }
 
 @test "srtla: arm64 sender is the downstream osb5 build on 4.3.0, amd64 keeps 4.3.0" {
