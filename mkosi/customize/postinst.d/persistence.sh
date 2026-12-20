@@ -829,10 +829,13 @@ raucd_operation() {
 # The rauc client can end before raucd does (killed, or its D-Bus connection
 # lost), and raucd goes on writing the slot. Hold everything for as long as
 # raucd reports an install, so a stream cannot start beside it and no second
-# update can take the lock. Errors are asked again; a raucd that stays
-# unaskable fails the wait.
+# update can take the lock. Errors are asked again. A raucd that stays
+# unaskable ends the wait only when no install can run: the client exited 0
+# (it saw raucd complete the install) or rauc.service is not running. While
+# rauc.service runs or its state is unreadable, everything stays held; only
+# SIGKILL ends that.
 wait_for_raucd() {
-    local polls=0 errors=0 limit="${CERALIVE_UPDATE_RAUCD_ERRORS:-60}"
+    local client_rc=$1 polls=0 errors=0 limit="${CERALIVE_UPDATE_RAUCD_ERRORS:-60}" state
     while :; do
         if raucd_operation; then
             errors=0
@@ -840,8 +843,15 @@ wait_for_raucd() {
             (( polls++ % 60 )) ||
                 echo "ceralive-update: the rauc client ended; waiting for raucd to finish ($RAUCD_OP)" >&2 || :
         elif (( ++errors >= limit )); then
-            echo "ceralive-update: warning: cannot ask raucd whether an install still runs" >&2 || :
-            return 1
+            errors=0
+            (( client_rc )) || return 0
+            state="$(systemctl show -P ActiveState rauc.service 2>/dev/null)" || state=""
+            case "$state" in
+                inactive|failed)
+                    echo "ceralive-update: cannot ask raucd, but rauc.service is $state, so no install runs" >&2 || :
+                    return 0 ;;
+            esac
+            echo "ceralive-update: warning: cannot ask raucd whether an install still runs; rauc.service is ${state:-unreadable}, waiting" >&2 || :
         fi
         setsid --wait sleep "${CERALIVE_UPDATE_RAUCD_POLL_S:-1}" || :
     done
@@ -854,23 +864,18 @@ rc=0
 # script's terminal: those reach only this script, which holds them. It
 # inherits the update lock's descriptor, so the lock stands while it runs.
 setsid --wait rauc install "$BUNDLE_URL" || rc=$?
-# A client that exited 0 saw raucd complete the install. Any other end with
-# raucd unaskable leaves the install's end unknown: cerastream stays stopped
-# for the operator.
-raucd_known=1
-wait_for_raucd || (( rc == 0 )) || raucd_known=0
+wait_for_raucd "$rc"
 # Force the staged slot to re-prove streaming health after activation before it is
 # confirmed: /data is shared across A/B, so the new slot must NOT inherit this
 # slot's mark-good marker (task 29). The boot healthcheck re-creates it on success.
 # A client killed by a signal says nothing of the install, which may have
 # completed: drop the marker then too (it only costs a re-proof).
-if (( rc == 0 || rc > 128 )); then rm -f "$DATA/ceralive/.slot-marked-good"; fi
-INSTALLING=0
-if (( ! raucd_known )); then
-    STOPPED_CERASTREAM=0
-    echo "ceralive-update: leaving cerastream.service stopped; start it once 'rauc status' shows no install running" >&2 || :
-    exit 1
+# raucd is idle by now, so a failure here may start the encoder again.
+if (( rc == 0 || rc > 128 )); then
+    rm -f "$DATA/ceralive/.slot-marked-good" ||
+        die "could not remove $DATA/ceralive/.slot-marked-good; the installed slot would skip its health re-proof"
 fi
+INSTALLING=0
 if (( PENDING_SIGNAL )); then
     if (( rc == 0 )); then
         echo "ceralive-update: interrupted; the install to the inactive slot completed" >&2 || :

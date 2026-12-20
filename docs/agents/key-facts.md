@@ -4458,9 +4458,14 @@ whose reader exits cannot kill the script past its cleanup. If the client
 dies anyway, the script polls raucd (`busctl call`, 1 s) for as long as it
 reports an install; the polls run in their own sessions too, and a failed or
 interrupted poll is asked again. If raucd stays unaskable (60 failures in a
-row) after a client that did not exit 0, the script exits 1 and leaves
-`cerastream.service` stopped for the operator. Only SIGKILL ends the wait
-early, and it also leaves the encoder stopped. The installed slot is
+row) after a client that did not exit 0, the script reads
+`rauc.service`'s ActiveState: while it is active (or unreadable) the flag,
+the lock and the stopped encoder stay and the wait goes on; once the unit is
+inactive or failed no install can run, so the script ends normally. After a
+client that exited 0 the install is known to be over. The mark-good marker is
+dropped before the encoder may start again; if it cannot be removed the
+script fails and says so, since the slot would skip its health re-proof.
+Only SIGKILL ends the wait early, and it leaves the encoder stopped. The installed slot is
 never activated here, so the encoder runs beside it until the idle-shutdown
 activation. Proof: `run-tests` section 16.
 

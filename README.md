@@ -1416,7 +1416,8 @@ writer. The manual entrypoint accepts an absolute local bundle path or an HTTPS
 raucd reports idle. The rauc client runs in its own session, so Ctrl-C or a dropped
 ssh session interrupts only the script, which waits for raucd to finish before it exits;
 a closed output pipe ends neither. If raucd cannot be asked after a client that did not
-succeed, the script leaves `cerastream.service` stopped and says so. A remote
+succeed, the script keeps the lock and the stopped encoder while `rauc.service` is active,
+and lets go once the unit is down. A remote
 **plain** bundle is still rejected by RAUC streaming. Both new OS and cert-rotation
 bundles are verity; historical plain bundles remain permitted locally during the
 transition (no `bundle-formats=-plain` exclusion yet). Installation stages an inactive slot;
