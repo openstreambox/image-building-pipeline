@@ -912,7 +912,7 @@ BSP_SHA_B="2222222222222222222222222222222222222222222222222222222222222222"
 # script to stdout. The dynamic header (shebang/set/CONF/DATA — first heredoc)
 # is reproduced with the test paths; the literal guard body (the second,
 # '<<'EOF'' append heredoc: die(), the rauc/mount prechecks, and the
-# OTA-during-stream loop) is extracted verbatim from postinst-lib.sh so the
+# live-stream gate) is extracted verbatim from postinst-lib.sh so the
 # guard under test is the one that ships, not a copy. The `>>` append redirect
 # uniquely marks the literal heredoc (the first uses a single `>`).
 render_ceralive_update() {
@@ -921,51 +921,100 @@ render_ceralive_update() {
   awk '/>>\/usr\/local\/bin\/ceralive-update/{f=1;next} f&&/^EOF$/{exit} f{print}' "$POSTINST_LIB"
 }
 
-# ota_stub_bin — build a PATH dir of command stubs and echo its path:
-#   systemctl is-active --quiet <svc> → exit 0 iff <svc> ∈ $ACTIVE_SVCS (else 3,
-#       mirroring `inactive` for a stopped OR not-installed unit)
-#   rauc / mountpoint → success no-ops, so the stream guard (not a precheck)
-#       decides the outcome.
+# ota_stub_bin — build a PATH dir of command stubs and echo its path. Every
+# call is appended to $OTA_LOG. Unit states live in $OTA_UNITS/<unit> (a
+# missing file reads as inactive, as systemd reports a stopped or absent unit):
+#   systemctl show -P ActiveState <unit> → that state; exit 1 when the unit is
+#       listed in $OTA_SHOW_FAIL
+#   systemctl stop|start <unit> → set inactive|active, exit $OTA_STOP_RC or
+#       $OTA_START_RC; stop then runs $OTA_STOP_HOOK (a stream racing the stop)
+#   rauc install → exit $OTA_RAUC_RC; with $OTA_RAUC_SIGNAL it signals the
+#       updater and dies of the same signal, as a terminal's Ctrl-C does
+#   mountpoint → success
 ota_stub_bin() {
   local bin="$BATS_TEST_TMPDIR/otabin"
   mkdir -p "$bin"
   cat > "$bin/systemctl" <<'SH'
 #!/bin/bash
-if [ "${1:-}" = "is-active" ]; then
-  shift; [ "${1:-}" = "--quiet" ] && shift
-  svc="${1:-}"
-  for a in ${ACTIVE_SVCS:-}; do [ "$a" = "$svc" ] && exit 0; done
-  exit 3
-fi
-exit 0
+echo "systemctl $*" >>"$OTA_LOG"
+case "${1:-}" in
+  show)
+    [ "${2:-}" = -P ] && [ "${3:-}" = ActiveState ] || exit 2
+    for f in ${OTA_SHOW_FAIL:-}; do [ "$f" = "$4" ] && exit 1; done
+    # OTA_SHOW_HOOK runs on each query of OTA_SHOW_HOOK_UNIT (cerastream.service).
+    [ "$4" != "${OTA_SHOW_HOOK_UNIT:-cerastream.service}" ] || [ -z "${OTA_SHOW_HOOK:-}" ] ||
+      eval "$OTA_SHOW_HOOK"
+    cat "$OTA_UNITS/$4" 2>/dev/null || echo inactive ;;
+  stop)
+    echo inactive >"$OTA_UNITS/$2"
+    [ -z "${OTA_STOP_HOOK:-}" ] || eval "$OTA_STOP_HOOK"
+    exit "${OTA_STOP_RC:-0}" ;;
+  start)
+    [ "${OTA_START_RC:-0}" -ne 0 ] || echo active >"$OTA_UNITS/$2"
+    exit "${OTA_START_RC:-0}" ;;
+  *) exit 2 ;;
+esac
 SH
-  printf '#!/bin/bash\nexit 0\n' > "$bin/rauc"
+  cat > "$bin/rauc" <<'SH'
+#!/bin/bash
+echo "rauc $*" >>"$OTA_LOG"
+[ ! -e "$CERALIVE_MANUAL_UPDATE_FLAG" ] || echo "manual-update flag set" >>"$OTA_LOG"
+if [ -n "${OTA_RAUC_SIGNAL:-}" ]; then
+  kill -s "$OTA_RAUC_SIGNAL" "$PPID"
+  # OTA_RAUC_SIGNAL_UPDATER_ONLY: the client survives and exits OTA_RAUC_RC.
+  if [ -z "${OTA_RAUC_SIGNAL_UPDATER_ONLY:-}" ]; then
+    trap - "$OTA_RAUC_SIGNAL"; kill -s "$OTA_RAUC_SIGNAL" $$
+  fi
+fi
+exit "${OTA_RAUC_RC:-0}"
+SH
   printf '#!/bin/bash\nexit 0\n' > "$bin/mountpoint"
   chmod +x "$bin/systemctl" "$bin/rauc" "$bin/mountpoint"
   printf '%s\n' "$bin"
 }
 
-# run_ota_guard <active-svcs> — render the guard against a provisioned CONF
-# (BUNDLE_URL set) + mounted DATA, then run it with ACTIVE_SVCS as the only
-# "active" units. Populates bats $status/$output.
+# ota_unit <unit> <ActiveState> — set a unit's state for the next run.
+ota_unit() {
+  mkdir -p "$BATS_TEST_TMPDIR/units"
+  printf '%s\n' "$2" >"$BATS_TEST_TMPDIR/units/$1"
+}
+
+# ota_unit_state <unit> — a unit's state after the run.
+ota_unit_state() {
+  cat "$BATS_TEST_TMPDIR/units/$1" 2>/dev/null || echo inactive
+}
+
+# ota_proc <pid> <comm> — add a process to the fake /proc.
+ota_proc() {
+  mkdir -p "$BATS_TEST_TMPDIR/proc/$1"
+  printf '%s\n' "$2" >"$BATS_TEST_TMPDIR/proc/$1/comm"
+}
+
+# run_ota_guard [VAR=value...] — render the shipped updater against a
+# provisioned CONF (BUNDLE_URL set) and mounted DATA, then run it with the
+# stubs, a fake /proc ($BATS_TEST_TMPDIR/proc), the stream marker at
+# $OTA_MARKER (absent unless a test creates it), the manual-update flag in
+# the same directory and the given extra
+# environment. Populates bats $status/$output; the calls are in $OTA_LOG.
 run_ota_guard() {
-  local active="$1"
   local data="$BATS_TEST_TMPDIR/data"
   local conf="$data/ceralive/update.conf"
-  mkdir -p "$data/ceralive"
+  mkdir -p "$data/ceralive" "$BATS_TEST_TMPDIR/units" "$BATS_TEST_TMPDIR/proc"
   printf 'BUNDLE_URL=https://apt.ceralive.tv/stable/x.raucb\nCHANNEL=stable\n' > "$conf"
   local script="$BATS_TEST_TMPDIR/ceralive-update.rendered"
   render_ceralive_update "$conf" "$data" > "$script"
   chmod +x "$script"
   local bin; bin="$(ota_stub_bin)"
-  run env ACTIVE_SVCS="$active" CERALIVE_UPDATE_LOCK_PATH="$BATS_TEST_TMPDIR/manual-update.lock" PATH="$bin:$PATH" bash "$script"
+  OTA_LOG="$BATS_TEST_TMPDIR/ota.log"
+  OTA_MARKER="${OTA_MARKER:-$BATS_TEST_TMPDIR/run/ceralive/streaming}"
+  : >"$OTA_LOG"
+  run env OTA_LOG="$OTA_LOG" OTA_UNITS="$BATS_TEST_TMPDIR/units" \
+    CERALIVE_STREAMING_MARKER="$OTA_MARKER" \
+    CERALIVE_UPDATE_PROC="$BATS_TEST_TMPDIR/proc" \
+    CERALIVE_UPDATE_LOCK_PATH="$BATS_TEST_TMPDIR/manual-update.lock" \
+    CERALIVE_MANUAL_UPDATE_FLAG="$BATS_TEST_TMPDIR/run/ceralive/manual-update" \
+    PATH="$bin:$PATH" "$@" bash "$script"
 }
-
-
-
-
-
-
 
 # wwan_stage_required <root> [kver] — stage a module tree carrying all NINE
 # REQUIRED WWAN modules with a deliberate MIX of forms: qmi_wwan/cdc_mbim/

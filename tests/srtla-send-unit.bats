@@ -134,7 +134,7 @@ launch() { python3 "$LAUNCH"; }
 @test "unit: the legacy OTA guard checks a unit of exactly this name" {
   local name
   name="$(basename "$UNIT")"
-  run bash -c 'grep -E "^for svc in .*\\bsrtla-send\\.service\\b" "$1"' _ \
+  run bash -c 'grep -E "^ *for svc in .*\\bsrtla-send\\.service\\b" "$1"' _ \
     "$ROOT/mkosi/customize/postinst.d/persistence.sh"
   [ "$status" -eq 0 ]
   [ "$name" = srtla-send.service ]

@@ -1471,19 +1471,23 @@ installation do not establish a newly built, fully qualified production image.
 ### OTA-During-Stream Guard
 
 `/usr/local/bin/ceralive-update` — the manual path above — refuses to install a
-bundle while the device is actively streaming. The guard is real and correct; it
-simply belongs to that path, and applies whenever the script is run. It checks all
-three live-media units with `systemctl is-active` and aborts if any is running:
+bundle while a stream is live. It belongs to that path and applies whenever the
+script is run. The encoder service being active does not count as a stream:
+`cerastream.service` runs all the time and idles between streams. A stream is
+live when any of these hold:
 
-- `cerastream.service` — the encoder
-- `srtla.service` — the bonding **receiver** role
-- `srtla-send.service` — the bonding **sender** role
+- CeraUI's stream marker `/run/ceralive/streaming` exists, the same file the
+  slot activation hook checks (a stream or client carrying)
+- a process named `srtla_send` runs
+- `srtla.service` (bonding **receiver**) or `srtla-send.service` (bonding
+  **sender**) is in any state but `inactive` or `failed`
 
-A stopped or not-installed unit reads `inactive`, so the guard is a no-op on a
-device that isn't streaming. The sender unit (`srtla-send.service`) is the one
-that actually carries the uplink on a bonding sender device, so it is now part
-of the guard alongside the encoder and receiver. Proof: `run-tests`
-section 16.
+If any of that cannot be read, the update is refused. On an idle device the
+script stops `cerastream.service` for the install, so no stream can start
+during it, and starts it again afterwards whether the install succeeded,
+failed or was interrupted. While it runs it holds
+`/run/ceralive/manual-update` (set before its last check, removed on exit)
+for a stream launch to refuse on. Proof: `run-tests` section 16.
 
 ## Offline-First Boot Readiness
 
