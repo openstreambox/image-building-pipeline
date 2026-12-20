@@ -94,6 +94,7 @@ sed '/^if \[\[ "${1:-}" == --partlabel-guard \]\]; then/,$d' mkosi/runtime/ceral
   # mark_good waits for a stable ceralive.service before it reads data readiness.
   # Grant that wait for this boot, so the readiness refusal is what is exercised.
   set_confirm_deadline() { return 0; }
+  # shellcheck disable=SC2034  # read by mark_good in the sourced healthcheck
   wait_confirmable() { SVC_INVOCATION=data-readiness-test; }
   BOOT_ID=data-readiness-test-boot
   ASSESSMENT="$work/health-assessment"
