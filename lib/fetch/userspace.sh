@@ -30,7 +30,12 @@ LIBV4L0_T64_LIBRARY="/usr/lib/aarch64-linux-gnu/libv4l2.so.0.0.0"
 # `cp` in the pinned postinst dereferences it to libv4l-0t64's real library; this
 # package never owns either library path. The version sorts above 1.30.1-1 so it
 # is not caught by libv4l-0t64's `Breaks: libv4l-0 (<< 1.30.1-1)` relation.
-build_libv4l0_compat_deb() (
+#
+# The work dir sits under <debs-dir> so the final publish stays an atomic
+# rename. It is removed here on success and registered in FETCH_CLEANUP_DIRS so
+# the fetch EXIT/signal trap (fetch/retry.sh) reaps it on any failure path; this
+# function sets no trap of its own.
+build_libv4l0_compat_deb() {
   local debs="$1"
   [[ "${ARCH}" == "arm64" ]] \
     || die "libv4l-0 compatibility package is arm64-only (got ARCH=${ARCH})"
@@ -45,7 +50,7 @@ build_libv4l0_compat_deb() (
 
   local work out tmp
   work="$(mktemp -d "${debs}/.libv4l-0-compat.XXXXXX")"
-  trap 'rm -rf "${work}" "${tmp:-}"' EXIT
+  FETCH_CLEANUP_DIRS+=("${work}")
   out="${debs}/libv4l-0_${LIBV4L0_COMPAT_VERSION}_arm64.deb"
   tmp="${work}/libv4l-0.deb"
 
@@ -79,11 +84,12 @@ EOF
   local generated_sha
   generated_sha="$(sha256sum "${tmp}" | cut -d' ' -f1)"
   mv -f "${tmp}" "${out}"
+  rm -rf -- "${work}"
   install -d -m 0755 "${debs%/debs}/packages-lock"
   printf '{"name":"libv4l-0","version":"%s","arch":"arm64","origin":"generated-locally","sha256":"%s"}\n' \
     "${LIBV4L0_COMPAT_VERSION}" "${generated_sha}" >"${debs%/debs}/packages-lock/generated.jsonl"
   log_success "RK3588 userspace: built libv4l-0 compatibility package -> ${out}"
-)
+}
 
 # rk3588_userspace_pkg_names — echo every pinned userspace package NAME (col 1)
 # from the pin file. Empty (success) when the file is absent — a family that

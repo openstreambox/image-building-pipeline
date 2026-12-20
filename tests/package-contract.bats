@@ -816,6 +816,47 @@ PY
   run ! grep -Fq 'tmp="${out}.tmp"' "$REPO_ROOT/lib/fetch/userspace.sh"
 }
 
+@test "RK3588 multimedia config: libv4l-0 compat build leaves no work dir and owns no trap" {
+  local base="$BATS_TEST_TMPDIR/libv4l-cleanup"
+  local debs="$base/ok/debs" faildebs="$base/fail/debs" marker="$base/scratch-path"
+  mkdir -p "$debs" "$faildebs" "$base/tmp"
+
+  # Success: the deb is published, the work dir is gone, the fetch EXIT trap is untouched.
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    before="$(trap -p EXIT)"
+    build_libv4l0_compat_deb "$2"
+    [[ -n "$before" && "$(trap -p EXIT)" == "$before" ]] || { echo "EXIT trap changed"; exit 3; }
+    shopt -s nullglob; left=("$2"/.libv4l-0-compat.*)
+    (( ${#left[@]} == 0 )) || { echo "work dir left until exit"; exit 4; }
+    echo "built"
+  ' bash "$FETCH_DEBS" "$debs"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *built* ]]
+  [ -f "$debs/libv4l-0_1.30.1-1+ceralive1_arm64.deb" ]
+  [ -z "$(find "$debs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
+
+  # Failure after the work dir exists: die() exits, and the fetch trap reaps the
+  # work dir together with the shared scratch dir.
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    fetch_scratch_init
+    printf "%s\n" "$FETCH_TMPDIR" >"$3"
+    assert_deb_identity() { return 1; }
+    build_libv4l0_compat_deb "$2"
+    echo "unreachable"
+  ' bash "$FETCH_DEBS" "$faildebs" "$marker"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"invalid Debian control identity"* ]]
+  [[ "$output" != *unreachable* ]]
+  [ -z "$(find "$faildebs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
+  [ ! -e "$faildebs/libv4l-0_1.30.1-1+ceralive1_arm64.deb" ]
+  [ -s "$marker" ]
+  [ ! -e "$(cat "$marker")" ]
+
+  run ! grep -Eq '^[[:space:]]*trap[[:space:]]' "$REPO_ROOT/lib/fetch/userspace.sh"
+}
+
 @test "RK3588 multimedia config: libv4l-0 compat is staged and named first in the platform transaction" {
   local userspace="$REPO_ROOT/lib/fetch/userspace.sh"
   local partition="$REPO_ROOT/lib/stages/partition.sh"

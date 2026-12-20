@@ -44,6 +44,10 @@ run_or_plan() {
 # filesystem with their final name so the publish step stays an atomic rename.
 # ---------------------------------------------------------------------------
 FETCH_TMPDIR=""
+# Trap-managed dirs that cannot live in FETCH_TMPDIR because they must share a
+# filesystem with a staged artifact (append with FETCH_CLEANUP_DIRS+=(dir)).
+# Registering them here keeps this file the only owner of the EXIT trap.
+FETCH_CLEANUP_DIRS=()
 
 # fetch_scratch_init — idempotently create the scratch dir and publish its path
 # in FETCH_TMPDIR. It deliberately PRINTS NOTHING: a getter would invite
@@ -61,6 +65,10 @@ fetch_scratch_cleanup() {
   if [[ -n "${FETCH_TMPDIR}" ]]; then
     rm -rf -- "${FETCH_TMPDIR}"
     FETCH_TMPDIR=""
+  fi
+  if (( ${#FETCH_CLEANUP_DIRS[@]} > 0 )); then
+    rm -rf -- "${FETCH_CLEANUP_DIRS[@]}"
+    FETCH_CLEANUP_DIRS=()
   fi
   return 0
 }
