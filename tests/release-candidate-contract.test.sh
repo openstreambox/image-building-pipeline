@@ -6,6 +6,14 @@ PIPELINE_DIR="$(cd "${HERE}/.." && pwd)"
 VERIFY="${PIPELINE_DIR}/ci/verify-and-flash-candidate.sh"
 TMP="$(mktemp -d)"
 proof4_owned_pgids=()
+# Outer watchdog for each proof-4 verifier run. Each case sets the db and
+# re-enumeration timeouts to 1 s, so a verifier that honours them finishes long
+# before this; a case that ends without the watchdog firing proves the bound is
+# internal. The proof holds while this stays below the verifier's smallest
+# production default: a verifier that ignored the 1 s overrides cannot finish
+# sooner than that default, however idle the host. The `all` run checks that.
+# Room above the 1 s budgets is for verifier startup on a loaded host.
+proof4_watchdog_seconds=8
 proof4_run_id="${CERALIVE_PROOF4_RUN_ID:-proof4-${BASHPID}-${RANDOM}}"
 proof4_group_members() {
   local pgid="$1"
@@ -621,7 +629,7 @@ proof4_run_verifier() {
     return 2
   fi
   (
-    if IFS= read -r -t 4 _ <&"${watchdog_fd}"; then
+    if IFS= read -r -t "${proof4_watchdog_seconds}" _ <&"${watchdog_fd}"; then
       exit 0
     fi
     if ! proof4_assert_owned_group "${proof4_verify_pgid}"; then
@@ -977,6 +985,23 @@ run_proof4_red_contract() {
   return 1
 }
 
+proof4_assert_watchdog_below_defaults() {
+  local name default
+  for name in CERALIVE_RKDEVELOPTOOL_DB_TIMEOUT_SECONDS CERALIVE_LOADER_REENUMERATION_TIMEOUT_SECONDS; do
+    default="$(grep -m1 -oE "\\{${name}:-[0-9]+\\}" "${VERIFY}" || true)"
+    default="${default#*:-}"; default="${default%\}}"
+    if [[ ! "${default}" =~ ^[0-9]+$ ]]; then
+      printf 'FIXTURE_ERROR: no integer production default for %s in %s\n' "${name}" "${VERIFY}" >&2
+      exit 2
+    fi
+    if (( proof4_watchdog_seconds >= default )); then
+      printf 'FIXTURE_ERROR: proof-4 watchdog %ss is not below the %s default %ss\n' \
+        "${proof4_watchdog_seconds}" "${name}" "${default}" >&2
+      exit 2
+    fi
+  done
+}
+
 case "${CERALIVE_PROOF4_CASE:-all}" in
   healthy)
     exit 0
@@ -986,6 +1011,7 @@ case "${CERALIVE_PROOF4_CASE:-all}" in
     exit $?
     ;;
   all)
+    proof4_assert_watchdog_below_defaults
     run_proof4_red_contract
     ;;
   *)
