@@ -31,6 +31,7 @@
 #
 tests/first-party-pin-currency.test.sh	shell	unit	default-shell	Offline release-pin CLI negative controls and workflow invocation coverage
 tests/pin_currency_test.py	tool	unit	invoked-by-suite	Driven by first-party-pin-currency.test.sh
+tests/field-fix-floor.test.sh	shell	unit	default-shell	arm64 ModemManager and srtla pins stay at or above the first rebuild that carries each field fix, with a negative control
 #
 # path	kind	tier	execution	reason
 
