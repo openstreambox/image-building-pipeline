@@ -809,8 +809,9 @@ PY
   [ -L "$link" ]
   [ "$(readlink "$link")" = "/usr/lib/aarch64-linux-gnu/libv4l2.so.0.0.0" ]
 
-  grep -Fq 'work="$(mktemp -d "${debs}/.libv4l-0-compat.XXXXXX")"' \
+  grep -Fq 'work="$(mktemp -u "${debs}/.libv4l-0-compat.XXXXXXXXXX")"' \
     "$REPO_ROOT/lib/fetch/userspace.sh"
+  grep -Fq 'mkdir -m 0700 -- "${work}"' "$REPO_ROOT/lib/fetch/userspace.sh"
   grep -Fq 'tmp="${work}/libv4l-0.deb"' \
     "$REPO_ROOT/lib/fetch/userspace.sh"
   run ! grep -Fq 'tmp="${out}.tmp"' "$REPO_ROOT/lib/fetch/userspace.sh"
@@ -853,6 +854,28 @@ PY
   [ ! -e "$faildebs/libv4l-0_1.30.1-1+ceralive1_arm64.deb" ]
   [ -s "$marker" ]
   [ ! -e "$(cat "$marker")" ]
+
+  # Signal right after the work dir is created, before the call that created it
+  # returns: the dir must already be registered, so the fetch signal trap reaps it.
+  # The wrappers cover both mktemp -d and mkdir so either way of creating it is tested.
+  local sigdebs="$base/signal/debs"
+  mkdir -p "$sigdebs"
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    mktemp() {
+      command mktemp "$@" || return
+      [[ " $* " != *" -d "* ]] || kill -TERM "$$"
+    }
+    mkdir() {
+      command mkdir "$@" || return
+      [[ "$*" != *.libv4l-0-compat.* ]] || kill -TERM "$$"
+    }
+    build_libv4l0_compat_deb "$2"
+    echo "unreachable"
+  ' bash "$FETCH_DEBS" "$sigdebs"
+  [ "$status" -eq 143 ]
+  [[ "$output" != *unreachable* ]]
+  [ -z "$(find "$sigdebs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
 
   run ! grep -Eq '^[[:space:]]*trap[[:space:]]' "$REPO_ROOT/lib/fetch/userspace.sh"
 }
