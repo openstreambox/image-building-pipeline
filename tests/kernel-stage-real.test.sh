@@ -91,6 +91,8 @@ set -e
 run-parts --arg='${release}' --arg='/boot/vmlinuz-${release}' /etc/kernel/postinst.d
 EOF
   chmod +x "${tree}/DEBIAN/postinst"
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${tree}"
   dpkg-deb --build --root-owner-group "${tree}" "${FIXTURE}/${base}-${revision}.deb" >/dev/null
 }
 make_kernel 7.2.0 1 0

@@ -52,6 +52,8 @@ make_deb() {
   done
   printf 'depends=btintel\n' >"${pkg}/lib/modules/${R}/kernel/drivers/bluetooth/btusb.ko"
   printf 'firmware=intel/ibt-11-5.sfi\n' >"${pkg}/lib/modules/${R}/kernel/lib/btintel.ko"
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${pkg}"
   dpkg-deb --build --root-owner-group "${pkg}" "${WORK}/built/${DEB}" >/dev/null || return 1
   printf 'CONFIG_FIXTURE=y\n' >"${WORK}/built/resolved.config"
   printf 'kernel/drivers/bluetooth/btusb.ko\nkernel/lib/btintel.ko\n' >"${WORK}/built/built-modules.txt"
@@ -363,6 +365,8 @@ SH
     eval "${packaging_block}" || exit 1
     sh scripts/package/mkdebian || exit 1
     printf 'Package: kernel\nVersion: 1-fixture\nArchitecture: arm64\nMaintainer: Fixture <fixture@example.invalid>\nDescription: packaging clock regression\n' >package/DEBIAN/control
+    # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+    chmod -R u+rwX,go+rX package
     dpkg-deb --build --root-owner-group package "${clock}.deb" >/dev/null || exit 1
     dpkg-deb -x "${clock}.deb" "unpacked-${clock}" || exit 1
     grep -qxF ' -- Fixture <fixture@example.invalid>  Tue, 14 Nov 2023 22:13:20 +0000' \

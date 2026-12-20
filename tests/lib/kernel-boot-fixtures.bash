@@ -23,6 +23,8 @@ kernel_fixture_deb() {
     head -c 8192 /dev/zero
   } >"${pkg}/usr/lib/linux-image-${release}/rockchip/${DTB}"
   head -c 8192 /dev/zero >"${pkg}/usr/lib/linux-image-${release}/rockchip/other-board.dtb"
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${pkg}"
   dpkg-deb --build --root-owner-group "${pkg}" "${WORK}/kernel.deb" >/dev/null
 }
 

@@ -30,6 +30,8 @@ printf raucfixture >"$stage/rauc-build/rauc_9.9.9-fixture_arm64.deb"
 printf raucservicefixture >"$stage/rauc-build/rauc-service_9.9.9-fixture_all.deb"
 mkdir -p "$work/control/DEBIAN" "$stage/debs"
 printf 'Package: local-example\nVersion: 2.0\nArchitecture: all\nMaintainer: Fixture <fixture@example.invalid>\nDescription: fixture\n' >"$work/control/DEBIAN/control"
+# Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+chmod -R u+rwX,go+rX "$work/control"
 dpkg-deb --root-owner-group --build "$work/control" "$stage/debs/local-example_2.0_all.deb" >/dev/null
 hash_b="$(sha256sum "$stage/debs/local-example_2.0_all.deb" | cut -d' ' -f1)"
 printf 'Package: local-example\nVersion: 2.0\nArchitecture: all\nFilename: pool/local-example_2.0_all.deb\nSHA256: %s\n\n' \
@@ -121,6 +123,8 @@ PY
 # A fetched kernel retains its authenticated APT digest, even when an old
 # source-built artifact with different bytes remains in kernel-build.
 printf 'Package: linux-image-test\nVersion: 1\nArchitecture: arm64\nMaintainer: Fixture <fixture@example.invalid>\nDescription: fetched kernel\n' >"$work/control/DEBIAN/control"
+# Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+chmod -R u+rwX,go+rX "$work/control"
 dpkg-deb --root-owner-group --build "$work/control" "$stage/debs/linux-image-test_1_arm64.deb" >/dev/null
 hash_fetched="$(sha256sum "$stage/debs/linux-image-test_1_arm64.deb" | cut -d' ' -f1)"
 printf 'Package: linux-image-test\nVersion: 1\nArchitecture: arm64\nFilename: pool/linux-image-test_1_arm64.deb\nSHA256: %s\n\n' \

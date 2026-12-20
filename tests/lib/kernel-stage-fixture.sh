@@ -58,6 +58,8 @@ Description: offline kernel-stage fixture
 EOF
   printf 'fixture kernel\n' >"${FIXTURE}/package/boot/vmlinuz-7.2.0-ceralive-rk3588"
   export TEST_DEB="${FIXTURE}/candidate.deb"
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${FIXTURE}/package"
   dpkg-deb --build --root-owner-group "${FIXTURE}/package" "${TEST_DEB}" >/dev/null || return 1
   TEST_SHA="$(sha256sum "${TEST_DEB}" | cut -d' ' -f1)"
   export TEST_SHA

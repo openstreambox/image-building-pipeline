@@ -1110,6 +1110,7 @@ Architecture: all
 Maintainer: Test <test@example.invalid>
 Description: fixture
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/ceralive-modem-support_1.0.0_all.deb" >/dev/null
   local deb="$debs/ceralive-modem-support_1.0.0_all.deb" digest
   digest="$(sha256sum "$deb" | awk '{print $1}')"
@@ -1142,6 +1143,7 @@ Architecture: all
 Maintainer: Test <test@example.invalid>
 Description: fixture (no key material)
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/ceralive-apt-credentials_1.0.0_all.deb" >/dev/null
   local digest
   digest="$(sha256sum "$debs/ceralive-apt-credentials_1.0.0_all.deb" | awk '{print $1}')"
@@ -1169,6 +1171,7 @@ Architecture: arm64
 Maintainer: Test <test@example.invalid>
 Description: fixture
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/cerastream_1.0.0_arm64.deb" >/dev/null
 
   run env ARCH=amd64 bash -c '
@@ -1192,6 +1195,7 @@ Architecture: all
 Maintainer: Test <test@example.invalid>
 Description: fixture
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/unrelated-all-package_1.0.0_all.deb" >/dev/null
 
   run env ARCH=amd64 bash -c '

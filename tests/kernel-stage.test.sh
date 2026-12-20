@@ -246,6 +246,8 @@ for dimension in sha package version attempt corrupt control-package control-ver
       mkdir -p "${WORK}/wrong-arch"
       dpkg-deb -R "${TEST_DEB}" "${WORK}/wrong-arch"
       sed -i 's/Architecture: arm64/Architecture: amd64/' "${WORK}/wrong-arch/DEBIAN/control"
+      # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+      chmod -R u+rwX,go+rX "${WORK}/wrong-arch"
       dpkg-deb --build --root-owner-group "${WORK}/wrong-arch" "${WORK}/wrong-arch.deb" >/dev/null
       STAGE_ARGS[3]="${WORK}/wrong-arch.deb"
       STAGE_ARGS[9]="$(sha256sum "${WORK}/wrong-arch.deb" | cut -d' ' -f1)"

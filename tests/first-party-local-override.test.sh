@@ -20,6 +20,8 @@ make_deb() {
   printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Fixture <test@example.com>\nDescription: Local test package\n' \
     "${pkg}" "${version}" "${arch}" >"${stage}/DEBIAN/control"
   printf 'payload\n' >"${stage}/usr/share/ceralive/fixture"
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${stage}"
   dpkg-deb -b "${stage}" "${dest}" >/dev/null
 }
 
