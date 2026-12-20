@@ -880,10 +880,10 @@ EOF
 # alone would seek over the slot image's zero blocks and leave whatever bytes
 # systemd-repart (or anything before it) put in that range. Dirty p2 right after
 # repart and require it to read back exactly as the slot image the assembler
-# formatted (captured by an mkfs.ext4 pass-through), still sparse.
+# formatted (captured by a tune2fs pass-through), still sparse.
 @test "x86 assembly punches rootfs_a before its sparse write: no stale bytes survive" {
   local cmd
-  for cmd in sgdisk systemd-repart mkfs.ext4 fallocate; do
+  for cmd in sgdisk systemd-repart mkfs.ext4 tune2fs fallocate; do
     command -v "$cmd" >/dev/null 2>&1 || skip "missing $cmd"
   done
   local dir="$BATS_TEST_TMPDIR/x86-slot" shim="$BATS_TEST_TMPDIR/shim-dirty-repart"
@@ -909,13 +909,18 @@ SHIM
   chmod +x "$shim/systemd-repart"
   # Keeps a copy of the slot image the assembler formats, so p2 is compared with
   # exactly what was written rather than with a second, separately formatted build.
-  cat >"$shim/mkfs.ext4" <<SHIM
+  # The slot builder finishes each image with tune2fs -U, rootfs_a first, so the
+  # first -U call holds the finished rootfs_a image (mkfs.ext4 also runs for -V
+  # probes, the data partition and rootfs_b).
+  cat >"$shim/tune2fs" <<SHIM
 #!/bin/sh
-"$(command -v mkfs.ext4)" "\$@" || exit
+"$(command -v tune2fs)" "\$@" || exit
+case " \$* " in *" -U "*) ;; *) exit 0 ;; esac
+[ -e "$dir/slot.img" ] && exit 0
 for img; do :; done
 cp --sparse=always "\$img" "$dir/slot.img"
 SHIM
-  chmod +x "$shim/mkfs.ext4"
+  chmod +x "$shim/tune2fs"
 
   run env TMPDIR="$dir/tmp" PATH="$shim:$PATH" bash "$PIPELINE_DIR/lib/assemble-disk-x86.sh" build \
     --output "$dir/dirty.raw" --no-format --rootfs-tree "$dir/tree"
