@@ -868,7 +868,7 @@ PY
   for arch in amd64 arm64; do
     case "$arch" in
       amd64) expected_engine_version="$release" ;;
-      arm64) expected_engine_version="${release}+osb1" ;;
+      arm64) expected_engine_version="${release}+osb2" ;;
     esac
     engine_version="$(ARCH="$arch" bash -c 'source "$1" >/dev/null; first_party_pinned_version cerastream' _ "$FETCH_DEBS")"
     [ "$engine_version" = "$expected_engine_version" ]
