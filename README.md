@@ -1412,7 +1412,10 @@ capable images its separate OS agent also invokes `rauc install`.
 The pinned RAUC 1.15.2 has a dedicated non-login `ceralive-ota` streaming identity, persistent
 `/data/ceralive/rauc` metadata and `activate-installed=false` in every system.conf
 writer. The manual entrypoint accepts an absolute local bundle path or an HTTPS
-**verity** URL and holds `/run/lock/ceralive-update.lock` through install. A remote
+**verity** URL and holds `/run/lock/ceralive-update.lock` through install, until
+raucd reports idle. The rauc client runs in its own session, so Ctrl-C or a dropped
+ssh session interrupts only the script, which finishes the install before it exits;
+a closed output pipe ends neither. A remote
 **plain** bundle is still rejected by RAUC streaming. Both new OS and cert-rotation
 bundles are verity; historical plain bundles remain permitted locally during the
 transition (no `bundle-formats=-plain` exclusion yet). Installation stages an inactive slot;

@@ -4447,8 +4447,16 @@ script sets `/run/ceralive/manual-update`, checks once more with the marker
 read last, stops `cerastream.service` for the install, checks again (a
 stream that started before the stop took effect is refused), and starts it
 again however the run ends: success, failure, refusal or INT/TERM/HUP. A
-signal that arrives while `rauc install` runs is held until rauc returns, so
-a completed install still drops the mark-good marker. The installed slot is
+signal that arrives while `rauc install` runs is held until raucd reports
+`Installer.Operation` idle, so a completed install still drops the mark-good
+marker and the lock, the flag and the stopped encoder outlast the install.
+The rauc client runs under `setsid`: a terminal's Ctrl-C or hangup reaches
+only the script, never the client (killing the client does not stop raucd,
+and the cleanup used to start the encoder and free the lock about 30 s
+before raucd finished). SIGPIPE is ignored, so `ceralive-update … | grep`
+whose reader exits cannot kill the script past its cleanup. If the client
+dies anyway, the script polls raucd (`busctl call`, 1 s, up to 1800 checks)
+before it cleans up. The installed slot is
 never activated here, so the encoder runs beside it until the idle-shutdown
 activation. Proof: `run-tests` section 16.
 

@@ -929,7 +929,16 @@ render_ceralive_update() {
 #   systemctl stop|start <unit> → set inactive|active, exit $OTA_STOP_RC or
 #       $OTA_START_RC; stop then runs $OTA_STOP_HOOK (a stream racing the stop)
 #   rauc install → exit $OTA_RAUC_RC; with $OTA_RAUC_SIGNAL it signals the
-#       updater and dies of the same signal, as a terminal's Ctrl-C does
+#       updater and dies of the same signal. $OTA_RAUC_SIGNAL_GROUP instead
+#       sends that signal to the updater's whole process group, as a
+#       terminal's Ctrl-C or hangup does, so the client dies only if it is in
+#       that group. $OTA_RAUC_READER_FILE names a file holding the pid that
+#       reads the updater's output: the client stops it and writes a progress
+#       line into the closed pipe, as `ceralive-update … | grep` does when
+#       grep exits or a dropped ssh session closes the pty.
+#   busctl call … Installer Operation → raucd's answer: the next word of
+#       $OTA_RAUCD_OPS ("fail" fails the call), then idle; each call logs
+#       whether the flag, the update lock and the stopped encoder still stand
 #   mountpoint → success
 ota_stub_bin() {
   local bin="$BATS_TEST_TMPDIR/otabin"
@@ -959,6 +968,21 @@ SH
 #!/bin/bash
 echo "rauc $*" >>"$OTA_LOG"
 [ ! -e "$CERALIVE_MANUAL_UPDATE_FLAG" ] || echo "manual-update flag set" >>"$OTA_LOG"
+if [ -n "${OTA_RAUC_SIGNAL_GROUP:-}${OTA_RAUC_READER_FILE:-}" ]; then
+  if [ -n "${OTA_RAUC_SIGNAL_GROUP:-}" ]; then
+    kill -s "$OTA_RAUC_SIGNAL_GROUP" -- "-$(ps -o pgid= -p "$PPID" | tr -d ' ')"
+    echo "rauc client outlived $OTA_RAUC_SIGNAL_GROUP" >>"$OTA_LOG"
+  fi
+  if [ -n "${OTA_RAUC_READER_FILE:-}" ]; then
+    for _ in $(seq 100); do [ -s "$OTA_RAUC_READER_FILE" ] && break; sleep 0.02; done
+    reader="$(cat "$OTA_RAUC_READER_FILE")"
+    kill "$reader" 2>/dev/null || :
+    while [ -e "/proc/$reader" ] &&
+      ! grep -q ') Z ' "/proc/$reader/stat" 2>/dev/null; do sleep 0.02; done
+    echo "rauc: 50% writing slot" 2>/dev/null || echo "rauc progress write failed" >>"$OTA_LOG"
+  fi
+  exit "${OTA_RAUC_RC:-0}"
+fi
 if [ -n "${OTA_RAUC_SIGNAL:-}" ]; then
   kill -s "$OTA_RAUC_SIGNAL" "$PPID"
   # OTA_RAUC_SIGNAL_UPDATER_ONLY: the client survives and exits OTA_RAUC_RC.
@@ -968,8 +992,24 @@ if [ -n "${OTA_RAUC_SIGNAL:-}" ]; then
 fi
 exit "${OTA_RAUC_RC:-0}"
 SH
+  cat > "$bin/busctl" <<'SH'
+#!/bin/bash
+echo "busctl $*" >>"$OTA_LOG"
+[ "$*" = "--system --timeout=5 call de.pengutronix.rauc / org.freedesktop.DBus.Properties Get ss de.pengutronix.rauc.Installer Operation" ] || exit 2
+n="$(cat "$OTA_LOG.raucd" 2>/dev/null || echo 0)"
+echo $((n + 1)) >"$OTA_LOG.raucd"
+read -ra ops <<<"${OTA_RAUCD_OPS:-}"
+op="${ops[$n]:-idle}"
+held=released
+flock -n "$CERALIVE_UPDATE_LOCK_PATH" true || held=held
+flag=absent
+[ ! -e "$CERALIVE_MANUAL_UPDATE_FLAG" ] || flag=set
+echo "poll: raucd $op: flag $flag, lock $held, cerastream $(cat "$OTA_UNITS/cerastream.service" 2>/dev/null || echo inactive)" >>"$OTA_LOG"
+[ "$op" != fail ] || exit 1
+printf 'v s "%s"\n' "$op"
+SH
   printf '#!/bin/bash\nexit 0\n' > "$bin/mountpoint"
-  chmod +x "$bin/systemctl" "$bin/rauc" "$bin/mountpoint"
+  chmod +x "$bin/systemctl" "$bin/rauc" "$bin/busctl" "$bin/mountpoint"
   printf '%s\n' "$bin"
 }
 
@@ -1008,12 +1048,19 @@ run_ota_guard() {
   OTA_LOG="$BATS_TEST_TMPDIR/ota.log"
   OTA_MARKER="${OTA_MARKER:-$BATS_TEST_TMPDIR/run/ceralive/streaming}"
   : >"$OTA_LOG"
+  rm -f "$OTA_LOG.raucd" "$OTA_LOG.reader"
+  # OTA_RUNNER: a bash snippet that runs the updater ("$1") in a session of
+  # its own, so a signal to its process group stands for a terminal's Ctrl-C
+  # or hangup without reaching bats.
+  local -a runner=(bash "$script")
+  [ -z "${OTA_RUNNER:-}" ] || runner=(setsid --wait bash -c "$OTA_RUNNER" ota-runner "$script")
   run env OTA_LOG="$OTA_LOG" OTA_UNITS="$BATS_TEST_TMPDIR/units" \
     CERALIVE_STREAMING_MARKER="$OTA_MARKER" \
     CERALIVE_UPDATE_PROC="$BATS_TEST_TMPDIR/proc" \
     CERALIVE_UPDATE_LOCK_PATH="$BATS_TEST_TMPDIR/manual-update.lock" \
     CERALIVE_MANUAL_UPDATE_FLAG="$BATS_TEST_TMPDIR/run/ceralive/manual-update" \
-    PATH="$bin:$PATH" "$@" bash "$script"
+    CERALIVE_UPDATE_RAUCD_POLL_S=0 \
+    PATH="$bin:$PATH" "$@" "${runner[@]}"
 }
 
 # wwan_stage_required <root> [kver] — stage a module tree carrying all NINE
