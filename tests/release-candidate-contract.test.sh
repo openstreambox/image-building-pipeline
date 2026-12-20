@@ -1366,6 +1366,79 @@ assert_interrupt_cleanup() {
   exit 1
 }
 
+# A lone SIGINT sent to the verifier pid is dropped by bash when it lands just after
+# a forked child is reaped, so the db wait must poll with builtins only (poll_sleep and
+# monotonic_now in the verifier). Under load the cancellation cases below hit that
+# window about once in 150 runs; this check is deterministic: it samples the verifier's
+# direct children for a second of db wait and accepts only the setsid db supervisor.
+# A forked sleep or $(...) in the loop shows up on nearly every sample.
+assert_db_wait_polls_without_forking() {
+  local case_dir="${TMP}/db-wait-forks" verify_pid rk_pid supervisor_pid children_file
+  local children child stat_line end_us samples=0 rc rk_left=0 forked=""
+  mkdir -p "${case_dir}"
+  env "${base_env[@]}" MOCK_FLASH_MODE=db-wait MOCK_RK_IGNORE_TERM=0 \
+    CERALIVE_RKDEVELOPTOOL_TERM_GRACE_SECONDS="${interrupt_term_grace_seconds}" \
+    CERALIVE_RKDEVELOPTOOL_KILL_REAP_GRACE_SECONDS="${interrupt_kill_reap_grace_seconds}" \
+    MOCK_MEDIA="${case_dir}/media.raw" MOCK_SSH_COUNT_FILE="${case_dir}/count" \
+    MOCK_FLASH_LOG="${case_dir}/flash.log" MOCK_DEVICE_STATE_FILE="${case_dir}/state" \
+    MOCK_RK_PID_FILE="${case_dir}/rk.pid" "${VERIFY}" "${common[@]}" \
+    >"${case_dir}/verify.log" 2>&1 &
+  verify_pid=$!
+  for _ in $(seq 1 500); do
+    [[ -s "${case_dir}/rk.pid" ]] && break
+    sleep 0.02
+  done
+  [[ -s "${case_dir}/rk.pid" ]]
+  rk_pid="$(<"${case_dir}/rk.pid")"
+  stat_line="$(<"/proc/${rk_pid}/stat")"
+  read -r _ supervisor_pid _ <<<"${stat_line##*) }"
+  children_file="/proc/${verify_pid}/task/${verify_pid}/children"
+  if [[ ! -r "${children_file}" ]]; then
+    kill -TERM "${verify_pid}" 2>/dev/null || true
+    wait "${verify_pid}" 2>/dev/null || true
+    printf 'FIXTURE_ERROR: %s is unreadable (kernel without CONFIG_PROC_CHILDREN?)\n' "${children_file}" >&2
+    exit 2
+  fi
+  end_us=$(( ${EPOCHREALTIME//[!0-9]/} + 1000000 ))
+  while (( ${EPOCHREALTIME//[!0-9]/} < end_us )); do
+    children="$(<"${children_file}")" || break
+    samples=$((samples + 1))
+    for child in ${children}; do
+      [[ "${child}" == "${supervisor_pid}" ]] && continue
+      forked+=" ${child}:$(cat "/proc/${child}/comm" 2>/dev/null || echo gone)"
+    done
+    [[ -z "${forked}" ]] || break
+  done
+  kill -TERM "${verify_pid}"
+  set +e
+  wait "${verify_pid}"
+  rc=$?
+  set -e
+  if kill -0 "${rk_pid}" 2>/dev/null; then
+    kill -KILL "${rk_pid}" 2>/dev/null || true
+    rk_left=1
+  fi
+  if [[ -n "${forked}" ]]; then
+    printf 'db wait forked while polling (child pid:comm%s, after %s samples); a lone SIGINT can be lost\n' \
+      "${forked}" "${samples}" >&2
+    exit 1
+  fi
+  (( samples >= 50 )) || {
+    printf 'db wait fork check took only %s samples\n' "${samples}" >&2
+    exit 1
+  }
+  [[ "${rc}" == 143 ]] || {
+    printf 'db wait fork check: TERM returned %s, expected 143 (139 means bash crashed)\n' "${rc}" >&2
+    exit 1
+  }
+  (( rk_left == 0 )) || {
+    printf 'db wait fork check left the rkdeveloptool child running\n' >&2
+    exit 1
+  }
+  printf 'db wait polled without forking (%s samples, only supervisor pid %s)\n' "${samples}" "${supervisor_pid}"
+}
+assert_db_wait_polls_without_forking
+
 for signal_case in TERM INT; do
   if [[ "${signal_case}" == TERM ]]; then
     expected_signal_rc=143
