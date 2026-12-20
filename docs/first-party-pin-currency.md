@@ -498,6 +498,26 @@ the network and AKM (CVE-2026-78807).
 | `libnm0_1.52.1-1+ceralive.1_arm64.deb` | `49aa455b378a68d39e627be7a847fdbc17099d13763d01a03152893de4cae4ce` |
 | `wpasupplicant_2.10-24+deb13u2+ceralive.1_arm64.deb` | `16011666873f1212579c155314e7310ff92fd49cfedae6949ffed908c1deb9dc` |
 
+## Image 11 CeraUI train (2026-12-20)
+
+The image 11 candidate carries CeraUI from an integration train, supplied with
+`--first-party-local-debs`. The `ceralive-device` rows in
+`manifests/first-party-deb-versions.txt` stay at CeraLive's 2026.12.0. The fetch
+holds an override to one version and sha256 only when that pinned version has a
+downstream suffix such as `+osbN`, and 2026.12.0 has none. The supplied file is
+therefore recorded, not checked: compare its sha256 in the build's
+`first-party-local-override.json` with the hash below.
+
+- **Source:** commit `0f7854145a91007ab8e5c601438982ade8cf8ae9` in
+  [openstreambox/CeraUI](https://github.com/openstreambox/CeraUI/tree/osb-int-20261220.1),
+  tag `osb-int-20261220.1`, branch `osb/image-11`.
+- **Engine contract:** the package depends on `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. The engine pin below meets both.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261219T171939.0f785414_arm64.deb` | `a69a7b5204ad03a66c882a3103d1ef0342694bb513e776b20fdf34a608124f45` |
+
 ## Downstream engine rebuild 2026.12.0+osb2 (2026-12-19)
 
 On arm64 the image now selects `cerastream` `2026.12.0+osb2`. amd64 keeps
@@ -512,6 +532,10 @@ judged by when it actually reached NULL.
   `SCHEMA_VERSION` is unchanged at `0.32.0`. Between the two commits nothing
   under `.github` or `ci` changed, and `Cargo.lock` only lists `gstreamer-base`
   as one more dependency of the engine crate.
+  It is on branch `osb/release/image-11` of
+  [openstreambox/cerastream](https://github.com/openstreambox/cerastream/tree/osb/release/image-11).
+  The tag `v2026.12.0+osb2` there marks the earlier commit `11086a16`, not the
+  source of this package.
 - **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
   commit time (`1797696151`).
 - **Package check:** the `+osb1` install check, with `cerastream --version`
