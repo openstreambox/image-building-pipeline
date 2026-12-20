@@ -859,6 +859,18 @@ def shutdown_action(runner=run):
     return ('Shutdown', 'powers off or restarts')
 
 
+def let_go_message(busy, stalled):
+    """What the drain says when it lets stalled writers go. An OS install or
+    slot sync marks the other slot bad only right before it writes, and a hung
+    RAUC can't be asked how far it got, so the message names both outcomes."""
+    text = (f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
+            'These writes are stopped now.')
+    if {writer_identity(item) for item in busy} & {'os-install', 'ceralive-slot-sync.service'}:
+        text += (' An OS install or slot sync that had started writing leaves the other slot marked bad, '
+                 'and the next update writes it again; one that had not leaves that slot as it was.')
+    return text
+
+
 def drain(sleep=time.sleep, now=time.monotonic, runner=run):
     """ExecStop of ceralive-write-drain.service: wait for running writes while
     the system is shutting down. Only a state that says the system is up counts
@@ -929,9 +941,7 @@ def drain(sleep=time.sleep, now=time.monotonic, runner=run):
             fresh = {writer_identity(item) for item in again} - progress.seen
             if held is not False and not fresh and all(stall_cuttable(item) for item in again) \
                     and not progress.counters_moved(again):
-                wall(runner, f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
-                     'These writes are stopped now; an interrupted OS install or slot sync leaves the other '
-                     'slot marked bad, and the next update writes it again.')
+                wall(runner, let_go_message(busy, stalled))
                 if holding:
                     os.close(held)
                 return 0
