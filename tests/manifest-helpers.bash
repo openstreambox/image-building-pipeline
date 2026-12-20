@@ -1605,6 +1605,64 @@ fankick_wait_until() {
 
 fankick_state_is() { [ "$(fankick_attr "$1")" = "$2" ]; }
 
+# fankick_start <sysfs> <kick_ms> <cycles> <dir> — start the monitor in the
+# background and return once it has PRIMED, so the next fake-governor write is a
+# transition the monitor watches and never the state it starts from. A guessed
+# `sleep 0.35` before that write lost the race whenever bash start-up on a loaded
+# host took longer: the monitor then primed at the new state and saw no edge.
+# Every cur_state read the monitor makes is also appended to <dir>/reads by a
+# `cat` shim, so a test can wait until the monitor has OBSERVED a value instead
+# of sampling the file against the kick window. Logs go to <dir>/log; the pid is
+# left in fankick_pid for fankick_finish.
+fankick_start() {
+  local sysfs="$1" kick_ms="$2" cycles="$3" dir="$4"
+  mkdir -p "$dir/bin"
+  : >"$dir/reads"
+  cat >"$dir/bin/cat" <<'SH'
+#!/usr/bin/env bash
+real="$(PATH=/usr/bin:/bin command -v cat)"
+if [[ $# -eq 2 && "$1" == -- && "$2" == */cur_state ]]; then
+  value="$("$real" -- "$2")" || exit 1
+  printf '%s\n' "${value//[[:space:]]/}" >>"$FK_READS"
+  printf '%s\n' "$value"
+  exit 0
+fi
+exec "$real" "$@"
+SH
+  chmod +x "$dir/bin/cat"
+  PATH="$dir/bin:$PATH" FK_READS="$dir/reads" \
+    fankick_run "$sysfs" "$kick_ms" "$cycles" >"$dir/log" 2>&1 &
+  fankick_pid=$!
+  fankick_wait_until grep -q 'currently state ' "$dir/log"
+}
+
+# fankick_reads_after <dir> <line> <value> — the monitor read <value> from
+# cur_state after the first <line> reads.
+fankick_reads_after() {
+  tail -n "+$(( $2 + 1 ))" "$1/reads" | grep -qx -- "$3"
+}
+
+# fankick_read_count <dir> — how many cur_state reads the monitor has made so far.
+fankick_read_count() { wc -l <"$1/reads" | tr -d '[:space:]'; }
+
+# fankick_set_observed <dir> <attr> <value> — make a fake-governor write and wait
+# until the monitor has read it back.
+fankick_set_observed() {
+  local dir="$1" attr="$2" value="$3" before
+  before="$(fankick_read_count "$dir")"
+  fankick_set_state "$attr" "$value"
+  fankick_wait_until fankick_reads_after "$dir" "$before" "$value"
+}
+
+# fankick_finish <dir> — wait for the monitor and leave its exit status and log in
+# `status` and `output`, the way `run` does.
+fankick_finish() {
+  local rc=0
+  wait "$fankick_pid" || rc=$?
+  status="$rc"
+  output="$(<"$1/log")"
+}
+
 
 
 

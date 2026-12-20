@@ -2326,28 +2326,21 @@ SH
   # The reference board's max_state is 4; this fixture's is 6. A kick value that
   # is a hand-invented "100%", a hardcoded 4, or anything but this device's own
   # max_state fails here.
-  local sysfs="$BATS_TEST_TMPDIR/fk-edge"
-  local timeline="$BATS_TEST_TMPDIR/fk-edge-timeline"
+  local sysfs="$BATS_TEST_TMPDIR/fk-edge" dir="$BATS_TEST_TMPDIR/fk-edge-run"
+  local attr="$sysfs/cooling_device6/cur_state"
   fankick_fake_thermal "$sysfs" 6 0
 
-  # Governor moves it 0 -> 1 shortly after the monitor primes.
-  ( sleep 0.35; fankick_set_state "$sysfs/cooling_device6/cur_state" 1 ) &
-  # Sample cur_state independently so the kick is observed, not inferred.
-  ( for _ in $(seq 1 24); do
-      fankick_attr "$sysfs/cooling_device6/cur_state" >>"$timeline"
-      printf '\n' >>"$timeline"
-      sleep 0.1
-    done ) &
-  local sampler=$!
-
-  run fankick_run "$sysfs" 800 16
+  # Governor moves it 0 -> 1 once the monitor has primed at 0.
+  fankick_start "$sysfs" 800 30 "$dir"
+  fankick_set_state "$attr" 1
+  fankick_finish "$dir"
   [ "$status" -eq 0 ]
-  wait "$sampler"
 
   [[ "$output" == *"nudging to state 6"* ]]
   [[ "$output" == *"max_state"* ]]
-  # It kicked: max_state was actually observed on the device mid-run.
-  grep -qx '6' "$timeline"
+  # It kicked: max_state was on the device itself when the window closed. The
+  # read comes from the cat shim, so the kick is observed, not inferred from the log.
+  grep -qx '6' "$dir/reads"
   # It restored: the governor's own commanded state is what is left behind.
   [[ "$output" == *"state 1 handed back"* ]]
   [ "$(fankick_attr "$sysfs/cooling_device6/cur_state")" = "1" ]
@@ -2359,31 +2352,29 @@ SH
   # The whole safety argument. A kick that outlived its window would sit at full
   # PWM until the temperature left the trip band, because a userspace cur_state
   # write is sticky against this kernel's governor.
-  local sysfs="$BATS_TEST_TMPDIR/fk-bounded"
-  local timeline="$BATS_TEST_TMPDIR/fk-bounded-timeline"
+  local sysfs="$BATS_TEST_TMPDIR/fk-bounded" dir="$BATS_TEST_TMPDIR/fk-bounded-run"
+  local attr="$sysfs/cooling_device6/cur_state"
   fankick_fake_thermal "$sysfs" 6 0
 
-  ( sleep 0.35; fankick_set_state "$sysfs/cooling_device6/cur_state" 2 ) &
-  ( for _ in $(seq 1 30); do
-      fankick_attr "$sysfs/cooling_device6/cur_state" >>"$timeline"
-      printf '\n' >>"$timeline"
-      sleep 0.1
-    done ) &
-  local sampler=$!
-
-  run fankick_run "$sysfs" 500 20
+  fankick_start "$sysfs" 500 30 "$dir"
+  fankick_set_state "$attr" 2
+  fankick_finish "$dir"
   [ "$status" -eq 0 ]
-  wait "$sampler"
 
   # Nothing external ever moved it off max_state, so if it is not at max_state
   # by the end, the monitor's own bounded window is what ended the kick.
-  [ "$(fankick_attr "$sysfs/cooling_device6/cur_state")" = "2" ]
-  # And the full-PWM period really was a period, not the whole run.
-  local at_max total
-  at_max="$(grep -cx '6' "$timeline" || true)"
-  total="$(grep -cx '[0-9]*' "$timeline" || true)"
-  [ "$at_max" -ge 1 ]
-  [ "$at_max" -lt "$total" ]
+  [ "$(fankick_attr "$attr")" = "2" ]
+  [[ "$output" == *"state 2 handed back"* ]]
+  [[ "$output" != *"re-asserted"* ]]
+  # And the full-PWM period really was a period, not the whole run: the monitor
+  # read max_state off the device when the window closed, and read the handed-back
+  # state on the poll ticks after it. Reads come from the cat shim, so no sampler
+  # has to land inside the window on a loaded host.
+  local reads
+  reads="$(tr '\n' ' ' <"$dir/reads")"
+  [[ " $reads" == *" 6 2 "* ]]
+  [ "$(grep -cx '6' "$dir/reads")" -eq 1 ]
+  [ "$(grep -cx '2' "$dir/reads")" -ge 2 ]
 
   # Structurally: exactly ONE sleep spans the kick, and its length comes from a
   # validated, band-clamped constant rather than a literal.
@@ -2397,22 +2388,28 @@ SH
 @test "fan kickstart: nonzero -> nonzero NEVER fires — no re-kick while the fan is already turning" {
   # The governor climbing 1 -> 3 under its own control must not be interrupted,
   # and a poll tick that simply re-observes an active fan must not re-kick.
-  local sysfs="$BATS_TEST_TMPDIR/fk-nonzero"
+  local sysfs="$BATS_TEST_TMPDIR/fk-nonzero" dir="$BATS_TEST_TMPDIR/fk-nonzero-run"
   fankick_fake_thermal "$sysfs" 6 1
 
-  ( sleep 0.35; fankick_set_state "$sysfs/cooling_device6/cur_state" 3 ) &
-  run fankick_run "$sysfs" 300 12
+  # Primed at 1, then the monitor must actually READ 3: otherwise the
+  # missing nudge proves nothing.
+  fankick_start "$sysfs" 300 30 "$dir"
+  fankick_set_observed "$dir" "$sysfs/cooling_device6/cur_state" 3
+  fankick_finish "$dir"
   [ "$status" -eq 0 ]
   [[ "$output" != *"nudging"* ]]
   [ "$(fankick_attr "$sysfs/cooling_device6/cur_state")" = "3" ]
 }
 
 @test "fan kickstart: nonzero -> 0 NEVER fires — a fan being shut off is not a dead start" {
-  local sysfs="$BATS_TEST_TMPDIR/fk-tozero"
+  local sysfs="$BATS_TEST_TMPDIR/fk-tozero" dir="$BATS_TEST_TMPDIR/fk-tozero-run"
   fankick_fake_thermal "$sysfs" 6 2
 
-  ( sleep 0.35; fankick_set_state "$sysfs/cooling_device6/cur_state" 0 ) &
-  run fankick_run "$sysfs" 300 12
+  # Primed at 2, then the monitor must actually READ 0: otherwise the
+  # missing nudge proves nothing.
+  fankick_start "$sysfs" 300 30 "$dir"
+  fankick_set_observed "$dir" "$sysfs/cooling_device6/cur_state" 0
+  fankick_finish "$dir"
   [ "$status" -eq 0 ]
   [[ "$output" != *"nudging"* ]]
   [ "$(fankick_attr "$sysfs/cooling_device6/cur_state")" = "0" ]
@@ -2422,11 +2419,14 @@ SH
   # There is no room to kick above the target, so a write would be pointless.
   # Same skip condition upstream's in-driver version uses (it boosts only when
   # the target duty is BELOW the from-stopped duty).
-  local sysfs="$BATS_TEST_TMPDIR/fk-atmax"
+  local sysfs="$BATS_TEST_TMPDIR/fk-atmax" dir="$BATS_TEST_TMPDIR/fk-atmax-run"
   fankick_fake_thermal "$sysfs" 6 0
 
-  ( sleep 0.35; fankick_set_state "$sysfs/cooling_device6/cur_state" 6 ) &
-  run fankick_run "$sysfs" 300 12
+  # Primed at 0, then the monitor must actually READ 6: otherwise the
+  # missing nudge proves nothing.
+  fankick_start "$sysfs" 300 30 "$dir"
+  fankick_set_observed "$dir" "$sysfs/cooling_device6/cur_state" 6
+  fankick_finish "$dir"
   [ "$status" -eq 0 ]
   [[ "$output" != *"nudging"* ]]
   [ "$(fankick_attr "$sysfs/cooling_device6/cur_state")" = "6" ]
@@ -2466,13 +2466,18 @@ SH
 }
 
 @test "fan kickstart: it re-kicks on EVERY cooldown/reheat cycle — this is why it is not a oneshot" {
-  local sysfs="$BATS_TEST_TMPDIR/fk-cycles"
+  local sysfs="$BATS_TEST_TMPDIR/fk-cycles" dir="$BATS_TEST_TMPDIR/fk-cycles-run"
+  local attr="$sysfs/cooling_device6/cur_state"
   fankick_fake_thermal "$sysfs" 6 0
 
-  ( sleep 0.35; fankick_set_state "$sysfs/cooling_device6/cur_state" 1
-    sleep 0.9;  fankick_set_state "$sysfs/cooling_device6/cur_state" 0
-    sleep 0.4;  fankick_set_state "$sysfs/cooling_device6/cur_state" 1 ) &
-  run fankick_run "$sysfs" 300 26
+  # Each step waits for the monitor to have seen the previous one, so a slow host
+  # cannot merge the cool-down into the kick window or skip it between polls.
+  fankick_start "$sysfs" 300 60 "$dir"
+  fankick_set_state "$attr" 1
+  fankick_wait_until grep -q 'state 1 handed back' "$dir/log"
+  fankick_set_observed "$dir" "$attr" 0
+  fankick_set_state "$attr" 1
+  fankick_finish "$dir"
   [ "$status" -eq 0 ]
   [ "$(printf '%s\n' "$output" | grep -c 'nudging to state 6')" -eq 2 ]
 }
