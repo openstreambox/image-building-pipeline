@@ -130,6 +130,13 @@ validate_bounded_positive_integer_override CERALIVE_RKDEVELOPTOOL_TERM_GRACE_SEC
   "${rkdeveloptool_term_grace_seconds}" 10
 validate_bounded_positive_integer_override CERALIVE_RKDEVELOPTOOL_KILL_REAP_GRACE_SECONDS \
   "${rkdeveloptool_kill_reap_grace_seconds}" 10
+# poll_sleep takes plain decimal seconds only (no unit suffix). Check the reconnect
+# delay here, before anything is flashed, not when the first reconnect wait runs.
+reconnect_delay="${CERALIVE_RECONNECT_DELAY:-5}"
+[[ "${reconnect_delay}" =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] || {
+  printf 'CERALIVE_RECONNECT_DELAY must be decimal seconds such as 5, 0.5 or .5\n' >&2
+  exit 2
+}
 
 identity_dir="$(dirname -- "${identity_out}")"
 [[ -d "${identity_dir}" && ! -L "${identity_out}" ]] || {
@@ -353,11 +360,14 @@ monotonic_now() {
 # A trap that runs inside read -t must not fork: bash 5.3 crashes when it does,
 # and the EXIT cleanup forks. So while poll_sleep waits, INT and TERM are only
 # recorded, and poll_sleep exits with the recorded status between slices of at
-# most 100 ms. The record is cleared first so cleanup's own polling runs through.
+# most 100 ms. A signal that arrives while a status is still recorded is folded
+# into it as well: exiting at once would leave that status pending, and cleanup's
+# own poll_sleep would then exit on it before the db group is reaped. finish
+# clears the record before cleanup runs.
 polling=0
 poll_signal=0
 on_cancel_signal() {
-  if (( polling )); then
+  if (( polling || poll_signal != 0 )); then
     (( poll_signal != 0 )) || poll_signal="$1"
     return 0
   fi
@@ -365,12 +375,12 @@ on_cancel_signal() {
 }
 poll_sleep() {
   local remaining_ms slice_ms fraction status
-  [[ "$1" =~ ^([0-9]+)(\.([0-9]*))?$ ]] || {
+  [[ "$1" =~ [0-9] && "$1" =~ ^([0-9]*)(\.([0-9]*))?$ ]] || {
     printf 'invalid poll interval: %s\n' "$1" >&2
     exit 1
   }
   fraction="${BASH_REMATCH[3]}000"
-  remaining_ms=$((10#${BASH_REMATCH[1]} * 1000 + 10#${fraction:0:3}))
+  remaining_ms=$((10#0${BASH_REMATCH[1]} * 1000 + 10#${fraction:0:3}))
   while :; do
     if (( poll_signal != 0 )); then
       status="${poll_signal}"
@@ -622,6 +632,8 @@ finish() {
   local exit_status="$1"
   trap ':' INT TERM
   trap - EXIT
+  poll_signal=0
+  polling=0
   if cleanup; then
     exit "${exit_status}"
   fi
@@ -1118,7 +1130,7 @@ fi
 uart_pid=""
 
 attempts="${CERALIVE_RECONNECT_ATTEMPTS:-18}"
-delay="${CERALIVE_RECONNECT_DELAY:-5}"
+delay="${reconnect_delay}"
 reconnected=0
 for _ in $(seq 1 "${attempts}"); do
   poll_sleep "${delay}"

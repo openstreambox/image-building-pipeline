@@ -1439,6 +1439,63 @@ assert_db_wait_polls_without_forking() {
 }
 assert_db_wait_polls_without_forking
 
+# A second signal can land after read -t returned with a recorded status but before
+# poll_sleep acts on it. It must not exit with the first status still recorded:
+# cleanup's own poll_sleep would exit on that record before the db group is reaped
+# and the scratch dir removed. Run the verifier's own on_cancel_signal, poll_sleep
+# and finish against a cleanup that polls, with the record set by hand, so the
+# boundary is hit every time rather than once in a few hundred runs under load.
+assert_pending_signal_keeps_cleanup() {
+  local case_dir="${TMP}/pending-signal" functions name rc
+  mkdir -p "${case_dir}"
+  functions="$(awk '/^(on_cancel_signal|poll_sleep|finish)\(\) \{$/,/^}$/' "${VERIFY}")"
+  [[ "$(grep -c '^[a-z_]*() {$' <<<"${functions}")" == 3 ]] || {
+    printf 'FIXTURE_ERROR: could not extract the verifier signal functions\n' >&2
+    exit 2
+  }
+  for name in second-signal finish-clears; do
+    {
+      printf 'set -euo pipefail\n'
+      printf 'mkfifo -m 0600 -- %q\n' "${case_dir}/${name}.fifo"
+      printf 'exec {poll_fd}<>%q\n' "${case_dir}/${name}.fifo"
+      printf 'polling=0\npoll_signal=0\n%s\n' "${functions}"
+      printf 'cleanup() { poll_sleep 0.01; : >%q; }\n' "${case_dir}/${name}.cleaned"
+      printf '%s\n' "trap 'finish \"\$?\"' EXIT" "trap 'on_cancel_signal 130' INT" \
+        "trap 'on_cancel_signal 143' TERM" 'poll_sleep .02'
+      if [[ "${name}" == second-signal ]]; then
+        printf 'poll_signal=130\nkill -TERM "$$"\npoll_sleep 0.01\nexit 0\n'
+      else
+        printf 'poll_signal=143\nexit 0\n'
+      fi
+    } >"${case_dir}/${name}.sh"
+    set +e
+    bash "${case_dir}/${name}.sh" >"${case_dir}/${name}.log" 2>&1
+    rc=$?
+    set -e
+    [[ -e "${case_dir}/${name}.cleaned" ]] || {
+      printf '%s: cleanup exited on a recorded signal before it finished (status %s)\n' "${name}" "${rc}" >&2
+      exit 1
+    }
+    if [[ "${name}" == second-signal ]]; then
+      [[ "${rc}" == 130 ]] || { printf 'second-signal: status %s, expected the first signal 130\n' "${rc}" >&2; exit 1; }
+    else
+      [[ "${rc}" == 0 ]] || { printf 'finish-clears: status %s, expected 0\n' "${rc}" >&2; exit 1; }
+    fi
+  done
+  set +e
+  env "${base_env[@]}" CERALIVE_RECONNECT_DELAY=1s MOCK_FLASH_LOG="${case_dir}/flash.log" \
+    "${VERIFY}" "${common[@]}" >"${case_dir}/delay.log" 2>&1
+  rc=$?
+  set -e
+  [[ "${rc}" == 2 && ! -e "${case_dir}/flash.log" ]] &&
+    grep -q 'CERALIVE_RECONNECT_DELAY must be decimal seconds' "${case_dir}/delay.log" || {
+      printf 'a reconnect delay with a unit suffix was not refused before flashing (status %s)\n' "${rc}" >&2
+      exit 1
+    }
+  printf 'a pending cancellation status survives a second signal and leaves cleanup to finish\n'
+}
+assert_pending_signal_keeps_cleanup
+
 for signal_case in TERM INT; do
   if [[ "${signal_case}" == TERM ]]; then
     expected_signal_rc=143
