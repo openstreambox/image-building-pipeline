@@ -364,6 +364,8 @@ PY
   bash "$TEST_STATE_HELPER" set-state B bad
   run assess_boot
   [ "$status" -eq 0 ]
+  [[ "$output" == *'belongs to an earlier boot'* ]]
+  [[ "$output" != *'names this boot'* ]]
   grep -Fxq check-encoder "$TEST_CALLS"
   grep -Fxq BOOT_B_LEFT=3 "$CERALIVE_BOOT_STATE_FILE"
 }
@@ -796,6 +798,9 @@ confirm_first() {
       run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
     [ "$status" -ne 0 ]
     [[ "$output" == *'not confirming again'* ]]
+    # The marker names this boot; only the healthy state moved on.
+    [[ "$output" == *'names this boot but the healthy state does not match it'* ]]
+    [[ "$output" != *'earlier boot'* ]]
     run ! grep -q mark-good "$TEST_CALLS"
     cmp "$CERALIVE_HEALTHCHECK_MARKER" "$BATS_TEST_TMPDIR/marker.first"
   done

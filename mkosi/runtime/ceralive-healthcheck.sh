@@ -926,7 +926,9 @@ main() {
     log "marker ${MARKER} matches this boot — already confirmed good; no-op"
     exit 0
   fi
-  if [ -e "${MARKER}" ]; then
+  if marker_matches_boot; then
+    log "marker ${MARKER} names this boot but the healthy state does not match it — re-verifying current slot"
+  elif [ -e "${MARKER}" ]; then
     log "marker ${MARKER} belongs to an earlier boot — re-verifying current slot"
   fi
 

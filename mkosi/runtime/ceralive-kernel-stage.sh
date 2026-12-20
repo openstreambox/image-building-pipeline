@@ -168,7 +168,7 @@ stage_exit() {
 
 restore_state_record() {
   if (( HAD_STATE )); then
-    kernel_atomic_write "${STATE}" "${PREVIOUS_STATE}" || return 1
+    kernel_atomic_write_exact "${STATE}" "${PREVIOUS_STATE}" || return 1
   else
     rm -f -- "${STATE}" && "${SYNC_BIN}" "${UPDATE_STATE_DIR}" || return 1
   fi
@@ -351,7 +351,10 @@ stage_main() {
 
   mkdir -p "${UPDATE_STATE_DIR}" || die state_directory_failed
   if [[ -e "${STATE}" ]]; then
-    PREVIOUS_STATE="$(<"${STATE}")" || die staging_state_failed
+    # Byte for byte: command substitution strips trailing newlines, so the
+    # dot keeps them and is taken off again.
+    PREVIOUS_STATE="$(cat -- "${STATE}" && printf .)" || die staging_state_failed
+    PREVIOUS_STATE="${PREVIOUS_STATE%.}"
     HAD_STATE=1
   fi
   STATE_TIMESTAMPS=()

@@ -35,9 +35,15 @@ kernel_reason_json() {
 }
 
 kernel_atomic_write() {
+  kernel_atomic_write_exact "$1" "$2"$'\n'
+}
+
+# Writes the bytes as given, without the trailing newline kernel_atomic_write
+# adds, so a record another writer left can be put back unchanged.
+kernel_atomic_write_exact() {
   local file="$1" tmp
   tmp="$(mktemp "${file}.tmp.XXXXXX")" || return 1
-  (umask 077; printf '%s\n' "$2" >"${tmp}") || return 1
+  (umask 077; printf '%s' "$2" >"${tmp}") || return 1
   if "${SYNC_BIN:-sync}" "${tmp}" &&
     mv -f -- "${tmp}" "${file}" &&
     "${SYNC_BIN:-sync}" "$(dirname "${file}")"; then

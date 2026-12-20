@@ -331,11 +331,13 @@ counted() { cat "${FIXTURE}/state/healthy-boots-A" 2>/dev/null | grep -c '^aaaaa
   [ -z "$(grep 'mark-bad' "${FIXTURE}/events" 2>/dev/null)" ]
   [ "$(cat "${FIXTURE}/eligibility")" = good ]
   [ "$(jq -r .status "${FIXTURE}/state/slot-overlay-B.json")" = confirmed ]
-  # With an earlier finished record, that record comes back byte for byte.
+  # With an earlier finished record, that record comes back byte for byte,
+  # also when its writer left no trailing newline (the CeraUI writer does not).
   rm -f "${FIXTURE}/app-samples" "${FIXTURE}/sleeps"
   run stage_run
   [ "$status" -eq 0 ]
-  jq -c '.state = "succeeded"' "${FIXTURE}/state/kernel-state.json" >"${FIXTURE}/previous-state.json"
+  jq -cj '.state = "succeeded"' "${FIXTURE}/state/kernel-state.json" >"${FIXTURE}/previous-state.json"
+  [ "$(tail -c1 "${FIXTURE}/previous-state.json")" = '}' ]
   cp "${FIXTURE}/previous-state.json" "${FIXTURE}/state/kernel-state.json"
   printf good >"${FIXTURE}/eligibility"
   : >"${FIXTURE}/events"
