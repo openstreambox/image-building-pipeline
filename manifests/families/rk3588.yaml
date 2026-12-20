@@ -331,10 +331,13 @@ variants:
       # declares but never passes to the power-key cell, and rk805-pwrkey reports
       # it as a momentary KEY_VENDOR. KEY_POWER and the PMIC's PWRON_KEY setting
       # (power-off after 6 s) are unchanged; logind ignores KEY_VENDOR.
-      # The pin below is the local fork commit e2b50641, two commits on top of
-      # e2393cb5 (17+osb1). A fresh clone reaches it only once it is pushed.
+      # 0063 sets rockchip,reset-mode on the Rock 5B+ only, so a SoC reset leaves
+      # the PMIC rails up and the ramoops record in DRAM survives a reboot, a
+      # panic and a watchdog reset. The Orange Pi 5 Plus keeps the PMIC default.
+      # The pin below is the local fork commit c7c50ddc, one commit on top of
+      # e2b50641 (17+osb2). A fresh clone reaches it only once it is pushed.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: e2b50641c71188af3713acc040cbb3ad7a86e82b
+      patches_commit: c7c50ddc83b18189268bb848dcfe1ced2094d590
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -347,7 +350,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 43-member series applied and the resolved
+      # pinned commit, with this exact 44-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -382,7 +385,8 @@ variants:
       # series rebased onto CERALIVE #35; its pin is
       # manifests/kernel/pins/7.2.0-ceralive17+osb1.json.
       # 17+osb2 is 17+osb1 with 0062, the RK806 power-key long-press report.
-      package_version: 7.2.0-ceralive17+osb2
+      # 17+osb3 is 17+osb2 with 0063, the Rock 5B+ PMIC reset mode.
+      package_version: 7.2.0-ceralive17+osb3
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -441,6 +445,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive17+osb2+test1
+      package_version: 7.2.0-ceralive17+osb3+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip

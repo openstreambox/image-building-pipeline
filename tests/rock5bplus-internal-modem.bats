@@ -13,12 +13,12 @@ setup() {
   local variant expected_version
   for variant in edge edge-test; do
     case "$variant" in
-      edge) expected_version='7.2.0-ceralive17+osb2' ;;
-      edge-test) expected_version='7.2.0-ceralive17+osb2+test1' ;;
+      edge) expected_version='7.2.0-ceralive17+osb3' ;;
+      edge-test) expected_version='7.2.0-ceralive17+osb3+test1' ;;
     esac
     run bash "$PIPELINE_DIR/lib/resolve.sh" rock-5b-plus --variant "$variant"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"KERNEL_SOURCE_PATCHES_COMMIT='e2b50641c71188af3713acc040cbb3ad7a86e82b'"* ]]
+    [[ "$output" == *"KERNEL_SOURCE_PATCHES_COMMIT='c7c50ddc83b18189268bb848dcfe1ced2094d590'"* ]]
     [[ "$output" == *"KERNEL_SOURCE_PATCHES_GIT_URL='https://github.com/openstreambox/rk3588-kernel-patches.git'"* ]]
     [[ "$output" == *"KERNEL_SOURCE_PACKAGE_VERSION='${expected_version}'"* ]]
     [[ "$output" == *"MODEM_PORTS_SLOTS_INTERNAL_4G='platform-fc800000.usb-usb-0:1.4'"* ]]
