@@ -1353,20 +1353,54 @@ poll: raucd idle: flag set, lock held, cerastream inactive" ]
   [ ! -e "$(ota_flag)" ]
 }
 
-@test "ota guard: a raucd that cannot be asked, or stays busy past the limit, does not hold the encoder forever" {
+@test "ota guard: a Ctrl-C or hangup while raucd still installs neither ends the wait nor frees the encoder" {
+  local sig code
+  for sig in INT:130 HUP:129; do
+    code="${sig#*:}"; sig="${sig%:*}"
+    ota_unit cerastream.service active
+    OTA_RUNNER="$OTA_RUN_TTY" run_ota_guard OTA_RAUC_RC=137 \
+      OTA_RAUCD_SIGNAL_GROUP="$sig" OTA_RAUCD_OPS="installing installing idle"
+    [ "$status" -eq "$code" ]
+    [ "$(ota_raucd_poll_lines)" = "poll: raucd installing: flag set, lock held, cerastream inactive
+poll: raucd installing: flag set, lock held, cerastream inactive
+poll: raucd idle: flag set, lock held, cerastream inactive" ]
+    [ "$(tail -n1 "$OTA_LOG")" = 'systemctl start cerastream.service' ]
+    [ "$(ota_unit_state cerastream.service)" = active ]
+    [ ! -e "$(ota_flag)" ]
+  done
+}
+
+@test "ota guard: raucd errors are asked again and a long install is waited out" {
   ota_unit cerastream.service active
-  run_ota_guard OTA_RAUC_SIGNAL=INT OTA_RAUCD_OPS="installing fail"
+  run_ota_guard OTA_RAUC_SIGNAL=INT \
+    OTA_RAUCD_OPS="installing fail installing fail fail installing installing installing installing idle"
   [ "$status" -eq 130 ]
-  [ "$(ota_raucd_poll_lines | wc -l)" -eq 2 ]
-  [[ "$output" == *"cannot ask raucd"* ]]
+  [ "$(ota_raucd_poll_lines | wc -l)" -eq 10 ]
+  [ "$(ota_raucd_poll_lines | grep -vc 'flag set, lock held, cerastream inactive$')" -eq 0 ]
+  [ "$(tail -n1 "$OTA_LOG")" = 'systemctl start cerastream.service' ]
   [ "$(ota_unit_state cerastream.service)" = active ]
-  run_ota_guard OTA_RAUC_SIGNAL=INT CERALIVE_UPDATE_RAUCD_WAIT=2 \
-    OTA_RAUCD_OPS="installing installing installing installing installing"
-  [ "$status" -eq 130 ]
-  [ "$(ota_raucd_poll_lines | wc -l)" -eq 2 ]
-  [[ "$output" == *"raucd still busy"* ]]
-  [ "$(ota_unit_state cerastream.service)" = active ]
+}
+
+@test "ota guard: a raucd that stays unaskable after the client failed leaves the encoder stopped and says how to recover" {
+  ota_unit cerastream.service active
+  run_ota_guard OTA_RAUC_SIGNAL=INT CERALIVE_UPDATE_RAUCD_ERRORS=3 \
+    OTA_RAUCD_OPS="installing fail fail fail"
+  [ "$status" -eq 1 ]
+  [ "$(ota_raucd_poll_lines | wc -l)" -eq 4 ]
+  [[ "$output" == *"cannot ask raucd whether an install still runs"* ]]
+  [[ "$output" == *"leaving cerastream.service stopped; start it once 'rauc status' shows no install running"* ]]
+  [ "$(grep -c '^systemctl start' "$OTA_LOG")" -eq 0 ]
+  [ "$(ota_unit_state cerastream.service)" = inactive ]
   [ ! -e "$(ota_flag)" ]
+  # A client that exited 0 saw the install complete: raucd's silence then
+  # does not keep the encoder stopped.
+  ota_unit cerastream.service active
+  run_ota_guard CERALIVE_UPDATE_RAUCD_ERRORS=3 OTA_RAUCD_OPS="fail fail fail"
+  [ "$status" -eq 0 ]
+  [ "$(ota_raucd_poll_lines | wc -l)" -eq 3 ]
+  [[ "$output" == *"cannot ask raucd whether an install still runs"* ]]
+  [[ "$output" != *"leaving cerastream.service stopped"* ]]
+  [ "$(ota_unit_state cerastream.service)" = active ]
 }
 
 @test "ota guard: an install that ends normally asks raucd once and starts cerastream" {

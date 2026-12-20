@@ -4455,8 +4455,12 @@ only the script, never the client (killing the client does not stop raucd,
 and the cleanup used to start the encoder and free the lock about 30 s
 before raucd finished). SIGPIPE is ignored, so `ceralive-update … | grep`
 whose reader exits cannot kill the script past its cleanup. If the client
-dies anyway, the script polls raucd (`busctl call`, 1 s, up to 1800 checks)
-before it cleans up. The installed slot is
+dies anyway, the script polls raucd (`busctl call`, 1 s) for as long as it
+reports an install; the polls run in their own sessions too, and a failed or
+interrupted poll is asked again. If raucd stays unaskable (60 failures in a
+row) after a client that did not exit 0, the script exits 1 and leaves
+`cerastream.service` stopped for the operator. Only SIGKILL ends the wait
+early, and it also leaves the encoder stopped. The installed slot is
 never activated here, so the encoder runs beside it until the idle-shutdown
 activation. Proof: `run-tests` section 16.
 

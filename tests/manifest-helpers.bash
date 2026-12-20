@@ -938,7 +938,10 @@ render_ceralive_update() {
 #       grep exits or a dropped ssh session closes the pty.
 #   busctl call … Installer Operation → raucd's answer: the next word of
 #       $OTA_RAUCD_OPS ("fail" fails the call), then idle; each call logs
-#       whether the flag, the update lock and the stopped encoder still stand
+#       whether the flag, the update lock and the stopped encoder still stand.
+#       With $OTA_RAUCD_SIGNAL_GROUP the first call sends that signal to the
+#       updater's process group (recorded by the rauc stub), as a terminal's
+#       Ctrl-C or hangup during the wait does
 #   mountpoint → success
 ota_stub_bin() {
   local bin="$BATS_TEST_TMPDIR/otabin"
@@ -967,6 +970,7 @@ SH
   cat > "$bin/rauc" <<'SH'
 #!/bin/bash
 echo "rauc $*" >>"$OTA_LOG"
+ps -o pgid= -p "$PPID" | tr -d ' ' >"$OTA_LOG.pgid"
 [ ! -e "$CERALIVE_MANUAL_UPDATE_FLAG" ] || echo "manual-update flag set" >>"$OTA_LOG"
 if [ -n "${OTA_RAUC_SIGNAL_GROUP:-}${OTA_RAUC_READER_FILE:-}" ]; then
   if [ -n "${OTA_RAUC_SIGNAL_GROUP:-}" ]; then
@@ -1005,6 +1009,10 @@ flock -n "$CERALIVE_UPDATE_LOCK_PATH" true || held=held
 flag=absent
 [ ! -e "$CERALIVE_MANUAL_UPDATE_FLAG" ] || flag=set
 echo "poll: raucd $op: flag $flag, lock $held, cerastream $(cat "$OTA_UNITS/cerastream.service" 2>/dev/null || echo inactive)" >>"$OTA_LOG"
+if [ -n "${OTA_RAUCD_SIGNAL_GROUP:-}" ] && [ "$n" -eq 0 ]; then
+  kill -s "$OTA_RAUCD_SIGNAL_GROUP" -- "-$(cat "$OTA_LOG.pgid")"
+  sleep 0.1
+fi
 [ "$op" != fail ] || exit 1
 printf 'v s "%s"\n' "$op"
 SH
@@ -1048,7 +1056,7 @@ run_ota_guard() {
   OTA_LOG="$BATS_TEST_TMPDIR/ota.log"
   OTA_MARKER="${OTA_MARKER:-$BATS_TEST_TMPDIR/run/ceralive/streaming}"
   : >"$OTA_LOG"
-  rm -f "$OTA_LOG.raucd" "$OTA_LOG.reader"
+  rm -f "$OTA_LOG.raucd" "$OTA_LOG.reader" "$OTA_LOG.pgid"
   # OTA_RUNNER: a bash snippet that runs the updater ("$1") in a session of
   # its own, so a signal to its process group stands for a terminal's Ctrl-C
   # or hangup without reaching bats.
