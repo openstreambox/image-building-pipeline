@@ -7,44 +7,6 @@ PIPELINE_DIR="$(cd "${TESTS_DIR}/.." && pwd)"
 HELPER="${STAGING_HELPER:-${PIPELINE_DIR}/lib/stage-mkosi-package.sh}"
 ORCHESTRATOR="${PIPELINE_DIR}/lib/orchestrate.sh"
 PLATFORM_POSTINST="${PIPELINE_DIR}/mkosi/mkosi.images/platform/mkosi.postinst"
-RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mkosi-package-staging.XXXXXX")"
-
-# The orchestrator is an ENTRY plus per-stage modules under lib/stages/. A static
-# check that reads it by TEXT must read the whole SET in the entry's own source
-# order, or it matches nothing and passes vacuously.
-#
-# Materialized to a FILE, never piped into `grep -q`: -q exits on the first match
-# and SIGPIPEs the writer, which `set -o pipefail` then turns into a failed run.
-ORCHESTRATOR_SOURCES="${RUN_DIR}/orchestrator-sources.sh"
-{
-	cat "${ORCHESTRATOR}"
-	while read -r _stage_module; do
-		cat "${PIPELINE_DIR}/lib/stages/${_stage_module}"
-	done < <(sed -n 's#^source "\${STAGE_DIR}/\(.*\)"$#\1#p' "${ORCHESTRATOR}")
-} >"${ORCHESTRATOR_SOURCES}"
-[[ -s "${ORCHESTRATOR_SOURCES}" ]] || {
-	printf 'FAIL could not assemble the orchestrator source set\n' >&2
-	exit 1
-}
-
-cleanup() {
-	rm -rf "${RUN_DIR}"
-}
-trap cleanup EXIT
-
-[[ -x "${HELPER}" ]] || {
-	printf 'FAIL mkosi package staging helper is missing: %s\n' "${HELPER}" >&2
-	exit 1
-}
-
-chmod 755 "${RUN_DIR}"
-install -d -m 0700 "${RUN_DIR}/private-download"
-printf 'authenticated package payload\n' >"${RUN_DIR}/private-download/demo_1.0_arm64.deb"
-chmod 600 "${RUN_DIR}/private-download/demo_1.0_arm64.deb"
-
-unprivileged_index() {
-	as_nobody find "$1" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' 2>/dev/null
-}
 
 # The index probes below need GENUINE privilege separation — the `find` has to run
 # as a different, unprivileged UID, because what they assert is a real on-disk
@@ -82,17 +44,48 @@ privilege_drop_available() {
 
 # The probe also needs nobody to reach RUN_DIR at all. A TMPDIR under a mode-0700
 # ancestor (a per-user scratch tree) hides every directory from nobody, so the
-# consumer index reads empty and the blocked-dir check passes without testing
-# anything. That is a property of the host's TMPDIR, not of the helper.
-if ! privilege_drop_available; then
-	PRIVILEGE_DROP=0
+# consumer index would read empty and the blocked-dir check would pass without
+# testing anything. When privilege separation is available, RUN_DIR therefore
+# goes to the first base nobody can traverse: TMPDIR, then the world-writable
+# sticky /dev/shm and /tmp. The tree holds a few small files and is removed on exit.
+run_dir_candidates() {
+	printf '%s\n' "${TMPDIR:-/tmp}"
+	[[ "${PRIVILEGE_DROP_AVAILABLE}" -eq 1 ]] || return 0
+	printf '%s\n' /dev/shm /tmp
+}
+
+make_run_dir() {
+	local base dir
+	while read -r base; do
+		[[ -d "${base}" && -w "${base}" ]] || continue
+		dir="$(mktemp -d "${base}/mkosi-package-staging.XXXXXX")" || continue
+		chmod 755 "${dir}"
+		if [[ "${PRIVILEGE_DROP_AVAILABLE}" -eq 0 ]] || as_nobody test -x "${dir}" 2>/dev/null; then
+			printf '%s\n' "${dir}"
+			return 0
+		fi
+		rm -rf -- "${dir}"
+	done < <(run_dir_candidates)
+	return 1
+}
+
+PRIVILEGE_DROP_AVAILABLE=0
+privilege_drop_available && PRIVILEGE_DROP_AVAILABLE=1
+if RUN_DIR="$(make_run_dir)"; then
+	PRIVILEGE_DROP="${PRIVILEGE_DROP_AVAILABLE}"
 	privilege_drop_gap="requires root or passwordless sudo"
-elif ! as_nobody test -x "${RUN_DIR}" 2>/dev/null; then
-	PRIVILEGE_DROP=0
-	privilege_drop_gap="requires a TMPDIR that nobody can traverse (${RUN_DIR} is not)"
 else
-	PRIVILEGE_DROP=1
+	# Privilege separation exists, but no candidate base is traversable by nobody.
+	# Keep the plain TMPDIR run dir so every unprivileged assertion still runs.
+	PRIVILEGE_DROP=0
+	privilege_drop_gap="requires a scratch dir that nobody can traverse (tried: $(run_dir_candidates | paste -sd' '))"
+	RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mkosi-package-staging.XXXXXX")"
 fi
+
+cleanup() {
+	rm -rf "${RUN_DIR}"
+}
+trap cleanup EXIT
 if [[ "${PRIVILEGE_DROP}" -eq 0 ]]; then
 	if [[ "${PRIVILEGE_DROP_CONTRACT}" == "required" ]]; then
 		printf 'FAIL unprivileged package-index probe %s\n' "${privilege_drop_gap}" >&2
@@ -101,36 +94,37 @@ if [[ "${PRIVILEGE_DROP}" -eq 0 ]]; then
 	echo "== SKIP real privilege-drop contract: probe ${privilege_drop_gap} (set CERALIVE_RUN_REAL_PRIVILEGE_DROP_CONTRACT=required to fail instead) =="
 fi
 
-# The probe user also has to be able to ENTER the run directory. Below a private
-# TMPDIR it cannot, and then every index is empty: the mode-0700 check passes for
-# the wrong reason and the consumer check fails for a reason that is not the
-# helper's. Move the fixture to a shared temp directory instead of skipping.
-unprivileged_can_enter() {
-	if [[ "$(id -u)" == "0" ]]; then
-		runuser -u nobody -- test -x "$1"
-	else
-		sudo -n -u nobody -- test -x "$1"
-	fi
+# The orchestrator is an ENTRY plus per-stage modules under lib/stages/. A static
+# check that reads it by TEXT must read the whole SET in the entry's own source
+# order, or it matches nothing and passes vacuously.
+#
+# Materialized to a FILE, never piped into `grep -q`: -q exits on the first match
+# and SIGPIPEs the writer, which `set -o pipefail` then turns into a failed run.
+ORCHESTRATOR_SOURCES="${RUN_DIR}/orchestrator-sources.sh"
+{
+	cat "${ORCHESTRATOR}"
+	while read -r _stage_module; do
+		cat "${PIPELINE_DIR}/lib/stages/${_stage_module}"
+	done < <(sed -n 's#^source "\${STAGE_DIR}/\(.*\)"$#\1#p' "${ORCHESTRATOR}")
+} >"${ORCHESTRATOR_SOURCES}"
+[[ -s "${ORCHESTRATOR_SOURCES}" ]] || {
+	printf 'FAIL could not assemble the orchestrator source set\n' >&2
+	exit 1
 }
-if [[ "${PRIVILEGE_DROP}" -eq 1 ]] && ! unprivileged_can_enter "${RUN_DIR}"; then
-	private_run_dir="${RUN_DIR}"
-	for shared_tmp in /tmp /var/tmp; do
-		candidate="$(mktemp -d "${shared_tmp}/mkosi-package-staging.XXXXXX")" || continue
-		chmod 755 "${candidate}"
-		if unprivileged_can_enter "${candidate}"; then
-			cp -a "${private_run_dir}/." "${candidate}/"
-			RUN_DIR="${candidate}"
-			break
-		fi
-		rm -rf "${candidate}"
-	done
-	rm -rf "${private_run_dir}"
-	[[ "${RUN_DIR}" != "${private_run_dir}" ]] || {
-		printf 'FAIL no temp directory that the unprivileged probe user can enter\n' >&2
-		exit 1
-	}
-	ORCHESTRATOR_SOURCES="${RUN_DIR}/orchestrator-sources.sh"
-fi
+
+[[ -x "${HELPER}" ]] || {
+	printf 'FAIL mkosi package staging helper is missing: %s\n' "${HELPER}" >&2
+	exit 1
+}
+
+chmod 755 "${RUN_DIR}"
+install -d -m 0700 "${RUN_DIR}/private-download"
+printf 'authenticated package payload\n' >"${RUN_DIR}/private-download/demo_1.0_arm64.deb"
+chmod 600 "${RUN_DIR}/private-download/demo_1.0_arm64.deb"
+
+unprivileged_index() {
+	as_nobody find "$1" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' 2>/dev/null
+}
 
 for class in bsp firstparty; do
 	install -d -m 0700 "${RUN_DIR}/blocked/${class}"

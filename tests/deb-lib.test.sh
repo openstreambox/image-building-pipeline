@@ -175,6 +175,8 @@ mkdir -p "${WORK}/dpkg/DEBIAN" "${WORK}/dpkg/usr/share/ceralive"
 printf 'Package: tiny-fixture\nVersion: 1.0.0\nArchitecture: all\nMaintainer: CI <ci@example.invalid>\nDescription: tiny fixture\n' \
   >"${WORK}/dpkg/DEBIAN/control"
 printf 'fixture\n' >"${WORK}/dpkg/usr/share/ceralive/readme"
+# Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+chmod -R u+rwX,go+rX "${WORK}/dpkg"
 dpkg-deb --root-owner-group --build "${WORK}/dpkg" "${WORK}/tiny-fixture.deb" >/dev/null
 kernel_eval() {
   local code="$1"; shift

@@ -140,6 +140,8 @@ printf 'test dtb\n' >"${WORK}/payload${dtb_path}"
 printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Test <test@example.test>\nDescription: test\n' \
   "${kernel_pkg}" "${package_version}" "${arch}" >"${WORK}/control/DEBIAN/control"
 cp -a "${WORK}/payload/." "${WORK}/control/"
+# Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+chmod -R u+rwX,go+rX "${WORK}/control"
 dpkg-deb --build --root-owner-group "${WORK}/control" "${WORK}/built/${kernel_pkg}_${package_version}_${arch}.deb" >/dev/null
 cp "${WORK}/resolved.config" "${WORK}/built/resolved.config"
 printf 'drivers/test.ko\n' >"${WORK}/built/built-modules.txt"

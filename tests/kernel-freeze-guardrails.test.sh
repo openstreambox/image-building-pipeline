@@ -481,6 +481,8 @@ Architecture: all
 Maintainer: CeraLive test fixture <noreply@ceralive.tv>
 Description: kernel-freeze test fixture
 CTRL
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${root}"
   dpkg-deb --build --root-owner-group "${root}" "${REPO}/${name}_${version}_all.deb" >/dev/null
 }
 build_deb linux-image-generic-rk35xx 99.9.9

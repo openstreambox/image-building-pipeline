@@ -6,6 +6,14 @@ PIPELINE_DIR="$(cd "${HERE}/.." && pwd)"
 VERIFY="${PIPELINE_DIR}/ci/verify-and-flash-candidate.sh"
 TMP="$(mktemp -d)"
 proof4_owned_pgids=()
+# Outer watchdog for each proof-4 verifier run. Each case sets the db and
+# re-enumeration timeouts to 1 s, so a verifier that honours them finishes long
+# before this; a case that ends without the watchdog firing proves the bound is
+# internal. The proof holds while this stays below the verifier's smallest
+# production default: a verifier that ignored the 1 s overrides cannot finish
+# sooner than that default, however idle the host. The `all` run checks that.
+# Room above the 1 s budgets is for verifier startup on a loaded host.
+proof4_watchdog_seconds=8
 proof4_run_id="${CERALIVE_PROOF4_RUN_ID:-proof4-${BASHPID}-${RANDOM}}"
 proof4_group_members() {
   local pgid="$1"
@@ -627,7 +635,7 @@ proof4_run_verifier() {
     return 2
   fi
   (
-    if IFS= read -r -t 4 _ <&"${watchdog_fd}"; then
+    if IFS= read -r -t "${proof4_watchdog_seconds}" _ <&"${watchdog_fd}"; then
       exit 0
     fi
     if ! proof4_assert_owned_group "${proof4_verify_pgid}"; then
@@ -983,6 +991,23 @@ run_proof4_red_contract() {
   return 1
 }
 
+proof4_assert_watchdog_below_defaults() {
+  local name default
+  for name in CERALIVE_RKDEVELOPTOOL_DB_TIMEOUT_SECONDS CERALIVE_LOADER_REENUMERATION_TIMEOUT_SECONDS; do
+    default="$(grep -m1 -oE "\\{${name}:-[0-9]+\\}" "${VERIFY}" || true)"
+    default="${default#*:-}"; default="${default%\}}"
+    if [[ ! "${default}" =~ ^[0-9]+$ ]]; then
+      printf 'FIXTURE_ERROR: no integer production default for %s in %s\n' "${name}" "${VERIFY}" >&2
+      exit 2
+    fi
+    if (( proof4_watchdog_seconds >= default )); then
+      printf 'FIXTURE_ERROR: proof-4 watchdog %ss is not below the %s default %ss\n' \
+        "${proof4_watchdog_seconds}" "${name}" "${default}" >&2
+      exit 2
+    fi
+  done
+}
+
 case "${CERALIVE_PROOF4_CASE:-all}" in
   healthy)
     exit 0
@@ -992,6 +1017,7 @@ case "${CERALIVE_PROOF4_CASE:-all}" in
     exit $?
     ;;
   all)
+    proof4_assert_watchdog_below_defaults
     run_proof4_red_contract
     ;;
   *)
@@ -1240,36 +1266,59 @@ if grep -q '^rkdeveloptool rd' "${TMP}/flash-term.log"; then
   exit 1
 fi
 
-assert_interrupt_cleanup() {
-  local mode="$1" label="$2" signal="$3" expected_rc="$4" repeated="${5:-0}" case_dir
+# Cancellation timing. The verifier's own worst case for one cancellation is the TERM
+# grace plus two KILL reap waits (live, then empty), so the cases pin both graces and
+# hold the verifier to that budget plus scheduling slack, timed in milliseconds from
+# EPOCHREALTIME. Integer SECONDS turned a 2.0 s cancellation into "3" on a loaded host.
+# A cancellation that never finishes is a different failure: the watchdog KILLs the
+# verifier after interrupt_watchdog_seconds and leaves a marker, so a hang is reported
+# as a hang and never as a slow pass. A run over the budget is retried once with fresh
+# state; a verifier that really waits longer than its budget fails both attempts.
+interrupt_term_grace_seconds=1
+interrupt_kill_reap_grace_seconds=1
+interrupt_budget_ms=$(( (interrupt_term_grace_seconds + 2 * interrupt_kill_reap_grace_seconds) * 1000 ))
+interrupt_slack_ms=1000
+interrupt_watchdog_seconds=20
+
+epoch_ms() {
+  local usec="${EPOCHREALTIME//[!0-9]/}"
+  printf '%s\n' "$(( 10#${usec} / 1000 ))"
+}
+
+interrupt_cleanup_attempt() {
+  local mode="$1" label="$2" signal="$3" expected_rc="$4" repeated="$5" attempt="$6" case_dir
   local verify_pid verify_starttime watchdog_pid watchdog_fd rk_pid rk_starttime current_starttime
-  local rc started elapsed child_survived=0
-  case_dir="${TMP}/interrupt-${signal,,}-${label}"
+  local rc started_ms elapsed_ms child_survived=0
+  case_dir="${TMP}/interrupt-${signal,,}-${label}-${attempt}"
   mkdir -p "${case_dir}"
   mkfifo -- "${case_dir}/watchdog.cancel"
   exec {watchdog_fd}<>"${case_dir}/watchdog.cancel"
   rm -f "${TMP}/identity.txt"
   env "${base_env[@]}" MOCK_FLASH_MODE="${mode}" MOCK_RK_IGNORE_TERM="${repeated}" \
+    CERALIVE_RKDEVELOPTOOL_TERM_GRACE_SECONDS="${interrupt_term_grace_seconds}" \
+    CERALIVE_RKDEVELOPTOOL_KILL_REAP_GRACE_SECONDS="${interrupt_kill_reap_grace_seconds}" \
     MOCK_MEDIA="${case_dir}/media.raw" MOCK_SSH_COUNT_FILE="${case_dir}/count" \
     MOCK_FLASH_LOG="${case_dir}/flash.log" MOCK_DEVICE_STATE_FILE="${case_dir}/state" \
     MOCK_RK_PID_FILE="${case_dir}/rk.pid" "${VERIFY}" "${common[@]}" \
     >"${case_dir}/verify.log" 2>&1 &
   verify_pid=$!
   verify_starttime="$(awk '{print $22}' "/proc/${verify_pid}/stat")"
-  for _ in $(seq 1 150); do
+  for _ in $(seq 1 500); do
     [[ -s "${case_dir}/rk.pid" ]] && break
     sleep 0.02
   done
   [[ -s "${case_dir}/rk.pid" ]]
   rk_pid="$(cat "${case_dir}/rk.pid")"
   rk_starttime="$(awk '{print $22}' "/proc/${rk_pid}/stat")"
-  started="${SECONDS}"
+  started_ms="$(epoch_ms)"
   (
-    if IFS= read -r -t 3 _ <&"${watchdog_fd}"; then
+    if IFS= read -r -t "${interrupt_watchdog_seconds}" _ <&"${watchdog_fd}"; then
       exit 0
     fi
     if [[ -r "/proc/${verify_pid}/stat" ]] &&
        [[ "$(awk '{print $22}' "/proc/${verify_pid}/stat")" == "${verify_starttime}" ]]; then
+      printf 'watchdog fired after %ss: KILL verifier pid=%s\n' \
+        "${interrupt_watchdog_seconds}" "${verify_pid}" >"${case_dir}/watchdog.fired"
       kill -KILL "${verify_pid}" 2>/dev/null || true
     fi
   ) &
@@ -1289,7 +1338,7 @@ assert_interrupt_cleanup() {
   wait "${verify_pid}"
   rc=$?
   set -e
-  elapsed=$((SECONDS - started))
+  elapsed_ms=$(( $(epoch_ms) - started_ms ))
   printf 'cancel\n' >&"${watchdog_fd}" || true
   wait "${watchdog_pid}" 2>/dev/null || true
   exec {watchdog_fd}>&-
@@ -1300,28 +1349,175 @@ assert_interrupt_cleanup() {
       kill -KILL "${rk_pid}" 2>/dev/null || true
     wait "${rk_pid}" 2>/dev/null || true
   fi
+  if [[ -e "${case_dir}/watchdog.fired" ]]; then
+    printf '%s %s cancellation hung: %s' "${signal}" "${label}" "$(cat "${case_dir}/watchdog.fired")" >&2
+    exit 1
+  fi
   if [[ "${rc}" -ne "${expected_rc}" ]]; then
-    printf '%s %s cancellation returned %s, expected %s (elapsed=%ss)\n' \
-      "${signal}" "${label}" "${rc}" "${expected_rc}" "${elapsed}" >&2
+    printf '%s %s cancellation returned %s, expected %s (elapsed=%sms)\n' \
+      "${signal}" "${label}" "${rc}" "${expected_rc}" "${elapsed_ms}" >&2
     exit 1
   fi
   if (( child_survived == 1 )); then
     printf '%s %s rkdeveloptool child survived cancellation\n' "${signal}" "${label}" >&2
     exit 1
   fi
-  (( elapsed < 3 )) || {
-    printf '%s %s cancellation reached the 3s watchdog\n' "${signal}" "${label}" >&2
-    exit 1
-  }
   grep -q "^rkdeveloptool ${label}" "${case_dir}/flash.log"
   [[ ! -e "${TMP}/identity.txt" ]]
   if find "${TMP}" -maxdepth 1 -type d -name 'ceralive-verify.*' -print -quit | grep -q .; then
     printf '%s %s cancellation leaked verifier scratch\n' "${signal}" "${label}" >&2
     exit 1
   fi
-  printf '%s %s cancellation cleaned verifier, child, and scratch (rc=%s elapsed=%ss repeated_signal=%s)\n' \
-    "${signal}" "${label}" "${rc}" "${elapsed}" "${repeated}"
+  interrupt_elapsed_ms="${elapsed_ms}"
+  interrupt_rc="${rc}"
 }
+
+assert_interrupt_cleanup() {
+  local mode="$1" label="$2" signal="$3" expected_rc="$4" repeated="${5:-0}" attempt
+  local limit_ms=$(( interrupt_budget_ms + interrupt_slack_ms ))
+  for attempt in 1 2; do
+    interrupt_cleanup_attempt "${mode}" "${label}" "${signal}" "${expected_rc}" "${repeated}" "${attempt}"
+    if (( interrupt_elapsed_ms <= limit_ms )); then
+      printf '%s %s cancellation cleaned verifier, child, and scratch (rc=%s elapsed=%sms limit=%sms attempt=%s repeated_signal=%s)\n' \
+        "${signal}" "${label}" "${interrupt_rc}" "${interrupt_elapsed_ms}" "${limit_ms}" "${attempt}" "${repeated}"
+      return 0
+    fi
+    printf '%s %s cancellation took %sms, over the %sms budget plus %sms slack (attempt %s)\n' \
+      "${signal}" "${label}" "${interrupt_elapsed_ms}" "${interrupt_budget_ms}" "${interrupt_slack_ms}" "${attempt}" >&2
+  done
+  printf '%s %s cancellation exceeded the verifier budget twice\n' "${signal}" "${label}" >&2
+  exit 1
+}
+
+# A lone SIGINT sent to the verifier pid is dropped by bash when it lands just after
+# a forked child is reaped, so the db wait must poll with builtins only (poll_sleep and
+# monotonic_now in the verifier). Under load the cancellation cases below hit that
+# window about once in 150 runs; this check is deterministic: it samples the verifier's
+# direct children for a second of db wait and accepts only the setsid db supervisor.
+# A forked sleep or $(...) in the loop shows up on nearly every sample.
+assert_db_wait_polls_without_forking() {
+  local case_dir="${TMP}/db-wait-forks" verify_pid rk_pid supervisor_pid children_file
+  local children child stat_line end_us samples=0 rc rk_left=0 forked=""
+  mkdir -p "${case_dir}"
+  env "${base_env[@]}" MOCK_FLASH_MODE=db-wait MOCK_RK_IGNORE_TERM=0 \
+    CERALIVE_RKDEVELOPTOOL_TERM_GRACE_SECONDS="${interrupt_term_grace_seconds}" \
+    CERALIVE_RKDEVELOPTOOL_KILL_REAP_GRACE_SECONDS="${interrupt_kill_reap_grace_seconds}" \
+    MOCK_MEDIA="${case_dir}/media.raw" MOCK_SSH_COUNT_FILE="${case_dir}/count" \
+    MOCK_FLASH_LOG="${case_dir}/flash.log" MOCK_DEVICE_STATE_FILE="${case_dir}/state" \
+    MOCK_RK_PID_FILE="${case_dir}/rk.pid" "${VERIFY}" "${common[@]}" \
+    >"${case_dir}/verify.log" 2>&1 &
+  verify_pid=$!
+  for _ in $(seq 1 500); do
+    [[ -s "${case_dir}/rk.pid" ]] && break
+    sleep 0.02
+  done
+  [[ -s "${case_dir}/rk.pid" ]]
+  rk_pid="$(<"${case_dir}/rk.pid")"
+  stat_line="$(<"/proc/${rk_pid}/stat")"
+  read -r _ supervisor_pid _ <<<"${stat_line##*) }"
+  children_file="/proc/${verify_pid}/task/${verify_pid}/children"
+  if [[ ! -r "${children_file}" ]]; then
+    kill -TERM "${verify_pid}" 2>/dev/null || true
+    wait "${verify_pid}" 2>/dev/null || true
+    printf 'FIXTURE_ERROR: %s is unreadable (kernel without CONFIG_PROC_CHILDREN?)\n' "${children_file}" >&2
+    exit 2
+  fi
+  end_us=$(( ${EPOCHREALTIME//[!0-9]/} + 1000000 ))
+  while (( ${EPOCHREALTIME//[!0-9]/} < end_us )); do
+    children="$(<"${children_file}")" || break
+    samples=$((samples + 1))
+    for child in ${children}; do
+      [[ "${child}" == "${supervisor_pid}" ]] && continue
+      forked+=" ${child}:$(cat "/proc/${child}/comm" 2>/dev/null || echo gone)"
+    done
+    [[ -z "${forked}" ]] || break
+  done
+  kill -TERM "${verify_pid}"
+  set +e
+  wait "${verify_pid}"
+  rc=$?
+  set -e
+  if kill -0 "${rk_pid}" 2>/dev/null; then
+    kill -KILL "${rk_pid}" 2>/dev/null || true
+    rk_left=1
+  fi
+  if [[ -n "${forked}" ]]; then
+    printf 'db wait forked while polling (child pid:comm%s, after %s samples); a lone SIGINT can be lost\n' \
+      "${forked}" "${samples}" >&2
+    exit 1
+  fi
+  (( samples >= 50 )) || {
+    printf 'db wait fork check took only %s samples\n' "${samples}" >&2
+    exit 1
+  }
+  [[ "${rc}" == 143 ]] || {
+    printf 'db wait fork check: TERM returned %s, expected 143 (139 means bash crashed)\n' "${rc}" >&2
+    exit 1
+  }
+  (( rk_left == 0 )) || {
+    printf 'db wait fork check left the rkdeveloptool child running\n' >&2
+    exit 1
+  }
+  printf 'db wait polled without forking (%s samples, only supervisor pid %s)\n' "${samples}" "${supervisor_pid}"
+}
+assert_db_wait_polls_without_forking
+
+# A second signal can land after read -t returned with a recorded status but before
+# poll_sleep acts on it. It must not exit with the first status still recorded:
+# cleanup's own poll_sleep would exit on that record before the db group is reaped
+# and the scratch dir removed. Run the verifier's own on_cancel_signal, poll_sleep
+# and finish against a cleanup that polls, with the record set by hand, so the
+# boundary is hit every time rather than once in a few hundred runs under load.
+assert_pending_signal_keeps_cleanup() {
+  local case_dir="${TMP}/pending-signal" functions name rc
+  mkdir -p "${case_dir}"
+  functions="$(awk '/^(on_cancel_signal|poll_sleep|finish)\(\) \{$/,/^}$/' "${VERIFY}")"
+  [[ "$(grep -c '^[a-z_]*() {$' <<<"${functions}")" == 3 ]] || {
+    printf 'FIXTURE_ERROR: could not extract the verifier signal functions\n' >&2
+    exit 2
+  }
+  for name in second-signal finish-clears; do
+    {
+      printf 'set -euo pipefail\n'
+      printf 'mkfifo -m 0600 -- %q\n' "${case_dir}/${name}.fifo"
+      printf 'exec {poll_fd}<>%q\n' "${case_dir}/${name}.fifo"
+      printf 'polling=0\npoll_signal=0\n%s\n' "${functions}"
+      printf 'cleanup() { poll_sleep 0.01; : >%q; }\n' "${case_dir}/${name}.cleaned"
+      printf '%s\n' "trap 'finish \"\$?\"' EXIT" "trap 'on_cancel_signal 130' INT" \
+        "trap 'on_cancel_signal 143' TERM" 'poll_sleep .02'
+      if [[ "${name}" == second-signal ]]; then
+        printf 'poll_signal=130\nkill -TERM "$$"\npoll_sleep 0.01\nexit 0\n'
+      else
+        printf 'poll_signal=143\nexit 0\n'
+      fi
+    } >"${case_dir}/${name}.sh"
+    set +e
+    bash "${case_dir}/${name}.sh" >"${case_dir}/${name}.log" 2>&1
+    rc=$?
+    set -e
+    [[ -e "${case_dir}/${name}.cleaned" ]] || {
+      printf '%s: cleanup exited on a recorded signal before it finished (status %s)\n' "${name}" "${rc}" >&2
+      exit 1
+    }
+    if [[ "${name}" == second-signal ]]; then
+      [[ "${rc}" == 130 ]] || { printf 'second-signal: status %s, expected the first signal 130\n' "${rc}" >&2; exit 1; }
+    else
+      [[ "${rc}" == 0 ]] || { printf 'finish-clears: status %s, expected 0\n' "${rc}" >&2; exit 1; }
+    fi
+  done
+  set +e
+  env "${base_env[@]}" CERALIVE_RECONNECT_DELAY=1s MOCK_FLASH_LOG="${case_dir}/flash.log" \
+    "${VERIFY}" "${common[@]}" >"${case_dir}/delay.log" 2>&1
+  rc=$?
+  set -e
+  [[ "${rc}" == 2 && ! -e "${case_dir}/flash.log" ]] &&
+    grep -q 'CERALIVE_RECONNECT_DELAY must be decimal seconds' "${case_dir}/delay.log" || {
+      printf 'a reconnect delay with a unit suffix was not refused before flashing (status %s)\n' "${rc}" >&2
+      exit 1
+    }
+  printf 'a pending cancellation status survives a second signal and leaves cleanup to finish\n'
+}
+assert_pending_signal_keeps_cleanup
 
 for signal_case in TERM INT; do
   if [[ "${signal_case}" == TERM ]]; then

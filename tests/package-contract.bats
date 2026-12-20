@@ -809,11 +809,108 @@ PY
   [ -L "$link" ]
   [ "$(readlink "$link")" = "/usr/lib/aarch64-linux-gnu/libv4l2.so.0.0.0" ]
 
-  grep -Fq 'work="$(mktemp -d "${debs}/.libv4l-0-compat.XXXXXX")"' \
+  grep -Fq 'if work="$(mktemp -d "${debs}/.libv4l-0-compat.XXXXXXXXXX")"; then' \
     "$REPO_ROOT/lib/fetch/userspace.sh"
   grep -Fq 'tmp="${work}/libv4l-0.deb"' \
     "$REPO_ROOT/lib/fetch/userspace.sh"
   run ! grep -Fq 'tmp="${out}.tmp"' "$REPO_ROOT/lib/fetch/userspace.sh"
+}
+
+@test "RK3588 multimedia config: libv4l-0 compat build leaves no work dir and owns no trap" {
+  local base="$BATS_TEST_TMPDIR/libv4l-cleanup"
+  local debs="$base/ok/debs" faildebs="$base/fail/debs" marker="$base/scratch-path"
+  mkdir -p "$debs" "$faildebs" "$base/tmp"
+
+  # Success: the deb is published, the work dir is gone, the fetch EXIT trap is untouched.
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    before="$(trap -p EXIT)"
+    build_libv4l0_compat_deb "$2"
+    [[ -n "$before" && "$(trap -p EXIT)" == "$before" ]] || { echo "EXIT trap changed"; exit 3; }
+    shopt -s nullglob; left=("$2"/.libv4l-0-compat.*)
+    (( ${#left[@]} == 0 )) || { echo "work dir left until exit"; exit 4; }
+    echo "built"
+  ' bash "$FETCH_DEBS" "$debs"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *built* ]]
+  [ -f "$debs/libv4l-0_1.30.1-1+ceralive1_arm64.deb" ]
+  [ -z "$(find "$debs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
+
+  # Failure after the work dir exists: die() exits, and the fetch trap reaps the
+  # work dir together with the shared scratch dir.
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    fetch_scratch_init
+    printf "%s\n" "$FETCH_TMPDIR" >"$3"
+    assert_deb_identity() { return 1; }
+    build_libv4l0_compat_deb "$2"
+    echo "unreachable"
+  ' bash "$FETCH_DEBS" "$faildebs" "$marker"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"invalid Debian control identity"* ]]
+  [[ "$output" != *unreachable* ]]
+  [ -z "$(find "$faildebs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
+  [ ! -e "$faildebs/libv4l-0_1.30.1-1+ceralive1_arm64.deb" ]
+  [ -s "$marker" ]
+  [ ! -e "$(cat "$marker")" ]
+
+  # Signal right after the work dir is created, before the call that created it
+  # returns: the dir must already be registered, so the fetch signal trap reaps it.
+  # The wrappers cover both mktemp -d and mkdir so either way of creating it is tested.
+  local sigdebs="$base/signal/debs"
+  mkdir -p "$sigdebs"
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    mktemp() {
+      command mktemp "$@" || return
+      [[ " $* " != *" -d "* ]] || kill -TERM "$$"
+    }
+    mkdir() {
+      command mkdir "$@" || return
+      [[ "$*" != *.libv4l-0-compat.* ]] || kill -TERM "$$"
+    }
+    build_libv4l0_compat_deb "$2"
+    echo "unreachable"
+  ' bash "$FETCH_DEBS" "$sigdebs"
+  [ "$status" -eq 143 ]
+  [[ "$output" != *unreachable* ]]
+  [ -z "$(find "$sigdebs" -mindepth 1 -maxdepth 1 -name '.libv4l-0-compat.*')" ]
+
+  # Creation fails because another writer holds the chosen name, and a signal is
+  # pending when it returns: the build exits on the signal and leaves the other
+  # writer's directory alone, since it never became this build's to clean up.
+  local foreigndebs="$base/foreign/debs"
+  mkdir -p "$foreigndebs"
+  run env ARCH=arm64 SOURCE_DATE_EPOCH=1 TMPDIR="$base/tmp" bash -c '
+    source "$1"
+    claim() {
+      command mkdir -p -- "$1" && : >"$1/owned-elsewhere"
+      kill -TERM "$$"
+      return 1
+    }
+    mktemp() {
+      if [[ " $* " == *" -d "* && "$*" == *.libv4l-0-compat.* ]]; then
+        local template="${*: -1}"
+        claim "${template%/*}/.libv4l-0-compat.foreign"
+        return 1
+      fi
+      command mktemp "$@"
+    }
+    mkdir() {
+      if [[ "$*" == *.libv4l-0-compat.* ]]; then
+        claim "${@: -1}"
+        return 1
+      fi
+      command mkdir "$@"
+    }
+    build_libv4l0_compat_deb "$2"
+    echo "unreachable"
+  ' bash "$FETCH_DEBS" "$foreigndebs"
+  [ "$status" -eq 143 ]
+  [[ "$output" != *unreachable* ]]
+  [ "$(find "$foreigndebs" -name owned-elsewhere | wc -l)" -eq 1 ]
+
+  run ! grep -Eq '^[[:space:]]*trap[[:space:]]' "$REPO_ROOT/lib/fetch/userspace.sh"
 }
 
 @test "RK3588 multimedia config: libv4l-0 compat is staged and named first in the platform transaction" {
@@ -1100,6 +1197,7 @@ Architecture: all
 Maintainer: Test <test@example.invalid>
 Description: fixture
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/ceralive-modem-support_1.0.0_all.deb" >/dev/null
   local deb="$debs/ceralive-modem-support_1.0.0_all.deb" digest
   digest="$(sha256sum "$deb" | awk '{print $1}')"
@@ -1132,6 +1230,7 @@ Architecture: all
 Maintainer: Test <test@example.invalid>
 Description: fixture (no key material)
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/ceralive-apt-credentials_1.0.0_all.deb" >/dev/null
   local digest
   digest="$(sha256sum "$debs/ceralive-apt-credentials_1.0.0_all.deb" | awk '{print $1}')"
@@ -1159,6 +1258,7 @@ Architecture: arm64
 Maintainer: Test <test@example.invalid>
 Description: fixture
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/cerastream_1.0.0_arm64.deb" >/dev/null
 
   run env ARCH=amd64 bash -c '
@@ -1182,6 +1282,7 @@ Architecture: all
 Maintainer: Test <test@example.invalid>
 Description: fixture
 CONTROL
+  chmod -R u+rwX,go+rX "$root/pkg"  # dpkg-deb wants DEBIAN 0755..0775, whatever the umask
   dpkg-deb --build "$root/pkg" "$debs/unrelated-all-package_1.0.0_all.deb" >/dev/null
 
   run env ARCH=amd64 bash -c '

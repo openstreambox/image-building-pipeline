@@ -129,6 +129,13 @@ validate_bounded_positive_integer_override CERALIVE_RKDEVELOPTOOL_TERM_GRACE_SEC
   "${rkdeveloptool_term_grace_seconds}" 10
 validate_bounded_positive_integer_override CERALIVE_RKDEVELOPTOOL_KILL_REAP_GRACE_SECONDS \
   "${rkdeveloptool_kill_reap_grace_seconds}" 10
+# poll_sleep takes plain decimal seconds only (no unit suffix). Check the reconnect
+# delay here, before anything is flashed, not when the first reconnect wait runs.
+reconnect_delay="${CERALIVE_RECONNECT_DELAY:-5}"
+[[ "${reconnect_delay}" =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] || {
+  printf 'CERALIVE_RECONNECT_DELAY must be decimal seconds such as 5, 0.5 or .5\n' >&2
+  exit 2
+}
 
 identity_dir="$(dirname -- "${identity_out}")"
 [[ -d "${identity_dir}" && ! -L "${identity_out}" ]] || {
@@ -311,6 +318,8 @@ fi
 
 verify_tmp="$(mktemp -d "${scratch_root}/ceralive-verify.XXXXXX")"
 chmod 700 "${verify_tmp}"
+mkfifo -m 0600 -- "${verify_tmp}/poll.fifo"
+exec {poll_fd}<>"${verify_tmp}/poll.fifo"
 flash_image="${verify_tmp}/candidate.raw"
 flash_loader="${verify_tmp}/loader.bin"
 readback_image="${verify_tmp}/readback.raw"
@@ -341,14 +350,59 @@ read_proc_identity() {
   proc_sid="${fields[3]}"
   proc_starttime="${fields[19]}"
 }
-monotonic_nanoseconds() {
+# Poll loops wait with builtins only. A forked helper (an external sleep, or a
+# $(...) around a shell function) gives bash a window, after it reaps the child,
+# in which a lone SIGINT sent to the verifier is marked as seen and then dropped
+# without running the INT trap: the cancellation is lost until the next timeout.
+# monotonic_now sets monotonic_ns instead of printing it, and poll_sleep waits
+# with read -t on a private FIFO that nothing writes.
+monotonic_now() {
   local uptime whole fraction
   read -r uptime _ </proc/uptime || return 1
   [[ "${uptime}" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
   whole="${BASH_REMATCH[1]}"
   fraction="${BASH_REMATCH[2]}000000000"
   fraction="${fraction:0:9}"
-  printf '%s\n' "$((10#${whole} * 1000000000 + 10#${fraction}))"
+  monotonic_ns=$((10#${whole} * 1000000000 + 10#${fraction}))
+}
+# A trap that runs inside read -t must not fork: bash 5.3 crashes when it does,
+# and the EXIT cleanup forks. So while poll_sleep waits, INT and TERM are only
+# recorded, and poll_sleep exits with the recorded status between slices of at
+# most 100 ms. A signal that arrives while a status is still recorded is folded
+# into it as well: exiting at once would leave that status pending, and cleanup's
+# own poll_sleep would then exit on it before the db group is reaped. finish
+# clears the record before cleanup runs.
+polling=0
+poll_signal=0
+on_cancel_signal() {
+  if (( polling || poll_signal != 0 )); then
+    (( poll_signal != 0 )) || poll_signal="$1"
+    return 0
+  fi
+  exit "$1"
+}
+poll_sleep() {
+  local remaining_ms slice_ms fraction status
+  [[ "$1" =~ [0-9] && "$1" =~ ^([0-9]*)(\.([0-9]*))?$ ]] || {
+    printf 'invalid poll interval: %s\n' "$1" >&2
+    exit 1
+  }
+  fraction="${BASH_REMATCH[3]}000"
+  remaining_ms=$((10#0${BASH_REMATCH[1]} * 1000 + 10#${fraction:0:3}))
+  while :; do
+    if (( poll_signal != 0 )); then
+      status="${poll_signal}"
+      poll_signal=0
+      exit "${status}"
+    fi
+    (( remaining_ms > 0 )) || return 0
+    slice_ms=$(( remaining_ms < 100 ? remaining_ms : 100 ))
+    remaining_ms=$((remaining_ms - slice_ms))
+    polling=1
+    IFS= read -r -t "0.$(( slice_ms / 100 ))$(( slice_ms / 10 % 10 ))$(( slice_ms % 10 ))" \
+      -u "${poll_fd}" _ || true
+    polling=0
+  done
 }
 db_group_members() {
   local pgid="$1"
@@ -415,17 +469,18 @@ reap_db_leader() {
   db_leader_reaped=1
 }
 wait_for_db_group_state() {
-  local mode="$1" seconds="$2" deadline now
-  deadline=$(( $(monotonic_nanoseconds) + seconds * 1000000000 ))
+  local mode="$1" seconds="$2" deadline
+  monotonic_now || return 1
+  deadline=$(( monotonic_ns + seconds * 1000000000 ))
   while :; do
     if [[ "${mode}" == live ]]; then
       db_group_has_live_member "${db_leader_pgid}" || return 0
     else
       [[ -z "$(db_group_members "${db_leader_pgid}")" ]] && return 0
     fi
-    now="$(monotonic_nanoseconds)"
-    (( now < deadline )) || return 1
-    sleep 0.02
+    monotonic_now || return 1
+    (( monotonic_ns < deadline )) || return 1
+    poll_sleep 0.02
   done
 }
 terminate_db_group() {
@@ -476,8 +531,9 @@ cleanup_owned_db() {
   clear_db_identity
 }
 wait_for_unowned_db_leader_stop() {
-  local seconds="$1" deadline now
-  deadline=$(( $(monotonic_nanoseconds) + seconds * 1000000000 ))
+  local seconds="$1" deadline
+  monotonic_now || return 1
+  deadline=$(( monotonic_ns + seconds * 1000000000 ))
   while :; do
     if ! read_proc_identity "${db_leader_pid}"; then
       [[ ! -e "/proc/${db_leader_pid}" ]] && return 0
@@ -486,9 +542,9 @@ wait_for_unowned_db_leader_stop() {
     [[ "${proc_starttime}" == "${db_leader_starttime}" ]] || return 0
     [[ "${proc_ppid}" == "$$" ]] || return 2
     [[ "${proc_state}" != Z* ]] || return 0
-    now="$(monotonic_nanoseconds)"
-    (( now < deadline )) || return 1
-    sleep 0.02
+    monotonic_now || return 1
+    (( monotonic_ns < deadline )) || return 1
+    poll_sleep 0.02
   done
 }
 abort_unowned_db_startup() {
@@ -584,14 +640,16 @@ finish() {
   local exit_status="$1"
   trap ':' INT TERM
   trap - EXIT
+  poll_signal=0
+  polling=0
   if cleanup; then
     exit "${exit_status}"
   fi
   exit 1
 }
 trap 'finish "$?"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_cancel_signal 130' INT
+trap 'on_cancel_signal 143' TERM
 
 run_rkdeveloptool() {
   local status
@@ -610,7 +668,7 @@ run_owned_db() {
   local gate="${verify_tmp}/rkdeveloptool-db.start"
   local release="${verify_tmp}/rkdeveloptool-db.release"
   local status_file="${verify_tmp}/rkdeveloptool-db.status"
-  local gate_fd release_fd deadline now status db_startup_signal=0
+  local gate_fd release_fd deadline status db_startup_signal=0
   clear_db_identity
   mkfifo -- "${gate}" "${release}"
   exec {gate_fd}<>"${gate}"
@@ -654,10 +712,10 @@ run_owned_db() {
         break
       fi
     fi
-    sleep 0.01
+    poll_sleep 0.01
   done
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  trap 'on_cancel_signal 130' INT
+  trap 'on_cancel_signal 143' TERM
   (( db_startup_signal == 0 )) || exit "${db_startup_signal}"
   (( db_session_owned == 1 )) || {
     printf 'could not establish owned rkdeveloptool db session\n' >&2
@@ -669,7 +727,8 @@ run_owned_db() {
   }
   printf 'start\n' >&"${gate_fd}"
   exec {gate_fd}>&-
-  deadline=$(( $(monotonic_nanoseconds) + db_timeout_seconds * 1000000000 ))
+  monotonic_now
+  deadline=$(( monotonic_ns + db_timeout_seconds * 1000000000 ))
   while [[ ! -s "${status_file}" ]]; do
     if ! read_proc_identity "${db_leader_pid}" ||
        [[ "${proc_starttime}" != "${db_leader_starttime}" ||
@@ -680,8 +739,8 @@ run_owned_db() {
         printf 'could not prove rkdeveloptool db process-group cleanup\n' >&2
       return 1
     fi
-    now="$(monotonic_nanoseconds)"
-    if (( now >= deadline )); then
+    monotonic_now
+    if (( monotonic_ns >= deadline )); then
       printf 'rkdeveloptool db command timed out after %ss\n' "${db_timeout_seconds}" >&2
       exec {release_fd}>&-
       cleanup_owned_db || {
@@ -690,7 +749,7 @@ run_owned_db() {
       }
       return 1
     fi
-    sleep 0.02
+    poll_sleep 0.02
   done
   read -r status <"${status_file}"
   [[ "${status}" =~ ^([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])$ ]] || {
@@ -920,11 +979,13 @@ usb_device_sha256="$(printf '%s' "${maskrom_identity}" | sha256sum | cut -d' ' -
 }
 run_owned_db
 
+monotonic_now
 loader_reenumeration_deadline=$((
-  $(monotonic_nanoseconds) + loader_reenumeration_timeout_seconds * 1000000000
+  monotonic_ns + loader_reenumeration_timeout_seconds * 1000000000
 ))
 while :; do
-  loader_probe_now="$(monotonic_nanoseconds)"
+  monotonic_now
+  loader_probe_now="${monotonic_ns}"
   loader_probe_remaining_ns=$((loader_reenumeration_deadline - loader_probe_now))
   if (( loader_probe_remaining_ns <= 0 )); then
     printf 'loader re-enumeration timed out after %ss\n' \
@@ -989,7 +1050,8 @@ while :; do
       exit 1
     }
   fi
-  loader_probe_now="$(monotonic_nanoseconds)"
+  monotonic_now
+  loader_probe_now="${monotonic_ns}"
   loader_probe_remaining_ns=$((loader_reenumeration_deadline - loader_probe_now))
   (( loader_probe_remaining_ns > 0 )) || continue
   loader_poll_ns="$(awk -v seconds="${loader_reenumeration_poll_seconds}" \
@@ -997,7 +1059,7 @@ while :; do
   (( loader_poll_ns < loader_probe_remaining_ns )) || loader_poll_ns="${loader_probe_remaining_ns}"
   printf -v loader_poll_sleep '%d.%09d' \
     $((loader_poll_ns / 1000000000)) $((loader_poll_ns % 1000000000))
-  sleep "${loader_poll_sleep}"
+  poll_sleep "${loader_poll_sleep}"
 done
 run_rkdeveloptool rfi >"${rfi_output_file}"
 mapfile -t flash_sector_values < <(
@@ -1030,7 +1092,7 @@ uart_pid=$!
 for _ in $(seq 1 250); do
   [[ -e "${uart_ready_file}" ]] && break
   kill -0 "${uart_pid}" 2>/dev/null || break
-  sleep 0.02
+  poll_sleep 0.02
 done
 [[ -e "${uart_ready_file}" ]] || {
   wait "${uart_pid}" 2>/dev/null || true
@@ -1076,10 +1138,10 @@ fi
 uart_pid=""
 
 attempts="${CERALIVE_RECONNECT_ATTEMPTS:-18}"
-delay="${CERALIVE_RECONNECT_DELAY:-5}"
+delay="${reconnect_delay}"
 reconnected=0
 for _ in $(seq 1 "${attempts}"); do
-  sleep "${delay}"
+  poll_sleep "${delay}"
   if "${ssh_bin}" "${ssh_opts[@]}" "${remote}" true >/dev/null 2>&1; then
     reconnected=1
     break

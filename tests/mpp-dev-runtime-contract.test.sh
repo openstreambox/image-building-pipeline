@@ -93,6 +93,8 @@ build_deb() {
     mkdir -p "${stage}/$(dirname "${rel}")"
     printf 'x\n' >"${stage}/${rel}"
   done
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${stage}"
   dpkg-deb --build --root-owner-group "${stage}" "${out}" >/dev/null
 }
 

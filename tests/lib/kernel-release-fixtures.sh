@@ -44,6 +44,8 @@ kernel_test_artifact() (
   for dtb in rk3588-rock-5b-plus.dtb rk3588-orangepi-5-plus.dtb; do
     head -c 8192 /dev/zero >"${pkg}/usr/lib/linux-image-${release}/rockchip/${dtb}"
   done
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "${pkg}"
   SOURCE_DATE_EPOCH=1700000000 dpkg-deb --root-owner-group --build "${pkg}" \
     "${dest}/${package}_${selected}_arm64.deb" >/dev/null
   python3 - "${repo}" "${dest}" "${selected}" <<'PY'

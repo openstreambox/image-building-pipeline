@@ -44,6 +44,10 @@ run_or_plan() {
 # filesystem with their final name so the publish step stays an atomic rename.
 # ---------------------------------------------------------------------------
 FETCH_TMPDIR=""
+# Trap-managed dirs that cannot live in FETCH_TMPDIR because they must share a
+# filesystem with a staged artifact (append with FETCH_CLEANUP_DIRS+=(dir)).
+# Registering them here keeps this file the only owner of the EXIT trap.
+FETCH_CLEANUP_DIRS=()
 
 # fetch_scratch_init — idempotently create the scratch dir and publish its path
 # in FETCH_TMPDIR. It deliberately PRINTS NOTHING: a getter would invite
@@ -62,13 +66,36 @@ fetch_scratch_cleanup() {
     rm -rf -- "${FETCH_TMPDIR}"
     FETCH_TMPDIR=""
   fi
+  if (( ${#FETCH_CLEANUP_DIRS[@]} > 0 )); then
+    rm -rf -- "${FETCH_CLEANUP_DIRS[@]}"
+    FETCH_CLEANUP_DIRS=()
+  fi
   return 0
 }
 
 # Clean, then re-raise so the caller still observes death-by-signal (128+n)
-# rather than a fabricated clean exit.
+# rather than a fabricated clean exit. Between fetch_signals_defer and
+# fetch_signals_resume a signal is only recorded (the first one wins) and is
+# re-raised on resume, so a step that creates a directory and records it for
+# cleanup is never split by the cleanup itself.
+FETCH_SIGNAL_DEFER=0
+FETCH_SIGNAL_PENDING=""
+fetch_signals_defer() {
+  FETCH_SIGNAL_DEFER=1
+}
+fetch_signals_resume() {
+  local sig="${FETCH_SIGNAL_PENDING}"
+  FETCH_SIGNAL_DEFER=0
+  FETCH_SIGNAL_PENDING=""
+  [[ -z "${sig}" ]] || fetch_scratch_signal_cleanup "${sig}"
+  return 0
+}
 fetch_scratch_signal_cleanup() {
   local sig="$1"
+  if (( FETCH_SIGNAL_DEFER )); then
+    [[ -n "${FETCH_SIGNAL_PENDING}" ]] || FETCH_SIGNAL_PENDING="${sig}"
+    return 0
+  fi
   fetch_scratch_cleanup
   trap - "${sig}" EXIT
   kill -s "${sig}" -- "$$"

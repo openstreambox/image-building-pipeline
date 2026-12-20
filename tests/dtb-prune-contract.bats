@@ -249,6 +249,8 @@ edge_env() {
   mkdir -p "$stage/DEBIAN" "$stage/$payload_rel"
   printf 'Package: linux-image-7.2.0-ceralive-rk3588\nVersion: 7.2.0-ceralive1\nArchitecture: arm64\nMaintainer: t <t@t>\nDescription: fixture\n' >"$stage/DEBIAN/control"
   seed_dtb_dir "$stage/$payload_rel" "$dtb"
+  # Modes a umask-022 build would give, whatever the caller's umask (dpkg-deb wants DEBIAN 0755..0775).
+  chmod -R u+rwX,go+rX "$stage"
   dpkg-deb --build --root-owner-group "$stage" "$WORK/kernel.deb" >/dev/null
 
   local before after sha_before sha_after
