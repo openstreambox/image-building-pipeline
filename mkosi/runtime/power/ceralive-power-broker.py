@@ -861,13 +861,14 @@ def shutdown_action(runner=run):
 
 def let_go_message(busy, stalled):
     """What the drain says when it lets stalled writers go. An OS install or
-    slot sync marks the other slot bad only right before it writes, and a hung
-    RAUC can't be asked how far it got, so the message names both outcomes."""
+    slot sync marks the other slot bad shortly before it writes, and a sync marks
+    it good again before its last steps. A hung RAUC can't be asked how far it
+    got, so the message only says what may have happened."""
     text = (f'Shutdown stops waiting for {", ".join(busy)}: no progress for {int(stalled)} s. '
             'These writes are stopped now.')
     if {writer_identity(item) for item in busy} & {'os-install', 'ceralive-slot-sync.service'}:
-        text += (' An OS install or slot sync that had started writing leaves the other slot marked bad, '
-                 'and the next update writes it again; one that had not leaves that slot as it was.')
+        text += (' An interrupted OS install or slot sync may leave the other slot marked bad; '
+                 'the next update writes it again. One stopped during its bundle check leaves that slot as it was.')
     return text
 
 

@@ -333,8 +333,9 @@ no dpkg database at all does it go by
 the usual read-only probe. A writer that first shows up in this check gets its
 own 10-minute window. Otherwise the drain writes a wall message naming them,
 releases the lock and returns, and systemd stops them like any other unit. For an
-OS install or slot sync the message says that the other slot is marked bad only if
-writing had started: a hung RAUC can't tell how far it got. The
+OS install or slot sync the message says that the other slot may be marked bad, and
+that a stop during the bundle check leaves it as it was: a hung RAUC can't tell how
+far it got. The
 stall clock keeps running while a protected writer is busy, so a RAUC install
 that stalled during a package install is let go as soon as dpkg is done, not 10
 minutes later. A protected writer is never cut by the drain, however long it is

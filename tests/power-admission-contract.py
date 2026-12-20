@@ -1678,12 +1678,13 @@ class DrainBound(Drain):
         self.assertIn('Shutdown stops waiting for os-install (rauc.service)', self.walls()[-1])
         self.assertTrue(os.path.exists(os.path.join(self.fences, 'shutdown')), 'the fence stays')
 
-    def test_the_let_go_message_calls_the_other_slot_bad_only_if_writing_had_started(self):
-        # An install can stall in its bundle check, before anything is written.
+    def test_the_let_go_message_says_the_other_slot_may_be_bad(self):
+        # An install can stall in its bundle check, before the slot is touched, and a
+        # sync after it marked the finished mirror good.
         self.system.installing = True
         self.run_drain(lambda t: None)
-        self.assertIn('that had started writing leaves the other slot marked bad', self.walls()[-1])
-        self.assertIn('one that had not leaves that slot as it was', self.walls()[-1])
+        self.assertIn('may leave the other slot marked bad', self.walls()[-1])
+        self.assertIn('One stopped during its bundle check leaves that slot as it was', self.walls()[-1])
         self.assertIn('marked bad', broker.let_go_message(['ceralive-slot-sync.service'], 600))
         for item in ('ceralive-boot-script-sync.service', 'ceralive-os-stage-guard.service',
                      'install fence (No space left on device)'):
