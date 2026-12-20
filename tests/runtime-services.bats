@@ -1210,8 +1210,9 @@ systemctl start cerastream.service" ]
   grep -Fq 'UPDATING="${CERALIVE_MANUAL_UPDATE_FLAG:-/run/ceralive/manual-update}"' "$persist"
   ota_unit cerastream.service active
   mkdir -p "$(dirname "$(ota_marker)")"
-  # A launch that sees no flag writes its marker; the first check runs before
-  # the flag and passes, the last one runs after it and reads the marker.
+  # The marker appears only once the flag stands, during the last check's
+  # unit query: the first check passes, the last one reads the marker. This
+  # proves the flag is set before the last marker read.
   run_ota_guard OTA_SHOW_HOOK_UNIT=srtla-send.service \
     OTA_SHOW_HOOK="[ ! -e '$(ota_flag)' ] || : >'$(ota_marker)'"
   ota_refused_untouched
