@@ -479,10 +479,11 @@ the network and AKM (CVE-2026-78807).
 
 The image 11 candidate carries CeraUI from an integration train, supplied with
 `--first-party-local-debs`. The `ceralive-device` rows in
-`manifests/first-party-deb-versions.txt` stay at CeraLive's 2026.12.0: the train
-package has no `+osbN` version, so the fetch does not hold the override to one
-sha256. Compare the supplied file with the hash below, or read it back from
-the build's `first-party-local-override.json`.
+`manifests/first-party-deb-versions.txt` stay at CeraLive's 2026.12.0. The fetch
+holds an override to one version and sha256 only when that pinned version has a
+downstream suffix such as `+osbN`, and 2026.12.0 has none. The supplied file is
+therefore recorded, not checked: compare its sha256 in the build's
+`first-party-local-override.json` with the hash below.
 
 - **Source:** commit `0f7854145a91007ab8e5c601438982ade8cf8ae9` in
   [openstreambox/CeraUI](https://github.com/openstreambox/CeraUI/tree/osb-int-20261220.1),
