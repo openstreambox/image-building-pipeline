@@ -91,6 +91,13 @@ sed '/^if \[\[ "${1:-}" == --partlabel-guard \]\]; then/,$d' mkosi/runtime/ceral
   partlabel_guard_ok() { return 0; }
   dpkg_integrity_ok() { return 0; }
   drill_guard_ok() { return 0; }
+  # mark_good waits for a stable ceralive.service before it reads data readiness.
+  # Grant that wait for this boot, so the readiness refusal is what is exercised.
+  set_confirm_deadline() { return 0; }
+  wait_confirmable() { SVC_INVOCATION=data-readiness-test; }
+  BOOT_ID=data-readiness-test-boot
+  ASSESSMENT="$work/health-assessment"
+  printf 'invocation data-readiness-test\n%s\n' "$BOOT_ID" >"$ASSESSMENT"
   export CERALIVE_DATA_READY_BIN="$helper"
   export RAUC_BIN=false
   for state in failure pending; do
