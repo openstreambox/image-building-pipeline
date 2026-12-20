@@ -68,12 +68,14 @@ document describe a build; the fetch reads the manifest. The Debian rebuilds and
 - A supplied package must match its one row in version, architecture and sha256.
   Without a row it is refused, also when its version pin is a published release.
 - A package with a row is never downloaded. If its file is not supplied, the
-  fetch stops before any transport instead of shipping the released version.
+  first-party fetch stops before its own transport instead of taking the released
+  version.
 - A `+osbN` or `.osbN` version pin must have a row, and so must arm64
   `ceralive-device` (`FIRST_PARTY_LOCAL_SHA256_REQUIRED` in `lib/fetch-debs.sh`).
   CeraUI's version pin stays at CeraLive's release, so its row alone names the
   build the image carries.
-- A missing manifest, a malformed row or a second row for a package is refused.
+- A missing manifest, a malformed row or a second row for a package is refused,
+  and so is a first-party package listed in `debian-rebuild-debs.txt`.
 
 To change the CeraUI build, replace its row in the same commit that records the
 new source. For an unreviewed local build, point `FIRST_PARTY_LOCAL_SHA256_FILE`

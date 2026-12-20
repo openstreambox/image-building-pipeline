@@ -120,7 +120,8 @@ FIRST_PARTY_DEB_VERSIONS_FILE="${FIRST_PARTY_DEB_VERSIONS_FILE:-${HERE}/../manif
 FIRST_PARTY_LOCAL_SHA256_FILE="${FIRST_PARTY_LOCAL_SHA256_FILE:-${HERE}/../manifests/first-party-local-sha256.txt}"
 # arch:package for each first-party package that must have a row there although its version pin
 # is a published release (CeraUI). A +osbN or .osbN pin needs its row without being named here.
-FIRST_PARTY_LOCAL_SHA256_REQUIRED="${FIRST_PARTY_LOCAL_SHA256_REQUIRED-arm64:ceralive-device}"
+# Not read from the environment: only a script that sources this file can change it.
+FIRST_PARTY_LOCAL_SHA256_REQUIRED="arm64:ceralive-device"
 # Debian packages replaced by a reviewed downstream rebuild (NetworkManager and wpa_supplicant
 # on arm64), and the modem lending service moblink-lend (arm64). They come only through
 # --first-party-local-debs; see the manifest header.

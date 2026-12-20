@@ -638,7 +638,7 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   # Its version pin stays a CeraLive release, so nothing but this row holds the image to one build.
   [ "$(awk '$1 ~ /^[0-9a-f]{64}$/ && NF == 2 && $2 ~ /^ceralive-device_[^_]+_arm64\.deb$/' "$shas" | wc -l)" -eq 1 ]
   [ "$(grep -c 'ceralive-device_' "$shas")" -eq 1 ]
-  run env -u FIRST_PARTY_LOCAL_SHA256_FILE -u FIRST_PARTY_LOCAL_SHA256_REQUIRED ARCH=arm64 \
+  run env -u FIRST_PARTY_LOCAL_SHA256_FILE FIRST_PARTY_LOCAL_SHA256_REQUIRED= ARCH=arm64 \
     bash -c 'source "$1" >/dev/null; printf "%s\n" "$FIRST_PARTY_LOCAL_SHA256_REQUIRED"; first_party_reviewed_local ceralive-device' \
     _ "$PIPELINE_DIR/lib/fetch-debs.sh"
   [ "$status" -eq 0 ]

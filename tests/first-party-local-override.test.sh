@@ -467,6 +467,8 @@ cat "${CU}/sha" "${CU}/sha" >"${CU}/sha-duplicate"
 list_reviewed "${CU}/sha-two-versions" "${CU}/reviewed.deb" "${CU}/other-version.deb"
 sed 's/^...//' "${CU}/sha" >"${CU}/sha-malformed"
 # ceraui_case <name> <arch> <sha manifest> <package> [deb]: without a deb no override directory is set.
+# CU_ENV holds extra environment for the fetch.
+CU_ENV=()
 ceraui_case() {
   local name="$1" arch="$2" manifest="$3" pkg="$4" deb="${5:-}" dir=()
   rm -rf "${CU}/in" "${CU}/run-${name}" "${CALLS}" && mkdir -p "${CU}/in" "${CU}/run-${name}/debs"
@@ -474,7 +476,7 @@ ceraui_case() {
     cp "${CU}/${deb}" "${CU}/in/x.deb"
     dir=(CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR="${CU}/in")
   fi
-  env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR "${dir[@]}" PATH="${STUB}:${PATH}" DEST="${CU}/run-${name}" ARCH="${arch}" \
+  env -u CERALIVE_FIRST_PARTY_LOCAL_DEBS_DIR "${dir[@]}" "${CU_ENV[@]}" PATH="${STUB}:${PATH}" DEST="${CU}/run-${name}" ARCH="${arch}" \
     CERALIVE_DEBCACHE=0 FIRST_PARTY_LOCAL_SHA256_FILE="${CU}/${manifest}" TEST_PKG="${pkg}" TEST_CU_PINS="${CU}/pins" bash -c '
     source "$1"
     FIRST_PARTY_APT_PKGS=("$TEST_PKG")
@@ -510,6 +512,16 @@ ceraui_reject no-manifest-not-supplied 'no single reviewed sha256' arm64 absent 
 for broken in duplicate two-versions malformed; do
   ceraui_reject "${broken}-row" 'no single reviewed sha256' arm64 "sha-${broken}" ceralive-device reviewed.deb
 done
+# The environment cannot switch the requirement off.
+CU_ENV=(FIRST_PARTY_LOCAL_SHA256_REQUIRED=)
+ceraui_reject no-row-cleared-requirement 'has no row for ceralive-device (arm64), which must have one' arm64 sha-none ceralive-device
+# A row in the Debian rebuild manifest must not stand in for the CeraUI row, with or without one.
+printf 'ceralive-device 1.0 arm64 %s\n' "$(sha256sum "${CU}/released.deb" | cut -d' ' -f1)" >"${CU}/debian-row"
+CU_ENV=(DEBIAN_REBUILD_DEBS_FILE="${CU}/debian-row")
+ceraui_reject debian-row 'lists the first-party package ceralive-device' arm64 sha ceralive-device released.deb
+ceraui_reject debian-row-only 'lists the first-party package ceralive-device' arm64 sha-none ceralive-device released.deb
+ceraui_reject debian-row-not-supplied 'lists the first-party package ceralive-device' arm64 sha ceralive-device
+CU_ENV=()
 # The rule is not a list of two packages: any other first-party override needs its row too.
 ceraui_reject unlisted-package 'no single reviewed sha256' arm64 sha srtla unlisted.deb
 # amd64 has no reviewed CeraUI and keeps the release: the fetch goes on to the transport.

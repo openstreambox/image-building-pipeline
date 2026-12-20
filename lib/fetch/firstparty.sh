@@ -258,6 +258,7 @@ first_party_reviewed_local() {
 # row of ${ARCH} in DEBIAN_REBUILD_DEBS_FILE. A malformed or duplicate row fails, so a
 # broken manifest never reads as "no rebuilds". Every ${ARCH} entry of
 # DEBIAN_REBUILD_REQUIRED must have a row; with none required a missing manifest is empty.
+# A first-party package is refused here: its one row belongs in FIRST_PARTY_LOCAL_SHA256_FILE.
 debian_rebuild_rows() {
   local rows entry required=()
   for entry in ${DEBIAN_REBUILD_REQUIRED:-}; do
@@ -272,6 +273,11 @@ debian_rebuild_rows() {
   for entry in "${required[@]}"; do
     [[ $'\n'"${rows}" == *$'\n'"${entry}"$'\t'* ]] && continue
     log_error "reviewed Debian rebuild manifest ${DEBIAN_REBUILD_DEBS_FILE} has no row for required rebuild ${entry} (${ARCH})"
+    return 1
+  done
+  for entry in "${FIRST_PARTY_APT_PKGS[@]}"; do
+    [[ $'\n'"${rows}" == *$'\n'"${entry}"$'\t'* ]] || continue
+    log_error "reviewed Debian rebuild manifest ${DEBIAN_REBUILD_DEBS_FILE} lists the first-party package ${entry}; its row belongs in ${FIRST_PARTY_LOCAL_SHA256_FILE:-<unset>}"
     return 1
   done
   [[ -z "${rows}" ]] || printf '%s\n' "${rows}"

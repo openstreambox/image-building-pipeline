@@ -107,12 +107,11 @@ env \
 	ARCH=arm64 \
 	DEBIAN_REBUILD_REQUIRED= \
 	DEBIAN_REBUILD_DEBS_FILE=/dev/null \
-	FIRST_PARTY_LOCAL_SHA256_REQUIRED= \
 	APT_CERALIVE_URL="file://${FIXTURE_DIR}/repo" \
 	APT_GPG_PUBLIC_B64="$(base64 -w0 "${FIXTURE_DIR}/keyring.gpg")" \
 	APT_CLIENT_CRT_B64="$(printf '%s' 'fixture client certificate' | base64 -w0)" \
 	APT_CLIENT_KEY_B64="$(printf '%s' 'fixture client private key' | base64 -w0)" \
-	bash -c 'umask 0077; source "$1"; fetch_first_party "$2"' \
+	bash -c 'umask 0077; source "$1"; FIRST_PARTY_LOCAL_SHA256_REQUIRED=""; fetch_first_party "$2"' \
 	bash "${REPO_DIR}/lib/fetch-debs.sh" "${dest}/debs" \
 	>"${WORK}/fetch.out" 2>&1 || rc=$?
 printf '%s\n' "${rc}" >"${WORK}/rc"
