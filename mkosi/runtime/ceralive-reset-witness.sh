@@ -4,10 +4,17 @@
 # The RK806 PMIC latches the reason for its last power-on in ON_SOURCE (0x74)
 # and for its last power-off in OFF_SOURCE (0x75). The SoC's own reset status
 # and the watchdog bootstatus read 0 after every kind of reset on ROCK 5B+, so
-# the PMIC is the only witness that tells a cold power-on (0x40) from a warm
-# reset (0x10). SYS_CFG3 (0x72) bits 7:6 are the PMIC's reset function: whether
+# the PMIC is the only register witness that tells a cold power-on (0x40) from a
+# warm reset (0x10). SYS_CFG3 (0x72) bits 7:6 are the PMIC's reset function: whether
 # a SoC reset makes the PMIC cycle every rail (0, DRAM included) or keep them up
 # (1 or 2). It decides whether RAM, and so pstore, survives a warm reset.
+#
+# ON_SOURCE names the cause only while that function is 0. With function 1 the
+# PMIC never powers off on a warm reset and does not refresh ON_SOURCE: it still
+# reads 0x40 after a reboot or a panic. The function also outlives a change to a
+# kernel that does not set it, until power is removed. So the decode goes by the
+# register, not by the kernel, and gives "unknown" for any other function and
+# when SYS_CFG3 could not be read. The raw values are logged either way.
 #
 # Read path: the rk806 regmap in debugfs. It needs no extra kernel config
 # (DEBUG_FS is already on), goes through the driver's own regmap lock, so it
@@ -62,7 +69,9 @@ reg_value() {
   printf 'XX\n'
 }
 
-decode_on_source() {
+# decode_cause <ON_SOURCE> <SYS_CFG3>
+decode_cause() {
+  [[ "$(decode_rst_fun "$2")" == 0:* ]] || { printf 'unknown\n'; return; }
   case "$1" in
     40) printf 'power-on\n' ;;
     10) printf 'warm-reset\n' ;;
@@ -110,7 +119,7 @@ else
   status=unavailable on=XX off=XX cfg3=XX
 fi
 
-line="$stamp boot_id=$boot_id status=$status pmic=$pmic on_source=0x$on cause=$(decode_on_source "$on")"
+line="$stamp boot_id=$boot_id status=$status pmic=$pmic on_source=0x$on cause=$(decode_cause "$on" "$cfg3")"
 line+=" off_source=0x$off sys_cfg3=0x$cfg3 rst_fun=$(decode_rst_fun "$cfg3")"
 echo "reset witness: $line"
 
