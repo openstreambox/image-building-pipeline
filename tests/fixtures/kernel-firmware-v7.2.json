@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "provenance": {"kernel_source_commit":"8d3ae59288f1e7d58d76558a6ee96d533bc5019f","patches_commit":"e2393cb5c755c5ddd223e2a496a38e036c94f63d","kernel_release":"7.2.0-ceralive-rk3588","kernel_package_version":"7.2.0-ceralive17+osb1","kernel_deb_sha256":"49d56d6f078b50a515432c5851d6dc0ae166d59aa6b4aa8226bd0422bd987f5f","built_modules_sha256":"36e5bca9bdadd72824c5f9105fb4c6b3963ede41984fd0c68d4f01cad665558d","firmware_package":"armbian-firmware-full","firmware_version":"26.11.6","firmware_archive_sha256":"1c369360954dc1818cf9fd9f519befb9cfc4df614882b2b96092fd3909387109"},
+  "provenance": {"kernel_source_commit":"8d3ae59288f1e7d58d76558a6ee96d533bc5019f","patches_commit":"c7c50ddc83b18189268bb848dcfe1ced2094d590","kernel_release":"7.2.0-ceralive-rk3588","kernel_package_version":"7.2.0-ceralive17+osb3","kernel_deb_sha256":"6c3035c11e3252e3a386c41dd85c69b4d1f3924f5dbf9b2b06cb7740231a28fe","built_modules_sha256":"36e5bca9bdadd72824c5f9105fb4c6b3963ede41984fd0c68d4f01cad665558d","firmware_package":"armbian-firmware-full","firmware_version":"26.11.6","firmware_archive_sha256":"1c369360954dc1818cf9fd9f519befb9cfc4df614882b2b96092fd3909387109"},
   "built_modules_prefixes": ["","debian/linux-image-7.2.0-ceralive-rk3588/lib/modules/7.2.0-ceralive-rk3588/kernel/"],
   "modules": [
     ["kernel/arch/arm64/crypto/aes-neon-blk.ko","",[]],

@@ -43,9 +43,48 @@ Two overlays exist, and both build from pinned source:
 
 ## 1. The variant model
 
-### Current pin — revision 17+osb1 on the FUSB302 receive series (kernel-patches #35)
+### Current pin — revision 17+osb3 with the Rock 5B+ PMIC reset mode
 
 `manifests/families/rk3588.yaml` pins `patches_commit`
+`c7c50ddc83b18189268bb848dcfe1ced2094d590` from
+[openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches),
+package version `7.2.0-ceralive17+osb3`. It is `17+osb2` with one first-party
+patch on top, 0063: the Rock 5B+ device tree sets `rockchip,reset-mode = <1>` on
+the RK806. With the PMIC's default, a SoC reset restarts the PMIC, the rails
+drop and the ramoops region in DRAM is lost. With mode 1 the PMIC resets its
+registers and leaves the rails up, so the record is still there on the next
+boot (see [crash logs across warm resets](reset-evidence.md)). Only the Rock 5B+
+gets the property; the Rock 5B, Rock 5T and Orange Pi 5 Plus device trees, every
+driver and the config are `17+osb2`'s.
+
+This revision is built and pinned
+(`manifests/kernel/pins/7.2.0-ceralive17+osb3.json`, written from a cold build).
+The property was measured on one Rock 5B+ with a patched device tree; this
+package has not been booted on a board. The fork commit must be pushed before a
+fresh clone or CI can fetch it.
+
+### Previous pin — revision 17+osb2 with the RK806 power-key long press
+
+`manifests/families/rk3588.yaml` pinned `patches_commit`
+`e2b50641c71188af3713acc040cbb3ad7a86e82b` from
+[openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches),
+package version `7.2.0-ceralive17+osb2`. It is `17+osb1` with one first-party
+patch on top, 0062: the RK806 power-key cell passes the PMIC's long-press
+interrupt (`RK806_IRQ_PWRON_LP`, declared by mainline but never handed to the
+cell), and `rk805-pwrkey` requests it as `rk805_pwrkey_long` and reports a
+momentary `KEY_VENDOR` each time it fires. `KEY_POWER`, its interrupts and the
+PMIC's `PWRON_KEY` setting (long press at 1 s, hard power-off at 6 s) are
+unchanged; systemd-logind does not act on `KEY_VENDOR`. Every other payload and
+the config are `17+osb1`'s.
+
+This revision is built and pinned
+(`manifests/kernel/pins/7.2.0-ceralive17+osb2.json`, written from a cold build).
+It has not been booted on a board. The fork commit must be pushed before a
+fresh clone or CI can fetch it.
+
+### Earlier pin — revision 17+osb1 on the FUSB302 receive series (kernel-patches #35)
+
+`manifests/families/rk3588.yaml` pinned `patches_commit`
 `e2393cb5c755c5ddd223e2a496a38e036c94f63d` from
 [openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches),
 package version `7.2.0-ceralive17+osb1`. The series is upstream kernel-patches
@@ -519,7 +558,9 @@ The kernel epoch comes from the pinned kernel commit's **committer** time in
 the verified clone, before patches are applied, for image and kernel-only
 builds alike. It does not use image-repository HEAD or an ambient epoch override.
 Debian packaging timestamps, including its changelog, use that same pinned epoch.
-The fork source pin is `7.2.0-ceralive17+osb1`, built and pinned. It is revision 16
+The fork source pin is `7.2.0-ceralive17+osb3`, built and pinned. It is `17+osb2`
+with the Rock 5B+ PMIC reset mode (0063); `17+osb2` is `17+osb1`
+with the RK806 power-key long-press report (0062), and `17+osb1` is revision 16
 on the kernel-patches #35 series, with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
 and Intel IPU drivers disabled, as in CERALIVE revision 9. Every symbol from
 `HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment and independently
@@ -529,8 +570,8 @@ to revision 11, which added explicit rfkill requirements to the fork's revision 
 ramoops reservation) on top of revision 8, which added nftables reject for
 NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
 the kernel-patches PR #28 pin. Revision 10 was an unpublished candidate and is retired.
-Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 16 and
-`17+osb1` must never be reissued with changed bytes.
+Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 16,
+`17+osb1`, `17+osb2` and `17+osb3` must never be reissued with changed bytes.
 
 The family fingerprint excludes DTB paths and local container image IDs, but
 includes Dockerfile bytes, base digest, sorted package/version/architecture
@@ -559,7 +600,7 @@ all-module compatibility allowlist.
 `tests/fixtures/kernel-firmware-v7.2.json` records real module metadata,
 built-in dependencies, and the pinned archive's file/link names and
 targets, not payload blobs. It is captured from the pinned cold build of
-`7.2.0-ceralive17+osb1`. The regression binds that provenance to the current
+`7.2.0-ceralive17+osb3`. The regression binds that provenance to the current
 source, patch and version pins, so every new pin needs a new capture. It also rejects
 excluded module paths and any remaining `nvidia/` consumer. It reconstructs
 the namespace, checks the image-equivalent closure and removes required
@@ -1051,7 +1092,9 @@ consume artifacts; they do not authorize publication or add a kernel workflow.
 See the [kernel release runbook](kernel-release.md) for the production source
 pin and signed APT availability requirements. Publication remains owner-gated.
 
-The fork source pin is `7.2.0-ceralive17+osb1`, built and pinned. It is revision 16
+The fork source pin is `7.2.0-ceralive17+osb3`, built and pinned. It is `17+osb2`
+with the Rock 5B+ PMIC reset mode (0063); `17+osb2` is `17+osb1`
+with the RK806 power-key long-press report (0062), and `17+osb1` is revision 16
 on the kernel-patches #35 series, with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
 and Intel IPU drivers disabled, as in CERALIVE revision 9. Every symbol from
 `HARDWARE_EXCLUDED_KCONFIG` is explicitly off in the fragment and independently

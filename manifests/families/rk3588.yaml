@@ -301,13 +301,13 @@ variants:
       # The base is the CERALIVE/rk3588-kernel-patches `main` commit
       # 60101cd (PR #35), whose series takes slots 0001 to 0058. Patch 0029's
       # Rock Try.SRC preference is retired: the Rock connector defaults to sink;
-      # the Orange connector stays source. The pin below is on the fork branch
-      # `osb/pr/image-11-kernel`, which is that commit plus one commit with 0059, 0060
-      # and 0061 (the former fork 0058, 0059 and 0060, renumbered after #35).
-      # A fresh clone reaches the pin only once that branch is on the fork.
+      # the Orange connector stays source. The fork branch
+      # `osb/pr/image-11-kernel` (e2393cb5, 17+osb1) is that commit plus one commit
+      # with 0059, 0060 and 0061 (the former fork 0058, 0059 and 0060, renumbered
+      # after #35). The pin below continues from it with 0062 and 0063.
       # Do not re-pin to `osb/pr/image-9-kernel`, `osb/pr/rtw89-leaving-flush` or
       # `osb/pr/mt76-usb-tx-leak`: they predate #35 and number the series
-      # differently. If this branch is squash-merged, re-pin to the resulting
+      # differently. If the pinned branch is squash-merged, re-pin to the resulting
       # fork `main` commit. The whole series applies to v7.2 with its post-apply
       # gate green.
       # Island v2026.9.4: artifact-bound Rock qualification passed 2026-09-15.
@@ -327,8 +327,17 @@ variants:
       # that drops the frames still queued in hardware for a station mac80211
       # removes or de-authorizes, and key removal after a station interface has
       # left its AP takes the same drop. Every other flush keeps the stock wait.
+      # 0062 routes the RK806 power-key long-press interrupt, which mainline
+      # declares but never passes to the power-key cell, and rk805-pwrkey reports
+      # it as a momentary KEY_VENDOR. KEY_POWER and the PMIC's PWRON_KEY setting
+      # (power-off after 6 s) are unchanged; logind ignores KEY_VENDOR.
+      # 0063 sets rockchip,reset-mode on the Rock 5B+ only, so a SoC reset leaves
+      # the PMIC rails up and the ramoops record in DRAM survives a reboot, a
+      # panic and a watchdog reset. The Orange Pi 5 Plus keeps the PMIC default.
+      # The pin below is the local fork commit c7c50ddc, one commit on top of
+      # e2b50641 (17+osb2). A fresh clone reaches it only once it is pushed.
       patches_git_url: https://github.com/openstreambox/rk3588-kernel-patches.git
-      patches_commit: e2393cb5c755c5ddd223e2a496a38e036c94f63d
+      patches_commit: c7c50ddc83b18189268bb848dcfe1ced2094d590
       patches_series: patches/series
 
       defconfig_base: defconfig
@@ -341,7 +350,7 @@ variants:
 
       # kernel_release is DERIVED, never guessed: `make -s kernelrelease
       # LOCALVERSION=-ceralive-rk3588` run against a fresh v7.2 clone at the
-      # pinned commit, with this exact 42-member series applied and the resolved
+      # pinned commit, with this exact 44-member series applied and the resolved
       # defconfig+fragment synced, answers 7.2.0-ceralive-rk3588.
       #
       # NOTE THE `.0`, because it is the whole reason that probe is mandatory.
@@ -375,7 +384,9 @@ variants:
       # CERALIVE revision 9). 17+osb1 is the first build of revision 17, on the
       # series rebased onto CERALIVE #35; its pin is
       # manifests/kernel/pins/7.2.0-ceralive17+osb1.json.
-      package_version: 7.2.0-ceralive17+osb1
+      # 17+osb2 is 17+osb1 with 0062, the RK806 power-key long-press report.
+      # 17+osb3 is 17+osb2 with 0063, the Rock 5B+ PMIC reset mode.
+      package_version: 7.2.0-ceralive17+osb3
 
       # PLATFORM-LAYER INSTALL MAPPING. bindeb-pkg puts arm64 in-tree DTBs under
       # /usr/lib/linux-image-<KERNELRELEASE>/<soc-vendor>/; the U-Boot boot script
@@ -434,6 +445,6 @@ variants:
       # It carries the same `.0` for the same reason edge does.
       local_version: -ceralive-rk3588-test
       kernel_release: 7.2.0-ceralive-rk3588-test
-      package_version: 7.2.0-ceralive17+osb1+test1
+      package_version: 7.2.0-ceralive17+osb3+test1
 
       dtb_deb_dir: /usr/lib/linux-image-7.2.0-ceralive-rk3588-test/rockchip

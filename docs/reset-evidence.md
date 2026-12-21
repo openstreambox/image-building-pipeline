@@ -17,6 +17,14 @@ The boot script is unchanged. A device-tree build failure fails the build,
 not a boot-time edit. Existing required symbols are PSTORE, PSTORE_RAM and
 PSTORE_CONSOLE, built in.
 
+The reservation alone does not keep the record on a ROCK 5B+: in its default
+reset mode the RK806 PMIC restarts on a SoC reset, so DRAM loses power. From
+`7.2.0-ceralive17+osb3` the ROCK 5B+ device tree sets `rockchip,reset-mode = <1>`,
+which resets the PMIC's registers and leaves the rails up. On one ROCK 5B+ with
+that property a reboot, a panic and a watchdog reset each kept the record, and a
+power cut still cleared it. ROCK 5B and Orange Pi 5 Plus keep the PMIC default:
+neither has been measured.
+
 This applies to newly built kernels, not existing released kernel packages.
 Production image assembly requires the matching authenticated kernel release;
 this draft does not publish one or alter the release admission checks.
