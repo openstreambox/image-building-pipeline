@@ -745,8 +745,7 @@ require_idle() {
 
 # cerastream is stopped for the install so no stream can start during it, and
 # started again however the script ends: success, failure, refusal or signal.
-# (Interrupting the rauc client does not cancel an install raucd has begun;
-# the encoder then runs beside it, as it does during a CeraUI OS update.)
+# The update lock and the flag below last as long: until raucd is idle again.
 #
 # A stream launched between the last check and the stop would be cut by the
 # stop. The flag below is this side of closing that: it is set before the
@@ -760,10 +759,12 @@ STOPPED_CERASTREAM=0
 restore_cerastream() {
     (( STOPPED_CERASTREAM )) || return 0
     STOPPED_CERASTREAM=0
+    # Output may go nowhere by now (a closed pipe or pty); it must not fail
+    # the cleanup.
     if systemctl start cerastream.service; then
-        echo "ceralive-update: started cerastream.service again"
+        echo "ceralive-update: started cerastream.service again" || :
     else
-        echo "ceralive-update: could not start cerastream.service again; start it by hand" >&2
+        echo "ceralive-update: could not start cerastream.service again; start it by hand" >&2 || :
         return 1
     fi
 }
@@ -773,13 +774,21 @@ on_exit() {
     if (( UPDATING_SET )); then rm -f -- "$UPDATING"; fi
     exit "$rc"
 }
-# A signal that arrives while rauc runs is held until rauc returns, so an
-# install that completed still drops the mark-good marker before the exit.
+# A signal that arrives while rauc runs is held until raucd is idle, so an
+# install that completed still drops the mark-good marker before the exit,
+# and the lock, the flag and the stopped encoder outlast the install.
 INSTALLING=0
 PENDING_SIGNAL=0
 on_signal() {
     if (( INSTALLING )); then PENDING_SIGNAL=$1; else exit "$1"; fi
 }
+# A reader that goes away (`| grep` that exits, a dropped ssh session) must
+# not kill this script or the rauc client with SIGPIPE: a death by SIGPIPE
+# skips on_exit and leaves the encoder stopped and the flag set. Children
+# inherit the ignore: a rauc client whose progress write then fails with
+# EPIPE may go on or exit non-zero, and either way the raucd wait below
+# keeps the lock and the encoder stop until raucd is idle.
+trap '' PIPE
 trap on_exit EXIT
 trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
@@ -803,25 +812,80 @@ case "$encoder" in
         ;;
 esac
 
+# raucd's Installer.Operation into RAUCD_OP: "idle" once no install runs.
+# busctl call, not get-property, so the timeout holds. busctl and the sleep
+# between polls run in sessions of their own, so a Ctrl-C or hangup at this
+# script's terminal does not end them; a poll lost to a signal anyway counts
+# as an error and is asked again.
+RAUCD_OP=""
+raucd_operation() {
+    local reply
+    reply="$(setsid --wait busctl --system --timeout=5 call de.pengutronix.rauc / \
+        org.freedesktop.DBus.Properties Get ss de.pengutronix.rauc.Installer Operation 2>/dev/null)" ||
+        return 1
+    [[ "$reply" =~ ^v\ s\ \"([a-z-]+)\"$ ]] || return 1
+    RAUCD_OP="${BASH_REMATCH[1]}"
+}
+# The rauc client can end before raucd does (killed, or its D-Bus connection
+# lost), and raucd goes on writing the slot. Hold everything for as long as
+# raucd reports an install, so a stream cannot start beside it and no second
+# update can take the lock. Errors are asked again. A raucd that stays
+# unaskable ends the wait only when no install can run: the client exited 0
+# (it saw raucd complete the install) or rauc.service is not running. While
+# rauc.service runs or its state is unreadable, everything stays held; only
+# SIGKILL ends that.
+wait_for_raucd() {
+    local client_rc=$1 polls=0 errors=0 limit="${CERALIVE_UPDATE_RAUCD_ERRORS:-60}" state
+    while :; do
+        if raucd_operation; then
+            errors=0
+            [[ "$RAUCD_OP" != idle ]] || return 0
+            (( polls++ % 60 )) ||
+                echo "ceralive-update: the rauc client ended; waiting for raucd to finish ($RAUCD_OP)" >&2 || :
+        elif (( ++errors >= limit )); then
+            errors=0
+            (( client_rc )) || return 0
+            state="$(systemctl show -P ActiveState rauc.service 2>/dev/null)" || state=""
+            case "$state" in
+                inactive|failed)
+                    echo "ceralive-update: cannot ask raucd, but rauc.service is $state, so no install runs" >&2 || :
+                    return 0 ;;
+            esac
+            echo "ceralive-update: warning: cannot ask raucd whether an install still runs; rauc.service is ${state:-unreadable}, waiting" >&2 || :
+        fi
+        setsid --wait sleep "${CERALIVE_UPDATE_RAUCD_POLL_S:-1}" || :
+    done
+}
+
 echo "ceralive-update: installing RAUC bundle from $CONF (BUNDLE_URL=$BUNDLE_URL)"
 INSTALLING=1
 rc=0
-rauc install "$BUNDLE_URL" || rc=$?
+# In a session of its own the client gets no Ctrl-C or hangup from this
+# script's terminal: those reach only this script, which holds them. It
+# inherits the update lock's descriptor, so the lock stands while it runs.
+setsid --wait rauc install "$BUNDLE_URL" || rc=$?
+wait_for_raucd "$rc"
 # Force the staged slot to re-prove streaming health after activation before it is
 # confirmed: /data is shared across A/B, so the new slot must NOT inherit this
 # slot's mark-good marker (task 29). The boot healthcheck re-creates it on success.
-if (( rc == 0 )); then rm -f "$DATA/ceralive/.slot-marked-good"; fi
+# A client killed by a signal says nothing of the install, which may have
+# completed: drop the marker then too (it only costs a re-proof).
+# raucd is idle by now, so a failure here may start the encoder again.
+if (( rc == 0 || rc > 128 )); then
+    rm -f "$DATA/ceralive/.slot-marked-good" ||
+        die "could not remove $DATA/ceralive/.slot-marked-good; the installed slot would skip its health re-proof"
+fi
 INSTALLING=0
 if (( PENDING_SIGNAL )); then
     if (( rc == 0 )); then
-        echo "ceralive-update: interrupted; the install to the inactive slot completed" >&2
+        echo "ceralive-update: interrupted; the install to the inactive slot completed" >&2 || :
     fi
     exit "$PENDING_SIGNAL"
 fi
-if (( rc )); then echo "ceralive-update: rauc install failed (exit $rc)" >&2; exit "$rc"; fi
+if (( rc )); then echo "ceralive-update: rauc install failed (exit $rc)" >&2 || :; exit "$rc"; fi
 
 restore_cerastream || die "installed to inactive slot, but cerastream.service is not running"
-echo "ceralive-update: installed to inactive slot but not activated; activate it at a clean idle shutdown before reboot."
+echo "ceralive-update: installed to inactive slot but not activated; activate it at a clean idle shutdown before reboot." || :
 exit 0
 EOF
   chmod +x /usr/local/bin/ceralive-update
