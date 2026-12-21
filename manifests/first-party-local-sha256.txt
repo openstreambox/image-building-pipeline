@@ -9,5 +9,7 @@
 54baf41969b7e3e1de7d06e8aba9698b4d73ec1df64dc94077728b2aee24aade  modemmanager_1.24.2-2~ceralive.3+osb4_arm64.deb
 5ab28750df25c1995e0f43661cf68f8021c60ca49c0f0d9aff5047f403747f27  libmm-glib0_1.24.2-2~ceralive.3+osb4_arm64.deb
 500694e11cb154bb49f6800a92c4bd1998c37a66ba14d086d693956f88e6431f  srtla_4.3.0+git20261218.e4fa335.osb5_arm64.deb
+# TODO(image 12, T4784): image 11's engine row; replace it with the image 12 engine build.
 77ecc0fc84baf5c6e1db95baa7a09c6c031fc7c1c8dde04f33dc4e3f3ea6aab5  cerastream_2026.12.0+osb4_arm64.deb
+# TODO(image 12, T4785): image 11's CeraUI row; replace it with the image 12 CeraUI build.
 c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25  ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb
