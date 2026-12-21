@@ -545,14 +545,17 @@ pins stay where the [Image 11 CeraUI train](#image-11-ceraui-train-2026-12-20)
 section describes them. The build is held by its row in
 `manifests/first-party-local-sha256.txt`.
 
-- **Source:** commit `e46276455253e70932c4b265b94e503490d32ba6`, a merge of
-  `5f0370ee5b` with `e232467373`. It is 14 commits after the third candidate's
-  `24ea9d5a3e`, which is an ancestor.
+- **Source:** commit `2b3c7ab97fb86b9f30bbe54c84a6e478cde60346`, one commit on
+  `e46276455253`, a merge of `5f0370ee5b` with `e232467373`. It is 15 commits
+  after the third candidate's `24ea9d5a3e`, which is an ancestor.
 - **What changed:** the audio backend is PipeWire only, and a restored marker
   that names a backend no longer offered is dropped; the restart carrying hold is
   skipped only on the previous backend's measured idle proof or when it left no
   marker; a notice shows while the audio source delivers no sound and ends with
-  its stream; a chosen silence is forgotten when the engine numbers a new stream;
+  its stream; a chosen silence is bound to the engine stream it was chosen for,
+  which ends on a new session, stream or attempt number or an idle frame, and a
+  switch reply that arrives after its stream ended or after a later request was
+  answered no longer counts;
   a returning SRT camera gets time before the restart; an autoconnect hold counts
   as ended when the modem has left; an FM350 configuration timeout is treated as
   the restart it starts; and journal temp files a killed process left behind are
@@ -564,7 +567,7 @@ section describes them. The build is held by its row in
 
 | Package (arm64) | sha256 |
 |---|---|
-| `ceralive-device_2026.12.1-20261221T072955.e4627645_arm64.deb` | `e0f77a6f386e8683f2fb275db115bbd8c9d79a64282b38f9213f4ff07fe117b6` |
+| `ceralive-device_2026.12.1-20261221T125631.2b3c7ab9_arm64.deb` | `19b4f67ff33709cab5983082b27f07b9e7c0aa3948a606824f35731635be1c01` |
 
 ## Downstream engine rebuild 2026.12.0+osb5 (2026-12-21)
 
