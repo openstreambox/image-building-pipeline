@@ -538,9 +538,71 @@ row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
 
+## Image 12 CeraUI (2026-12-21)
+
+Image 12 replaces the CeraUI build of the third image 11 candidate. The version
+pins stay where the [Image 11 CeraUI train](#image-11-ceraui-train-2026-12-20)
+section describes them. The build is held by its row in
+`manifests/first-party-local-sha256.txt`.
+
+- **Source:** commit `e46276455253e70932c4b265b94e503490d32ba6`, a merge of
+  `5f0370ee5b` with `e232467373`. It is 14 commits after the third candidate's
+  `24ea9d5a3e`, which is an ancestor.
+- **What changed:** the audio backend is PipeWire only, and a restored marker
+  that names a backend no longer offered is dropped; the restart carrying hold is
+  skipped only on the previous backend's measured idle proof or when it left no
+  marker; a notice shows while the audio source delivers no sound and ends with
+  its stream; a chosen silence is forgotten when the engine numbers a new stream;
+  a returning SRT camera gets time before the restart; an autoconnect hold counts
+  as ended when the modem has left; an FM350 configuration timeout is treated as
+  the restart it starts; and journal temp files a killed process left behind are
+  removed.
+- **Build:** the same container recipe as the image 11 builds, from a clean clone
+  of that commit.
+- **Engine contract:** the package depends on `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. The engine pin below meets both.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261221T072955.e4627645_arm64.deb` | `e0f77a6f386e8683f2fb275db115bbd8c9d79a64282b38f9213f4ff07fe117b6` |
+
+## Downstream engine rebuild 2026.12.0+osb5 (2026-12-21)
+
+On arm64 the image now selects `cerastream` `2026.12.0+osb5`. amd64 keeps
+CeraLive's `2026.12.0`. It is the `+osb4` build below plus these fixes:
+
+- bitrate: the rate grows only on a stream that fills its target, where a stream
+  at half its target counts as filled; a raised target is credited only after the
+  stream filled it, and nothing grows while the stream is held back;
+- meter: a stopped sole source is reopened while idle, the reopen is decided on
+  the current node state, and an idle source counts as running only when PipeWire
+  is known to run its capture;
+- network input: picture and sound are kept when a sender changes its tracks, and
+  a replaced decoder is closed before its track is followed;
+- audio: the ALSA clock adapter passes the RK3588 audit, and an admitted
+  capssetter is still judged;
+- stop: a stop in progress is not reported as a stalled stream.
+
+- **Source:** commit `91d5b79031ba54615917041111c552f507228819`. Every change of
+  `+osb4`'s `f9c085a860314b54ae89b9eab90c4c2ab5fbbf3d` is in it as an equivalent
+  commit; the two branch from `2d84937b`, so `f9c085a8` is not an ancestor. IPC
+  `SCHEMA_VERSION` is unchanged at `0.32.0`. Between the two commits nothing under
+  `.github` or `ci` changed, nor did `Cargo.toml` or `Cargo.lock`.
+- **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
+  commit time (`1797830902`).
+- **Package check:** the `+osb1` install check against the image runtime pins,
+  with `cerastream --version` printing `2026.12.0+91d5b79`.
+- **CeraUI contract:** CeraUI requires `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. This package meets both.
+- **Ordering:** `2026.12.0+osb4 < 2026.12.0+osb5 < 2026.12.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb5_arm64.deb` | `312160eb1c03b6dd415531d88d4c6abb2f1f0b97340e882beb27929ae871bf8b` |
+
 ## Downstream engine rebuild 2026.12.0+osb4 (2026-12-20)
 
-On arm64 the image now selects `cerastream` `2026.12.0+osb4`. amd64 keeps
+On arm64 the image selected `cerastream` `2026.12.0+osb4`. amd64 keeps
 CeraLive's `2026.12.0`. It is the `+osb2` build below plus these fixes:
 
 - bitrate: an interrupted line or a pause of the input is told apart from a full

@@ -1,6 +1,6 @@
 libsrt1.5-ceralive=1.5.7+ceralive.2
 cerastream=2026.12.0
-cerastream[arm64]=2026.12.0+osb4
+cerastream[arm64]=2026.12.0+osb5
 gstreamer1.0-libuvcsrc=2026.9.0
 ceralive-device[amd64]=2026.12.0-20261216T011218.9f892b2
 ceralive-device[arm64]=2026.12.0-20261216T011108.9f892b2

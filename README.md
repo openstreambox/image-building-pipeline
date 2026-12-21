@@ -970,9 +970,9 @@ and the sender `srtla` `4.3.0+git20261218.e4fa335.osb5`, the fork's sender on 4.
 with fresh-link probation, non-blocking reload joins, stall detection on SRT ACK
 evidence and bounded REG3 waits
 ([receipt](docs/first-party-pin-currency.md#downstream-srtla-sender-rebuild-on-430-osb5-2026-12-19)),
-and the engine `cerastream` `2026.12.0+osb4`, 2026.12.0 with the later bitrate,
+and the engine `cerastream` `2026.12.0+osb5`, 2026.12.0 with the later bitrate,
 egress, sound and audio meter fixes
-([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-2026120osb4-2026-12-20)).
+([receipt](docs/first-party-pin-currency.md#downstream-engine-rebuild-2026120osb5-2026-12-21)).
 They are not in that index, so a build supplies them through `--first-party-local-debs`,
 and the fetch accepts only the bytes listed in `manifests/first-party-local-sha256.txt`.
 The arm64 `ceralive-device` (CeraUI) is held the same way: its version pin stays at
@@ -982,7 +982,7 @@ image to the version it installed (`/etc/apt/preferences.d/ceralive-local-overri
 priority 1001), so a newer apt.ceralive.tv build of the same name never becomes
 the candidate and the device never offers it as a package update.
 
-The engine pin is `cerastream=2026.12.0` (arm64 takes the `+osb4` build of it
+The engine pin is `cerastream=2026.12.0` (arm64 takes the `+osb5` build of it
 above), the minimum version required by CeraUI v2026.12.0. The engine provides
 `cerastream-ipc-1` and depends on `gstreamer1.0-libuvcsrc`. The Rust sender is
 pinned to `srtla=4.3.0` (arm64 takes the osb5 build of it above); see the
