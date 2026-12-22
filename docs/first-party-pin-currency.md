@@ -538,6 +538,60 @@ row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
 
+## Test candidate after image 12 (2026-12-22)
+
+A bench test build, not a release. It takes image 12 and replaces two packages:
+the engine below, and the CeraUI build of
+[image 12](#image-12-ceraui-2026-12-21). The version pin of CeraUI stays; the
+build is held by its row in `manifests/first-party-local-sha256.txt`.
+
+- **Source:** commit `9a22a0f4826cf767b66532f8be25807a7b424990`, on image 12's
+  `2b3c7ab97fb86b9f30bbe54c84a6e478cde60346`.
+- **What changed:** the preview meter reads "Meter unavailable" until a level
+  arrives, and "Silent" only for measured silence; a stream whose number and id
+  arrive in different frames is one stream, so an acknowledged silence or a
+  chosen source is kept; a USB restart checks the device again after reading its
+  state and after a failed give-back; and the start-up cleanup removes only temp
+  files with a valid name.
+- **Build:** the same container recipe as image 12's, from a clean clone of that
+  commit.
+- **Engine contract:** the package depends on `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. The engine pin below meets both.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261222T174252.9a22a0f4_arm64.deb` | `eac8a39bb29f648004bf34d7e3fef7de09b9ebaa0c83544f60ec105a5d3ea1b3` |
+
+## Downstream engine rebuild 2026.12.0+osb6 (2026-12-22)
+
+On arm64 the image now selects `cerastream` `2026.12.0+osb6`. amd64 keeps
+CeraLive's `2026.12.0`. It is the `+osb5` build below plus these fixes:
+
+- encoder: the burst when a picture returns after black is bounded, black is told
+  from a still picture before the encoder rests, live keyframe asks are limited,
+  and the controller's target is kept across a rest;
+- start: the wait for the device providers is bounded, so the engine comes up
+  when PipeWire does not answer;
+- meter: an idle engine that lost PipeWire restarts itself once it has been up
+  long enough.
+
+- **Source:** commit `31bc56086214ecde4152548c16fa58f128c86502`, eight commits on
+  `+osb5`'s `91d5b79031ba54615917041111c552f507228819`. IPC `SCHEMA_VERSION` is
+  unchanged at `0.32.0`. Between the two commits nothing under `.github` or `ci`
+  changed, nor did `Cargo.lock`. The engine crate only turns on rustix's `time`
+  feature.
+- **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
+  commit time (`1797921045`).
+- **Package check:** the `+osb1` install check against the image runtime pins,
+  with `cerastream --version` printing `2026.12.0+31bc560`.
+- **CeraUI contract:** CeraUI requires `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. This package meets both.
+- **Ordering:** `2026.12.0+osb5 < 2026.12.0+osb6 < 2026.12.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb6_arm64.deb` | `781f26bfe6cf502717b2669d06b6605300d8c18e301a75dd8b1d0336663096bd` |
+
 ## Image 12 CeraUI (2026-12-21)
 
 Image 12 replaces the CeraUI build of the third image 11 candidate. The version
@@ -571,7 +625,7 @@ section describes them. The build is held by its row in
 
 ## Downstream engine rebuild 2026.12.0+osb5 (2026-12-21)
 
-On arm64 the image now selects `cerastream` `2026.12.0+osb5`. amd64 keeps
+On arm64 the image selected `cerastream` `2026.12.0+osb5`. amd64 keeps
 CeraLive's `2026.12.0`. It is the `+osb4` build below plus these fixes:
 
 - bitrate: the rate grows only on a stream that fills its target, where a stream
