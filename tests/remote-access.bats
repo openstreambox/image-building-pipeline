@@ -21,6 +21,7 @@ setup() {
   tar -czf "$T/ts.tgz" -C "$T/tar" tailscale_9.9.9_arm64
   printf 'TAILSCALE_VERSION=9.9.9\nTAILSCALE_URL_TEMPLATE=https://invalid/{ver}/{arch}\nTAILSCALE_SHA256_arm64=%s\nTAILSCALE_SHA256_amd64=%s\n' \
     "$(sha256sum "$T/ts.tgz" | cut -c1-64)" "$(printf 0%.0s {1..64})" >"$T/recipe.conf"
+  echo 'fixture licence 9.9.9' >"$T/tailscale-9.9.9.LICENSE"
   ssh-keygen -q -t ed25519 -N '' -C support@example.invalid -f "$T/support" >/dev/null
 }
 
@@ -35,6 +36,21 @@ module() { # env assignments... -> runs setup_remote_access with stubbed enable_
   [ "$status" -eq 0 ]
 }
 
+@test "the committed pin has the licence text of its own version, and only that one" {
+  run bash -c 'source "$1"; echo "$TAILSCALE_VERSION"' _ "$SRC/tailscale.recipe.conf"
+  [ "$(cd "$SRC" && echo tailscale-*.LICENSE)" = "tailscale-$output.LICENSE" ]
+  grep -q '^BSD 3-Clause License$' "$SRC/tailscale-$output.LICENSE"
+  grep -q '^Copyright (c) .*Tailscale Inc' "$SRC/tailscale-$output.LICENSE"
+}
+
+@test "Tailscale is not installed without the licence text of its version" {
+  mv "$T/tailscale-9.9.9.LICENSE" "$T/tailscale-9.9.8.LICENSE"
+  module CERALIVE_TAILSCALE=1
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"licence text not found"*"tailscale-9.9.9.LICENSE"* ]]
+  [ ! -e "$T/root/usr/local/sbin/tailscaled" ]
+}
+
 @test "nothing is installed without remote-access options" {
   module
   [ "$status" -eq 0 ]
@@ -45,6 +61,7 @@ module() { # env assignments... -> runs setup_remote_access with stubbed enable_
   module CERALIVE_TAILSCALE=1
   [ "$status" -eq 0 ]
   [ -x "$T/root/usr/local/sbin/tailscaled" ] && [ -x "$T/root/usr/local/bin/tailscale" ]
+  cmp "$T/tailscale-9.9.9.LICENSE" "$T/root/usr/share/doc/tailscale/copyright"
   [ -x "$T/root/usr/local/sbin/ceralive-tailscale-enroll" ]
   [ "$(stat -c %a "$T/root/usr/local/sbin/ceralive-support-deb-install")" = 755 ]
   cmp "$SRC/ceralive-support-deb-install.py" "$T/root/usr/local/sbin/ceralive-support-deb-install"

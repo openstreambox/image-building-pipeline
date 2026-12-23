@@ -767,14 +767,20 @@ setup_rtmp_gateway() {
   fi
   log "MediaMTX ${MEDIAMTX_VERSION} (${arch}) sha256 verified: ${actual}"
 
-  # Extract only the static binary from the verified tarball.
+  # Extract the static binary and its licence from the verified tarball.
   tar -xzf "${tarball}" -C "${tmpdir}" mediamtx \
     || { rm -rf "${tmpdir}"; die "MediaMTX tarball missing 'mediamtx' binary member"; }
+  if ! tar -xzf "${tarball}" -C "${tmpdir}" LICENSE || [[ ! -s "${tmpdir}/LICENSE" ]]; then
+    rm -rf "${tmpdir}"
+    die "MediaMTX tarball missing its LICENSE text"
+  fi
 
   # Stage binary + config + unit. install -D creates parents; DESTROOT is empty in
   # production (absolute /usr,/etc) and a tmpdir in the offline self-test.
   local destroot="${MEDIAMTX_DESTROOT:-}"
   install -D -m 0755 "${tmpdir}/mediamtx" "${destroot}/usr/local/bin/mediamtx"
+  # MIT asks for the notice with every copy. The doc prunes keep only files named "copyright".
+  install -D -m 0644 "${tmpdir}/LICENSE" "${destroot}/usr/share/doc/mediamtx/copyright"
   install -D -m 0644 "${src}/mediamtx.yml" "${destroot}/etc/mediamtx.yml"
   install -D -m 0644 "${src}/ceralive-rtmp-gateway.service" "${destroot}/etc/systemd/system/ceralive-rtmp-gateway.service"
   rm -rf "${tmpdir}"

@@ -114,6 +114,15 @@ stage_assemble
 
 
 def test_sealed_mediamtx_reuses_recipe_hash_gate_without_network() -> None:
+    check_mediamtx_staging({"mediamtx": b"synthetic public binary", "LICENSE": b"synthetic licence\n"}, licensed=True)
+
+
+def test_mediamtx_is_not_staged_without_its_licence_text() -> None:
+    check_mediamtx_staging({"mediamtx": b"synthetic public binary"}, licensed=False)
+    check_mediamtx_staging({"mediamtx": b"synthetic public binary", "LICENSE": b""}, licensed=False)
+
+
+def check_mediamtx_staging(members: dict[str, bytes], *, licensed: bool) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         runtime = work / "runtime/rtmp-gateway"
@@ -122,10 +131,10 @@ def test_sealed_mediamtx_reuses_recipe_hash_gate_without_network() -> None:
         objects.mkdir()
         stream = io.BytesIO()
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
-            data = b"synthetic public binary"
-            header = tarfile.TarInfo("mediamtx")
-            header.size = len(data)
-            archive.addfile(header, io.BytesIO(data))
+            for name, data in members.items():
+                header = tarfile.TarInfo(name)
+                header.size = len(data)
+                archive.addfile(header, io.BytesIO(data))
         digest = hashlib.sha256(stream.getvalue()).hexdigest()
         (objects / digest).write_bytes(stream.getvalue())
         (runtime / "mediamtx.recipe.conf").write_text(
@@ -149,8 +158,12 @@ setup_rtmp_gateway
                                     env={"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work)},
                                     capture_output=True, text=True, timeout=10)
             assert "NETWORK ATTEMPT" not in result.stderr
-            if selected == digest:
+            if selected == digest and not licensed:
+                assert result.returncode != 0 and "missing its LICENSE text" in result.stderr
+                assert not (work / "result").exists()
+            elif selected == digest:
                 assert result.returncode == 0, result.stderr
+                assert (work / "result/usr/share/doc/mediamtx/copyright").read_bytes() == members["LICENSE"]
                 assert (work / "result/usr/local/bin/mediamtx").read_bytes() == b"synthetic public binary"
                 assert (work / "result/enabled").read_text() == "ceralive-rtmp-gateway.service\n"
             else:

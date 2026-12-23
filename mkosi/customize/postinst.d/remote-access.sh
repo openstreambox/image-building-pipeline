@@ -45,6 +45,10 @@ install_tailscale_binaries() {
   source "${recipe}"
   [[ "${TAILSCALE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "${recipe}: TAILSCALE_VERSION must be X.Y.Z"
   [[ -n "${TAILSCALE_URL_TEMPLATE}" ]] || die "${recipe}: TAILSCALE_URL_TEMPLATE is required"
+  # The release tarball has no licence text, so ours is committed beside the recipe.
+  # The version in its name makes a bump without the matching text fail the build.
+  local licence="${recipe%/*}/tailscale-${TAILSCALE_VERSION}.LICENSE"
+  [[ -s "${licence}" ]] || die "Tailscale licence text not found: ${licence}"
   local arch="${TAILSCALE_ARCH:-}"
   [[ -n "${arch}" ]] || arch="$(dpkg --print-architecture)"
   case "${arch}" in amd64 | arm64) ;; *) die "unsupported architecture for Tailscale: '${arch}'" ;; esac
@@ -74,6 +78,7 @@ install_tailscale_binaries() {
     || { rm -rf "${tmp}"; die "Tailscale tarball lacks ${dir}/tailscale{,d}"; }
   install -D -m 0755 "${tmp}/${dir}/tailscaled" "${dest}/usr/local/sbin/tailscaled"
   install -D -m 0755 "${tmp}/${dir}/tailscale" "${dest}/usr/local/bin/tailscale"
+  install -D -m 0644 "${licence}" "${dest}/usr/share/doc/tailscale/copyright"
   rm -rf "${tmp}"
   log "Tailscale ${TAILSCALE_VERSION} (${arch}) installed, sha256 ${actual}"
 }

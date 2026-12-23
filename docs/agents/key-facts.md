@@ -880,6 +880,11 @@ because each is a case where the obvious placement is the wrong one:
   docs and the FINAL app layer prunes them
   (`app/mkosi.postinst.chroot::prune_package_docs`, which keeps
   `/usr/share/doc/*/copyright`). Do not re-add `WithDocs=no` to any layer.
+- **A binary fetched outside apt brings its own licence text** to
+  `/usr/share/doc/<name>/copyright`, the one name the doc prunes keep. MediaMTX's
+  comes out of its pinned tarball. Tailscale's tarball has none, so the text is
+  committed as `tailscale-<version>.LICENSE` beside the recipe. The build stops
+  when either is missing.
 - **`zstd` in `shared.list` is too LATE.** The runtime layer installs
   `shared.list` after the platform layer already generated the initrd, so
   initramfs-tools fell back to gzip on every build. `platform/mkosi.postinst`
