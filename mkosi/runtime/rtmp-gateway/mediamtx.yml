@@ -19,8 +19,9 @@
 # gateway and no UDP-TS push leg. The loopback pull contract is why MediaMTX
 # alone suffices for SRT here (an SRT push→UDP-TS rewrap tool is not needed).
 #
-# EVERY other protocol stays disabled ON PURPOSE (RTSP/HLS/WebRTC/MoQ/API/
-# metrics/pprof/playback).
+# EVERY other protocol stays disabled ON PURPOSE (RTSP/HLS/WebRTC/MoQ/metrics/
+# pprof/playback). MediaMTX's own HTTP API is on, but only on a Unix socket, so
+# that a service on the device can read the gateway's state and change its rules.
 #
 # MACHINE-READABLE TOPOLOGY CONTRACT: the two TOP-LEVEL keys `srt: yes` and
 # `srtAddress: :4001` below ARE the proof CeraUI's dual-topology probe parses
@@ -59,10 +60,22 @@ rtsp: false
 hls: false
 webrtc: false
 moq: false
-api: false
 metrics: false
 pprof: false
 playback: false
+
+# HTTP API for a service on the device: who is connected, and rule changes that
+# take effect without a restart. Those live in memory only: when the gateway
+# restarts or this file changes, the rules below apply again, and the service has
+# to set its own again.
+#
+# A Unix socket, NOT a loopback port. The API can add a path with a hook, which
+# runs a command. On a port, any program on the device could do that, and before
+# MediaMTX 1.21.1 so could a web page open in a browser there
+# (GHSA-w334-5mp5-h897). MediaMTX makes the socket 0755, so only root and the
+# gateway's own user can use it. The directory is the unit's RuntimeDirectory=.
+api: true
+apiAddress: unix:///run/ceralive-rtmp-gateway/api.sock
 
 ###############################################
 # Authentication — anonymous LAN publish + loopback read, scoped to publish/live.
@@ -82,6 +95,13 @@ authInternalUsers:
         path: publish/live
       - action: read
         path: publish/live
+  # The API above. No password: the socket's file mode decides who gets in. A
+  # request over it has no address, so `ips` must stay empty here.
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: api
 
 ###############################################
 # Paths — exactly one: publish/live (the cerastream contract path).

@@ -685,8 +685,9 @@ setup_ceralive_watchdog_margin() {
 # loopback so cerastream can pull it — `rtmpsrc rtmp://127.0.0.1/publish/live` or
 # `srt://127.0.0.1:4001?streamid=read:publish/live` (app=publish, stream=live —
 # HARDCODED in cerastream crates/cerastream-core/src/sources/spec.rs). Every other
-# MediaMTX protocol (RTSP/HLS/WebRTC/MoQ/API/metrics/pprof/playback) is disabled in
-# mediamtx.yml. MediaMTX's built-in SRT server terminates the SRT leg directly
+# MediaMTX protocol (RTSP/HLS/WebRTC/MoQ/metrics/pprof/playback) is disabled in
+# mediamtx.yml, and its HTTP API listens on a Unix socket only.
+# MediaMTX's built-in SRT server terminates the SRT leg directly
 # (Todo 14 B2): cerastream pulls the SRT read stream on loopback, exactly as it
 # pulls RTMP — one MediaMTX process owns both ingest protocols.
 #
