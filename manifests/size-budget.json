@@ -1,14 +1,14 @@
 {
   "_comment": "rootfs_bytes_max is the BLOCKING per-board content ceiling, not the frozen 4096M ext4 slot size. The universal 1500000000-byte placeholder is retired for RK3588 full-firmware adoption: both boards use 3500000000, x86 remains 1500000000. Budget review uses wet per-board measurements and stays below the frozen slot minus 536870912 bytes; actual populated-slot bavail and inode reserves are checked independently. Planning estimates authorize no artifact. See docs/bluetooth-firmware-closure.md. Keys beginning with '_' are metadata, not board entries.",
   "_baked_binaries": {
-    "_comment": "Non-apt binaries fetched + staged into the rootfs at build time (postinst-lib.sh), recorded here so the per-board rootfs_bytes_max headroom stays auditable. bytes = staged binary size measured 2026-07-02; all comfortably under the 1.5 GB ceiling. Metadata only \u2014 NOT a board entry (measure-size.sh ignores '_'-prefixed keys).",
+    "_comment": "Non-apt binaries fetched + staged into the rootfs at build time (postinst-lib.sh), recorded here so the per-board rootfs_bytes_max headroom stays auditable. bytes = staged binary size measured 2026-12-23; all comfortably under the 1.5 GB ceiling. Metadata only \u2014 NOT a board entry (measure-size.sh ignores '_'-prefixed keys).",
     "mediamtx": {
-      "version": "v1.19.2",
+      "version": "v1.23.0",
       "staged_path": "/usr/local/bin/mediamtx",
       "recipe": "mkosi/runtime/rtmp-gateway/mediamtx.recipe.conf",
-      "bytes_amd64": 54125337,
-      "bytes_arm64": 62164043,
-      "note": "RTMP ingest gateway (Todo 14). Per-arch static Go binary; ~52 MiB (amd64) / ~59 MiB (arm64). The plan estimated ~30 MB; the real measured delta is recorded here."
+      "bytes_amd64": 58437492,
+      "bytes_arm64": 68062366,
+      "note": "RTMP ingest gateway (Todo 14). Per-arch static Go binary; ~56 MiB (amd64) / ~65 MiB (arm64). The plan estimated ~30 MB; the real measured delta is recorded here."
     }
   },
   "_measurement_note": "`measured` records rootfs.tar apparent bytes, matching ci/size-baseline.<board>.json. Both RK3588 boards use independently verified 2026-12-11 production rootfs measurements on 7.2.0-ceralive9 with RAUC 1.15.2-2+ceralive.1, not signed candidates. Historical ceralive8 remains unmeasured on both boards; no before/after savings or hardware qualification is claimed. See docs/size-notes.md section 4 for provenance. Absolute ceilings and slot-reserve gates are unchanged. x86-minipc has no wet build yet, so it stays null.",
