@@ -23,7 +23,12 @@ ExecStart=/usr/local/bin/mediamtx /etc/mediamtx.yml
 Restart=on-failure
 RestartSec=2s
 
-# Least-privilege hardening — the relay needs only its RTMP socket, no on-disk state.
+# Holds the API's Unix socket (apiAddress in /etc/mediamtx.yml).
+RuntimeDirectory=ceralive-rtmp-gateway
+RuntimeDirectoryMode=0750
+
+# Least-privilege hardening — the relay needs only its ingest listeners and the
+# API socket above, no on-disk state.
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -33,7 +38,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
