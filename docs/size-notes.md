@@ -471,8 +471,9 @@ ONLY (see `docs/DEFERRED.md` items 7 & 8).
 
 - `nftables` — ships `/usr/sbin/nft` (the ruleset loader). The oneshot unit runs
   `nft -f /etc/ceralive/ingest-firewall.nft` at boot into a dedicated
-  `inet ceralive_ingest_fw` table (policy-accept chain; only the two ingest ports on
-  the WAN classes are dropped — no default-deny, so no other service is affected).
+  `inet ceralive_ingest_fw` table (policy-accept chain; only the two ingest ports,
+  the page and SSH are blocked, and only on links that can be a modem — no
+  default-deny, so no other service is affected).
 
 ### Size impact *(estimate)*
 

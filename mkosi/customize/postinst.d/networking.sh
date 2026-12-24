@@ -366,7 +366,8 @@ setup_provisioning() {
 # DEFERRED.md items 7 & 8), which is only safe on the LAN. The ruleset DROPS both
 # ports on the WAN/modem/WWAN/ppp uplink classes (usb*/enx*/ww*/ppp* — the SAME
 # classes the SRTLA dispatcher in §6 uses), so the anonymous ingest is reachable
-# from LAN/hotspot ONLY. `nft` is provided by the `nftables` package (shared.list);
+# from LAN/hotspot ONLY. The same table keeps strangers on those links away from
+# the page and SSH. `nft` is provided by the `nftables` package (shared.list);
 # this function only stages + enables. CERALIVE_RUNTIME_SRC must point at the
 # runtime/ source dir.
 # ---------------------------------------------------------------------------

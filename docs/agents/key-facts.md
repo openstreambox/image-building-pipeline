@@ -3088,6 +3088,25 @@ fragment with the parent declared ahead of the `inet` child, `=m` rejected,
 `CONFIG_NFT_COUNTER` forbidden, and the real fragment driven against a
 reproduction of the board's own `# CONFIG_NF_TABLES is not set` answer.
 
+**The page and SSH are closed towards modem links; where the link's name says
+nothing, the sender's address decides** [EXISTS]
+
+A mobile plan can give the modem a public address (a public IPv4 option, global
+IPv6), and the page has no owner until its first visitor sets a password.
+`ingest-firewall.nft` drops `:22`/`:80`/`:443` on `ww*`/`ppp*`. By name, `usb*`,
+`enx*` and any `eth*` but the on-board `eth0` can be a modem as well as a phone on
+its cable or a network adapter; a second modem with the same MAC address stays
+`eth1`, and so is the second on-board port of the Orange Pi 5+ named. There only
+private, link-local and unique local senders pass. Others get a TCP reset, not
+silence, so a browser that opened the device's name and tried its global IPv6
+address first goes on at once to its private IPv4 address, if the name has one. A
+global IPv6 address typed by hand has nothing to go on to: on `eth1` it is refused
+from the same network too, where the name, the private IPv4 address or the `eth0`
+port still work. The reset needs the built-in `CONFIG_NFT_REJECT` family. A
+ruleset that does not load leaves the device as open as without it: the page does
+not require this unit, because that would lock the operator out. Guard:
+`tests/ingest-firewall.bats`.
+
 **One A/B slot-state core, two persistence adapters** [EXISTS]
 
 RK3588 and x86 run the SAME A/B + bootcount model (`BOOT_ORDER` + per-slot

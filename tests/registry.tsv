@@ -107,6 +107,8 @@ tests/lib/kernel-boot-fixtures.bash	helper	support	invoked-by-suite	offline dpkg
 tests/kernel-config-fragment.bats	bats	unit	default-bats	Kconfig fragment survival gate and required/forbidden symbol manifests
 tests/kernel-build-resilience.bats	bats	unit	default-bats	pinned-fetch retry, pin-mismatch never retried, memory-derived make -j
 tests/build-cache-overhaul.bats	bats	unit	default-bats	BuildKit apt cache mounts, kernel-source mirror wiring, mkosi cache privilege domains and the opt-in apt proxy
+tests/ingest-firewall.bats	bats	unit	default-bats	ingress firewall with real packets: page, SSH and video ports per link name and sender
+tests/ingest-firewall-netns.py	helper	support	invoked-by-suite	both sides of every link in two disposable network namespaces, run by ingest-firewall.bats
 tests/uplink-sharing-carrier.bats	bats	unit	default-bats	sharing packages, qdisc matrix, ip_forward posture, ceralive-share.service REQ-USB-020..026 and the firewall-backend pin
 tests/dtb-prune-contract.bats	bats	unit	default-bats	board-only DTB trim in both locations on both kernel paths
 tests/x86-raucb-bundle.bats	bats	integration	default-bats	signed x86 RAUC bundle assembly
