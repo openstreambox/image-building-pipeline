@@ -79,7 +79,8 @@ assert isinstance(board_id, str) and re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', b
 print('ceralive-' + board_id)
 PY
 )" || die 'invalid resolved board identity'
-get "$channel_url" "$tmp/channel.json" 200 || die 'channel manifest fetch failed'
+get "$channel_url" "$tmp/channel.json" 200 ||
+  die "channel manifest fetch failed (HTTP 404: the $channel channel has no image for $board, pick another one with --channel)"
 if [[ -n "$keyring" ]]; then
   get "$channel_url.sig" "$tmp/channel.sig" 200 || die 'channel signature fetch failed'
   openssl cms -verify -binary -inform DER -in "$tmp/channel.sig" -content "$tmp/channel.json" \

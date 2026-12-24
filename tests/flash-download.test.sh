@@ -182,6 +182,13 @@ sign() {
 }
 sign
 run() { bash "$downloader" --board rock-5b-plus --out "$tmp/out" --jobs 2 --keyring "$tmp/root.pem"; }
+# The fixture publishes `stable` only, so `beta` is a channel without an image.
+if bash "$downloader" --board rock-5b-plus --channel beta --out "$tmp/out" >"$tmp/no-image.log" 2>&1; then
+  bad 'channel without an image accepted'
+else
+  ok 'channel without an image refused'
+fi
+check grep -qF 'the beta channel has no image for rock-5b-plus' "$tmp/no-image.log"
 orange_channel="$tmp/site/channels/stable/orange-pi-5-plus.json"
 mkdir -p "$tmp/site/releases/orange-pi-5-plus/2026.10.1"
 cp -a --reflink=auto "$release/." "$tmp/site/releases/orange-pi-5-plus/2026.10.1/"
