@@ -145,7 +145,8 @@ with **no GRUB tooling**.
    it (the ladder), persists (`save_env`).
 4. It boots `/vmlinuz` + `/initrd.img` from that slot, `root=PARTLABEL=rootfs_a|b`.
 5. A healthy OS runs `ceralive-boot-state mark-good <slot>` (RAUC `set-state good`) →
-   the counter resets, so a good slot never counts down.
+   the counter resets, so a good slot never counts down. It also takes the head of
+   `BOOT_ORDER` when the slot there has no attempts left.
 6. A slot that keeps failing bleeds 3→2→1→0; the **next** boot's step 3 skips it and
    selects the other slot — **automatic rollback**.
 
@@ -156,7 +157,7 @@ with **no GRUB tooling**.
 | `get-primary` | first slot in `BOOT_ORDER` with attempts left |
 | `set-primary <name>` | move `<name>` to head of `BOOT_ORDER` + reset attempts |
 | `get-state <name>` | `good` / `bad` |
-| `set-state <name> good\|bad` | `good`: reset attempts; `bad`: zero + drop from order |
+| `set-state <name> good\|bad` | `good`: reset attempts, and move `<name>` to the head if the slot there has none left; `bad`: zero + drop from order |
 
 All four delegate to `ceralive-boot-state` (the x86 grubenv engine), so the bootloader
 (`grub.cfg`), the RAUC backend, and the offline test share **one** implementation.

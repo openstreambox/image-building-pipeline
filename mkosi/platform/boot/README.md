@@ -99,6 +99,9 @@ device, so `ceralive-boot-state` writes it defensively:
    explicitly rather than inferring it from the root device.
 6. A healthy OS calls **`ceralive-boot-state mark-good <slot>`** (RAUC `set-state good`),
    which resets the counter to the full budget — so a good slot never counts down.
+   If the slot in front of it has no attempts left, it also takes the head of
+   `BOOT_ORDER`: after a rollback that is the slot that failed, and the head is what
+   boots once every attempt is spent.
 7. A slot that keeps failing never marks itself good: its counter bleeds 3→2→1→0 and
    the **next** boot's selection skips it and chooses the other slot — **automatic rollback**.
 
@@ -203,7 +206,7 @@ with the operation as `$1` and the slot `bootname` (A/B) as the trailing argumen
 | `get-primary` | first slot in `BOOT_ORDER` with attempts left (the one that boots next) |
 | `set-primary <name>` | move `<name>` to the head of `BOOT_ORDER` + reset its attempts (activate a freshly-installed slot) |
 | `get-state <name>` | `good` / `bad` |
-| `set-state <name> good\|bad` | `good`: reset attempts; `bad`: zero attempts + drop from `BOOT_ORDER` |
+| `set-state <name> good\|bad` | `good`: reset attempts, and move `<name>` to the head if the slot there has none left; `bad`: zero attempts + drop from `BOOT_ORDER` |
 
 Debian bookworm's RAUC 1.8 reads `rauc.slot=` natively and invokes the four
 state/primary operations. RAUC 1.11+ prefers the optional `get-current` operation,

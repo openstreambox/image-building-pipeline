@@ -3295,6 +3295,13 @@ decrement. Every subsequent reboot therefore boots A again, forever; it never fa
 through to B. The A/B safety net requires **at least one slot to have a nonzero counter
 at all times**.
 
+Which slot is the head matters just as much. An automatic rollback leaves
+`BOOT_ORDER=B A` with `BOOT_B_LEFT=0`, so three further starts of A that end before its
+confirmation (a power cut, a loose plug) used to hand every later boot to B, the slot that
+had failed. `set-state <slot> good` therefore moves the confirmed slot to the head when the
+slot in front has no attempts left; a head that still has attempts, such as an armed
+update, keeps its place. `tests/boot-state-core.test.sh` holds both.
+
 A slot can reach `_LEFT=0` and never regain its normal budget of 3 when its booted OS
 never completes the mark-good path. This can happen after a manual reset or
 power-cycle outside the normal flow, or during bench RAUC installs when
