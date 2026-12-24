@@ -65,7 +65,10 @@ MARK_CALL='[ -e "${CERALIVE_PROVISION_ACTIVE_FLAG:-$CERALIVE_PROVISION_STATE_DIR
 # up/down/delete of the setup AP are deliberately not modelled: the script must not
 # issue them, and checks assert that. The portal's user profile is modelled too: its
 # `connection add` records it (UUID STUB_USER_UUID), a delete by name removes it, and
-# `-f NAME,TYPE` lists the model unless STUB_PROFILES_FILE replaces it. Faults: STUB_AP_DOWN_RC (down fails, AP stays
+# `-f NAME,TYPE` lists the model unless STUB_PROFILES_FILE replaces it. Its hidden flag is a
+# detail too, given at the add or by a modify. STUB_SCAN_FILE holds the rows of a scan as
+# `-g SSID` prints them ('\' and ':' escaped, an empty row for a hidden access point), and
+# STUB_SCAN_RC is its exit code. Faults: STUB_AP_DOWN_RC (down fails, AP stays
 # up), STUB_DELETE_RC (delete fails), STUB_NM_READ_RC (profile/active reads fail),
 # STUB_ACTIVE_READ_RC (only the active-connection read fails).
 cat >"${BIN}/nmcli" <<'STUB'
@@ -84,7 +87,7 @@ rows() { while IFS= read -r line; do [ -n "$line" ] || continue
            case "$1" in nut) echo "$n:$u:$t" ;; utn) echo "$u:$t:$n" ;; nt) echo "$n:$t" ;; esac
          done <"$P"; }
 case "$args" in
-  *"dev wifi list"*) [ -n "${STUB_SCAN_FILE:-}" ] && cat "$STUB_SCAN_FILE"; exit 0 ;;
+  *"dev wifi list"*) [ -n "${STUB_SCAN_FILE:-}" ] && cat "$STUB_SCAN_FILE"; exit "${STUB_SCAN_RC:-0}" ;;
   *"-f CONNECTIVITY general status"*) printf "%s\n" "${STUB_CONNECTIVITY:-full}"; exit 0 ;;
   # NM 1.52.1's projections: a UUID-only request prints only active rows that still
   # have a saved profile; naming an active field (ACTIVE-PATH) prints every active or
@@ -104,7 +107,7 @@ case "$args" in
                              set -- $args; field="$2"; uuid="${!#}"
                              awk -v u="$uuid" -v f="$field" '$1 == u && $2 == f { sub(/^[^ ]+ [^ ]+ /, ""); print }' "$D"; exit 0 ;;
   *"connection show uuid "*) set -- $args; field="$2"; uuid="${!#}"
-                             awk -v u="$uuid" -v f="$field" '$1 == u && $2 == f { sub(/^[^ ]+ [^ ]+ /, ""); print }' "$D"; exit 0 ;;
+                             awk -v u="$uuid" -v f="$field" '$1 == u && $2 == f { sub(/^[^ ]+ [^ ]+ /, ""); print }' "$D" | sed 's/[\\:]/\\&/g'; exit 0 ;;
   *"802-11-wireless.ssid connection show"*) printf "%s\n" "${STUB_CON_SSID:-HomeNet}"; exit 0 ;;
   *"-f NAME,TYPE connection show"*) if [ -n "${STUB_PROFILES_FILE:-}" ]; then cat "$STUB_PROFILES_FILE"; else rows nt; fi; exit 0 ;;
   *"connection add"*ceralive-ap*)
@@ -132,10 +135,12 @@ case "$args" in
                           [ -n "$u" ] || exit 10
                           drop_uuid "$u"; exit 0 ;;
   *"device disconnect"*) : >"$A"; exit 0 ;;
+  *"connection modify uuid "*" wifi.hidden yes") echo "$4 802-11-wireless.hidden yes" >>"$D"; exit 0 ;;
   *"connection add"*) if [ "${STUB_ADD_RC:-0}" -ne 0 ]; then echo "Error: failed to modify 802-11-wireless.ssid: invalid" >&2; exit "$STUB_ADD_RC"; fi
                       u="${STUB_USER_UUID:-0000aaaa-0000-4000-8000-0000000000d4}"; name=""; ssid=""; prev=""
                       for a in "$@"; do [ "$prev" = con-name ] && name="$a"; [ "$prev" = ssid ] && ssid="$a"; [ "$prev" = connection.uuid ] && u="$a"; prev="$a"; done
                       drop_uuid "$u"; echo "$name:$u:802-11-wireless" >>"$P"; echo "$u 802-11-wireless.ssid $ssid" >>"$D"
+                      case "$args" in *" wifi.hidden yes"*) echo "$u 802-11-wireless.hidden yes" >>"$D" ;; esac
                       echo "Connection '$name' ($u) successfully added."; exit 0 ;;
 esac
 exit 0
@@ -359,6 +364,115 @@ called "systemctl start ceralive.service"        && pass "(d) CeraUI restarted o
 [ ! -e "$(state_file portal-active)" ]           && pass "portal-active marker cleared"  || fail "portal-active marker cleared"
 [ ! -e "$(state_file force-portal)" ]            && pass "factory-reset flag cleared"    || fail "factory-reset flag cleared"
 [ ! -e "${DNSDIR}/ceralive-portal.conf" ]        && pass "DNS capture removed"           || fail "DNS capture removed"
+
+# ===========================================================================
+echo "== Scenario D2: a hidden network typed in by name is saved as hidden =="
+# The first `connection up` asks for any name. NM's autoconnect looks for a hidden one only
+# when the profile says so, so the flag has to be there from the start: whatever cuts the
+# join short, nothing comes back to it. Each check runs the real chain: scan, form, join.
+USER_UUID=0000aaaa-0000-4000-8000-0000000000d4
+AIR="${SANDBOX}/air.txt"
+air() { printf '%s\n' "$@" >"${AIR}"; }                       # the rows of the next scans
+setup_up() { env STUB_SCAN_FILE="${AIR}" STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=0 "$@" bash "${PROVISION}" start >/dev/null 2>&1; }
+save_form() { # <ssid, form-encoded>
+  local body="ssid=$1&psk=hunter2pass"
+  printf 'POST / HTTP/1.1\r\nContent-Length: %s\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n%s' "${#body}" "${body}" \
+    | bash "${PORTAL}" serve >/dev/null 2>&1
+}
+join() { env STUB_SCAN_FILE="${AIR}" STUB_CONNECTIVITY=full STUB_USER_UP_RC="$1" bash "${PROVISION}" connect ceralive-wifi "${USER_UUID}" >/dev/null 2>&1; }
+flag() { # [uuid] -> hidden | visible | unsaved: what NM has stored for the network
+  grep -q ":${1:-${USER_UUID}}:" "${NMSTATE}/profiles" || { echo unsaved; return; }
+  grep -qxF -- "${1:-${USER_UUID}} 802-11-wireless.hidden yes" "${NMSTATE}/details" && echo hidden || echo visible
+}
+
+reset_state; air HomeNet '' 'Cafe\: Wifi' 'Back\\Room'
+setup_up; save_form BackStage
+[ "$(flag)" = hidden ]                           && pass "a name the scan did not list is saved as hidden before the join" || fail "a name the scan did not list is saved as hidden before the join"
+join 0
+[ "$(flag)" = hidden ]                           && pass "it is still saved as hidden after the join" || fail "it is still saved as hidden after the join"
+
+# Power lost once the link was up, before the worker did anything more.
+reset_state; setup_up; save_form BackStage
+echo "${USER_UUID}" >"${NMSTATE}/active"
+env STUB_CONNECTIVITY=full CERALIVE_PROVISION_GRACE=2 CERALIVE_PROVISION_POLL=1 bash "${PROVISION}" start >/dev/null 2>&1
+[ "$(flag)" = hidden ] && [ ! -e "$(state_file pending-join)" ] \
+                                                 && pass "a power cut right after the join keeps it hidden" || fail "a power cut right after the join keeps it hidden"
+
+for typed in HomeNet 'Cafe%3A+Wifi' 'Back%5CRoom'; do
+  reset_state; setup_up; save_form "${typed}"; join 0
+  [ "$(flag)" = visible ]                        && pass "a listed network stays as saved (${typed})" || fail "a listed network stays as saved (${typed})"
+done
+
+# Only hidden networks around, or nothing at all: the scan worked, so the name is not visible.
+for rows in 1 0; do
+  reset_state; : >"${AIR}"; [ "${rows}" = 1 ] && air ''
+  setup_up; save_form BackStage; join 0
+  [ "$(flag)" = hidden ]                         && pass "a scan without any name counts (${rows} nameless)" || fail "a scan without any name counts (${rows} nameless)"
+done
+
+# A failed scan says nothing, and the list of an earlier one is not used instead.
+reset_state; air HomeNet; setup_up; : >"${NMSTATE}/active"
+setup_up STUB_SCAN_FILE=/dev/null STUB_SCAN_RC=8; save_form BackStage; join 0
+[ "$(flag)" = visible ]                          && pass "without a scan nothing is guessed" || fail "without a scan nothing is guessed"
+
+# The form lists 50 names; the networks beyond them are visible all the same.
+reset_state; air $(seq -f 'Net-%02g' 60); setup_up
+[ "$(wc -l <"$(state_file scan.txt)")" -eq 50 ]  && pass "the form gets the first 50 names" || fail "the form gets the first 50 names"
+save_form Net-60; join 0
+[ "$(flag)" = visible ]                          && pass "a visible network beyond the first 50 stays as saved" || fail "a visible network beyond the first 50 stays as saved"
+
+# NM lists a hidden network by its name once a join has asked for it, so the scan after a
+# wrong password, or after a join that never came up, has the name. It is hidden all the same.
+for name in BackStage 'Back:Stage'; do
+  reset_state; air HomeNet ''; setup_up; save_form "${name/:/%3A}"
+  air HomeNet '' "${name/:/\\:}"; join 4
+  [ "$(flag)" = unsaved ] && save_form "${name/:/%3A}"
+  [ "$(flag)" = hidden ]                         && pass "the second try after a wrong password is hidden too (${name})" || fail "the second try after a wrong password is hidden too (${name})"
+done
+reset_state; air HomeNet ''; setup_up; save_form BackStage; : >"${NMSTATE}/active"
+air HomeNet '' BackStage; setup_up
+[ "$(flag)" = unsaved ] && save_form BackStage
+[ "$(flag)" = hidden ]                           && pass "so is the next try after a join that never came up" || fail "so is the next try after a join that never came up"
+reset_state; air HomeNet; setup_up; save_form HomeNet; join 4
+[ "$(flag)" = unsaved ] && save_form HomeNet; join 0
+[ "$(flag)" = visible ]                          && pass "a visible network stays visible after a wrong password" || fail "a visible network stays visible after a wrong password"
+
+# After an update: a network that an older portal saved has no mark, and only the 50 names of
+# its scan are left. The boot sets the mark from them, at once and without touching a link.
+stored() { # <uuid> <name> <the detail that binds it>: a saved network called ceralive-wifi
+  echo "ceralive-wifi:$1:802-11-wireless" >>"${NMSTATE}/profiles"
+  printf '%s 802-11-wireless.ssid %s\n%s %s\n' "$1" "$2" "$1" "$3" >>"${NMSTATE}/details"
+}
+old_setup() { # <stored name> [names of the old list]
+  reset_state; stored "${USER_UUID}" "$1" 'connection.interface-name wlan0'
+  shift; : >"$(state_file scan.txt)"; [ "$#" -eq 0 ] || printf '%s\n' "$@" >"$(state_file scan.txt)"
+}
+next_boot() { : >"${CALL_LOG}"; env STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=600 timeout 20 bash "${PROVISION}" start >/dev/null 2>&1; }
+old_setup BackStage HomeNet 'Cafe: Wifi'
+next_boot; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(flag)" = hidden ]      && pass "a hidden network of an older setup is marked at the next boot, without a wait" || fail "a hidden network of an older setup is marked at the next boot, without a wait (rc=${rc})"
+! called "nmcli connection up" && ! called "nmcli connection down" && ! called "nmcli device disconnect" \
+                                                 && pass "nothing is joined or disconnected for it" || fail "nothing is joined or disconnected for it"
+next_boot
+! called "nmcli connection modify"               && pass "it is marked once" || fail "it is marked once"
+old_setup 'Cafe: Wifi' HomeNet 'Cafe: Wifi'; next_boot
+[ "$(flag)" = visible ]                          && pass "a listed network of an older setup stays as saved" || fail "a listed network of an older setup stays as saved"
+# Only hidden networks around left an empty list. That setup may be the only way in.
+old_setup BackStage; next_boot
+[ ! -s "$(state_file scan.txt)" ] && [ "$(flag)" = hidden ] \
+                                                 && pass "an older setup that saw no name at all is marked" || fail "an older setup that saw no name at all is marked"
+old_setup BackStage; rm "$(state_file scan.txt)"; next_boot
+[ "$(flag)" = hidden ]                           && pass "so is one whose list is gone" || fail "so is one whose list is gone"
+# The page binds a network it joined to an adapter's address, whatever the network is called.
+PAGE_UUID=0000aaaa-0000-4000-8000-0000000000d5
+reset_state; stored "${PAGE_UUID}" ceralive-wifi '802-11-wireless.mac-address 02:00:00:00:00:01'
+echo HomeNet >"$(state_file scan.txt)"; next_boot
+[ "$(flag "${PAGE_UUID}")" = visible ]           && pass "a network joined on the page stays as saved" || fail "a network joined on the page stays as saved"
+old_setup BackStage HomeNet; stored "${PAGE_UUID}" ceralive-wifi '802-11-wireless.mac-address 02:00:00:00:00:01'; next_boot
+[ "$(flag)" = hidden ] && [ "$(flag "${PAGE_UUID}")" = visible ] \
+                                                 && pass "beside one the portal saved, only that one is marked" || fail "beside one the portal saved, only that one is marked"
+reset_state; seq -f 'Net-%02g' 60 >"${AIR}"; setup_up; save_form Net-60; join 0; next_boot
+[ "$(flag)" = visible ]                          && pass "a network of a newer setup is not judged by the 50 names" || fail "a network of a newer setup is not judged by the 50 names"
 
 # ===========================================================================
 echo "== Scenario E: connect FAILURE (wrong passphrase) -> back to AP mode =="

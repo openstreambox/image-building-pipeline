@@ -46,6 +46,7 @@ USER_CON_NAME="${CERALIVE_USER_CON_NAME:-ceralive-wifi}"
 STATE_DIR="${CERALIVE_PROVISION_STATE_DIR:-/data/ceralive/provision}"
 ACTIVE_FLAG="${CERALIVE_PROVISION_ACTIVE_FLAG:-${STATE_DIR}/portal-active}"
 SCAN_CACHE="${CERALIVE_PROVISION_SCAN_CACHE:-${STATE_DIR}/scan.txt}"
+SCAN_ALL="${CERALIVE_PROVISION_SCAN_ALL:-${STATE_DIR}/scan-all.txt}"          # every name of that scan; missing when it failed
 ERROR_MARKER="${CERALIVE_PROVISION_ERROR_MARKER:-${STATE_DIR}/last-error}"
 PENDING_JOIN="${CERALIVE_PROVISION_PENDING_JOIN:-${STATE_DIR}/pending-join}"
 JOIN_LOCK="${CERALIVE_PROVISION_JOIN_LOCK:-${STATE_DIR}/pending-join.lock}"   # shared with ceralive-provision
@@ -352,10 +353,15 @@ NM_AWK='function nm_name(  s, o, i, c) { s = substr($0, length($1) + length($2) 
 # stdout is the client socket here, so nmcli's "successfully added" line would go out
 # ahead of the HTTP status line. Discard stderr too: diagnostics can echo form values,
 # so the journal gets the exit status only.
+# A name the scan did not list is saved as hidden, from the start: autoconnect looks for a
+# hidden network only when its profile says so. Without that NM knows it only by access points
+# it has seen, and forgets those with every update (/var/lib/NetworkManager lies on the system
+# slot). A visible network saved as hidden still joins, it is only asked for by name.
 write_user_profile() {
   local ssid="$1" psk="$2" uuid="$3" rc=0
   local -a add=(connection add type wifi con-name "${USER_CON_NAME}" connection.uuid "${uuid}"
                 ifname "${AP_IFACE}" ssid "${ssid}" autoconnect yes)
+  [ -e "${SCAN_ALL}" ] && ! grep -qxF -- "${ssid}" "${SCAN_ALL}" && add+=(wifi.hidden yes)
   [ -n "${psk}" ] && add+=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "${psk}")
   "${NMCLI}" "${add[@]}" >/dev/null 2>&1 || rc=$?
   [ "${rc}" -eq 0 ] || log "nmcli connection add failed (rc=${rc})"

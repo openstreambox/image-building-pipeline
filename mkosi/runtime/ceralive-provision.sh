@@ -166,6 +166,7 @@ PENDING_JOIN="${CERALIVE_PROVISION_PENDING_JOIN:-${STATE_DIR}/pending-join}"    
 JOIN_LOCK="${CERALIVE_PROVISION_JOIN_LOCK:-${STATE_DIR}/pending-join.lock}"       # serialises pending-join changes with the portal
 JOIN_LOCK_WAIT="${CERALIVE_JOIN_LOCK_WAIT:-10}"
 SCAN_CACHE="${CERALIVE_PROVISION_SCAN_CACHE:-${STATE_DIR}/scan.txt}"              # SSID list (single-radio: scanned BEFORE AP up)
+SCAN_ALL="${CERALIVE_PROVISION_SCAN_ALL:-${STATE_DIR}/scan-all.txt}"              # every SSID of that scan; missing when it failed
 ERROR_MARKER="${CERALIVE_PROVISION_ERROR_MARKER:-${STATE_DIR}/last-error}"        # written on a failed join; shown by the portal
 AP_UUID_FILE="${CERALIVE_PROVISION_AP_UUID_FILE:-${STATE_DIR}/ap-uuid}"           # UUIDs of setup AP profiles this script created, one per line
 UUID_SOURCE="${CERALIVE_UUID_SOURCE:-/proc/sys/kernel/random/uuid}"               # fresh UUID for each setup AP profile
@@ -633,6 +634,7 @@ should_start_portal() {
   local n; n="$(stored_wifi_profile_count "${PENDING_UUIDS:-}")"
   if [ "${n}" -gt 0 ]; then
     log "found ${n} stored WiFi profile(s) on /data → portal not needed (EC4: OTA-preserved profiles keep it down)"
+    mark_hidden_of_older_setup
     return 1
   fi
 
@@ -668,15 +670,24 @@ should_start_portal() {
 # --- captive-portal support ----------------------------------------------------
 
 # Single-radio devices cannot scan while in AP mode, so cache the visible SSIDs
-# BEFORE switching wlan0 to AP. The portal renders these as a <datalist> AND still
+# BEFORE switching wlan0 to AP. The portal renders the first 50 as a <datalist> AND still
 # offers free-text entry. Best-effort: an empty cache just means manual entry only.
+# ${SCAN_ALL} has all of them, also when there are none; the portal saves a network whose
+# name is not in it as hidden. A scan that failed leaves no such file.
 cache_scan() {
+  local names="" asked
   mkdir -p "${STATE_DIR}"
-  "${NMCLI}" -g SSID dev wifi list --rescan yes 2>/dev/null \
-    | sed 's/\\:/:/g' \
-    | awk 'NF' \
-    | sort -u \
-    | head -n 50 >"${SCAN_CACHE}" 2>/dev/null || : >"${SCAN_CACHE}"
+  # A failed join has asked for its network by name, and NM lists a hidden one by name from
+  # then on. So that name is visible only if the list from before the join already had it.
+  asked="$(sed -n 's/^ssid=//p' "${ERROR_MARKER}" 2>/dev/null | head -n1)"
+  grep -qxF -- "${asked}" "${SCAN_ALL}" 2>/dev/null && asked=""
+  rm -f "${SCAN_ALL}"
+  if names="$("${NMCLI}" -g SSID dev wifi list --rescan yes 2>/dev/null | sed 's/\\\(.\)/\1/g' | awk 'NF' | sort -u)"; then
+    grep -vxF -- "${asked}" <<<"${names}" >"${SCAN_ALL}"
+  else
+    log "the Wi-Fi scan failed → a network typed in by name cannot be told from a hidden one"
+  fi
+  awk 'NF && ++n <= 50' <<<"${names}" >"${SCAN_CACHE}"
   log "cached $(wc -l <"${SCAN_CACHE}" 2>/dev/null || echo 0) visible SSID(s) for the portal"
 }
 
@@ -935,7 +946,7 @@ teardown_ap() {
 # written the <con> NM profile (credentials live only in NM storage). This worker
 # switches wlan0 from AP to client mode and joins, then teardown-on-success or
 # re-arm-on-failure.
-con_ssid() { "${NMCLI}" -g 802-11-wireless.ssid connection show "$@" 2>/dev/null; }
+con_ssid() { nm_unescape "$("${NMCLI}" -g 802-11-wireless.ssid connection show "$@" 2>/dev/null)"; }
 
 verify_joined() { have_connectivity; }
 
@@ -945,6 +956,29 @@ bounded_connect() { # connection id args: <name> or uuid <uuid>
   else
     "${NMCLI}" --wait "${CONNECT_WAIT}" connection up "$@"
   fi
+}
+
+# A network saved before the portal kept ${SCAN_ALL} has no hidden mark, and after an update
+# NM would not look for it. The names of that setup's scan are still there: a network that is
+# not among them gets the mark now, also when the scan found none. A visible one the list does
+# not have (it ends at 50 names) is only asked for by name from then on. Only the profile the
+# portal saved counts: it is bound to ${AP_IFACE} by name, one joined on the page to an
+# adapter's address. The stored profile changes, nothing is joined or disconnected.
+mark_hidden_of_older_setup() {
+  local uuids uuid ssid
+  if [ -e "${SCAN_ALL}" ]; then return 0; fi
+  uuids="$(user_con_uuids)" || return 0
+  for uuid in ${uuids}; do
+    [ "$("${NMCLI}" -g connection.interface-name connection show uuid "${uuid}" 2>/dev/null)" = "${AP_IFACE}" ] || continue
+    ssid="$(con_ssid uuid "${uuid}")"
+    if [ -z "${ssid}" ] || grep -qxF -- "${ssid}" "${SCAN_CACHE}" 2>/dev/null; then continue; fi
+    [ "$("${NMCLI}" -g 802-11-wireless.hidden connection show uuid "${uuid}" 2>/dev/null)" = yes ] && continue
+    if "${NMCLI}" connection modify uuid "${uuid}" wifi.hidden yes >/dev/null 2>&1; then
+      log "${USER_CON_NAME} (${uuid}) was not in the scan of its setup → saved as a hidden network"
+    else
+      log "could not save ${USER_CON_NAME} (${uuid}) as a hidden network; NetworkManager may not rejoin it by itself"
+    fi
+  done
 }
 
 # For a worker started with its attempt's UUID: take the join lock and return holding

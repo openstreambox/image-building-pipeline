@@ -35,7 +35,8 @@ All under `/data/ceralive/provision/`:
 | `portal-active` | Setup marker: the setup owns `wlan0`; `key=value` (`ssid`, `gateway`, `iface`, `con`, `user_con`, `pending_join=1`). See *Setup marker* below |
 | `pending-join` | The portal saved `ceralive-wifi` but no join has verified it yet: `ssid=<name>`, `con=ceralive-wifi` and `uuid=<profile UUID>` (one per covered profile). Each attempt picks a fresh UUID, writes this file (temp file, flushed, rename, directory flushed; any failure means no profile is saved), then creates the profile with exactly that `connection.uuid`. Removed by the connect worker after a verified join or after it deletes a failed profile. Every change happens under `pending-join.lock`, and a removal only while the file still names the remover's UUID. See *Unverified join* below |
 | `teardown-requested` | Out-of-band teardown request honored at next service start |
-| `scan.txt` | Cached visible SSIDs (one per line), scanned **before** the AP came up |
+| `scan.txt` | Up to 50 visible SSIDs for the form (one per line), scanned **before** the AP came up |
+| `scan-all.txt` | Every SSID of that scan, an empty file when there was none; missing when the scan failed. See *Hidden network* below |
 | `last-error` | After a failed join: `ssid=<name>` + `reason=auth_or_timeout` (the worker's join failed) or `reason=not_verified` (a boot found the join still pending and the network never came up) — shown by the portal |
 | `ap-uuid` | UUIDs of setup AP profiles, one per line; a new one is added before its profile is created, and each stays until NetworkManager shows it neither active nor saved. Replaced only whole (temp file + rename) |
 
@@ -74,8 +75,8 @@ with a colon cannot shift the UUID.
 
 ## Bring-up (`bring_up_ap`)
 
-1. **Scan + cache** visible SSIDs to `scan.txt`. A single radio cannot scan while in AP
-   mode, so this must happen *before* the AP is up.
+1. **Scan + cache** visible SSIDs to `scan.txt` and `scan-all.txt`. A single radio cannot
+   scan while in AP mode, so this must happen *before* the AP is up.
 2. **DNS capture**: write `address=/#/192.168.42.1` to
    `/etc/NetworkManager/dnsmasq-shared.d/ceralive-portal.conf`. NM's shared-mode dnsmasq
    reads it at activation, so every hostname resolves to the gateway → the operator's OS
@@ -137,7 +138,8 @@ request:
    as quoted argv, never via a shell string or a file. The handler discards both
    output streams from `nmcli` so the HTTP status line comes first and raw
    diagnostics stay out of the journal. If saving fails, the portal logs the
-   operation and exit code, shows the retry form and starts no handoff.
+   operation and exit code, shows the retry form and starts no handoff. A network that the
+   scan did not list is saved as hidden (see *Hidden network*).
 2. It answers the browser, then fires a detached worker in its own transient unit:
    `systemd-run --no-block --collect --unit=ceralive-provision-connect-<profile UUID>
    --property=RuntimeMaxSec=120 ceralive-provision connect ceralive-wifi <profile UUID>`.
@@ -156,6 +158,29 @@ request:
    - **success** → run the four-condition teardown keeping the new client link,
    - **failure / timeout** → delete the bad profile, write `last-error`, and re-arm the
      AP (`bring_up_ap`) so the operator reconnects and retries.
+
+### Hidden network
+
+`connection up` asks the air for any name, but NetworkManager's autoconnect asks only for
+the names of profiles marked hidden. Otherwise it recognises a hidden network by access
+points it has seen before, and it forgets those with every system update. So the portal
+creates the profile with `wifi.hidden yes` when `scan-all.txt` does not list the name. The
+mark is there before the join, so a power cut cannot come in between.
+
+A scan that found no name at all counts. After a failed scan (`nmcli` ends with an error)
+nothing is guessed. A visible network that is only missing from the list still joins and
+costs one extra probe request per scan.
+
+NetworkManager lists a hidden network by name for a while after a join has asked for it.
+So the scan after a failed join leaves the name in `last-error` out of `scan-all.txt`,
+unless the list from before that join had it.
+
+A setup from before `scan-all.txt` existed left no mark. At every boot, while that file is
+missing, provisioning compares the stored `ceralive-wifi` with the old `scan.txt` and marks it
+when the list does not have its name, also when the list is empty or gone. It waits for
+nothing and joins nothing. The old list ends at 50 names, so a visible network beyond them can
+get the mark: it still joins, as above. Only the profile the portal saved counts. It is bound
+to `wlan0` by name, a network joined on the CeraUI page to an adapter's address.
 
 ### Unverified join
 
