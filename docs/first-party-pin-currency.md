@@ -546,7 +546,7 @@ which image 12 also shipped. The version pin stays; the build is held by its row
 `manifests/first-party-local-sha256.txt`. The same image takes the ModemManager
 rebuild `+osb5` and MediaMTX 1.23.0, whose new log lines this CeraUI reads.
 
-- **Source:** commit `bf6ba118410abb6ac61ea28153d6022b85eeee48`, 31 commits after
+- **Source:** commit `490762d7d53b27c0851ebbe84186fcd288b3edd0`, 34 commits after
   `9a22a0f4826cf767b66532f8be25807a7b424990`, which is an ancestor.
 - **What changed:**
   - Page: it loads in 30 files instead of 116 and gets through a slow hotspot
@@ -557,7 +557,9 @@ rebuild `+osb5` and MediaMTX 1.23.0, whose new log lines this CeraUI reads.
   - Modems: a replugged modem's stored settings are read at once, and the page
     sends nothing before they are there. A modem whose connection died during a
     stream, was left disabled or never started is dialled again, and a box's first
-    AT&T or T-Mobile SIM gets its own APN.
+    AT&T or T-Mobile SIM gets its own APN. The reconnect owed after a network
+    scan is dropped only when the modem reports its own profile up, on a reading
+    newer than the scan.
   - Going live: a missing camera, microphone or network, or a modem without data,
     is named before the start.
   - Camera gateway: the log lines of MediaMTX 1.23 are read, next to the old ones.
@@ -568,7 +570,7 @@ rebuild `+osb5` and MediaMTX 1.23.0, whose new log lines this CeraUI reads.
 
 | Package (arm64) | sha256 |
 |---|---|
-| `ceralive-device_2026.12.1-20261224T035027.bf6ba1184_arm64.deb` | `5ce3880348fc8e09eb83be099ff2a01108b308c6545167f781ea7d4661699172` |
+| `ceralive-device_2026.12.1-20261224T043221.490762d7d_arm64.deb` | `a7f21f3e769ec8564d1c4cdb4230ea1367b2d4eb868f7722ff752b0f71e60f34` |
 
 ## Test candidate after image 12 (2026-12-22)
 
