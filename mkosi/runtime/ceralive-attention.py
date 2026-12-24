@@ -114,6 +114,7 @@ def data_condition(receipt=Path('/run/ceralive-data-status')):
         'card-read-only': ('This card is read-only.', 'Check the adapter lock. If the card stays read-only, set up a different card.'),
         'card-io-failed': ("The box couldn't prepare its storage.", "Use local recovery to check the filesystem or set up the card with the image again. If failures persist, set up a different card."),
         'data-full': ('The card does not have enough free space.', 'Use local recovery to free space, then restart the device.'),
+        'second-disk': ('Another disk looks like the card of this box.', 'Unplug the other disk or card reader, then restart the device.'),
         'partition-growth': ('The card could not finish getting ready.', 'Use local recovery to check the card, then restart the device.'),
         'filesystem-growth': ('The card could not finish getting ready.', 'Use local recovery to check the card, then restart the device.'),
         'filesystem-incomplete': ('The card could not finish getting ready.', 'Use local recovery to check the card, then restart the device.'),

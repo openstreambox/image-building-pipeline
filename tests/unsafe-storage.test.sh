@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ('media-too-small', 'This card is too small for the box.'),
         ('card-io-failed', "The box couldn't prepare its storage."),
         ('card-read-only', 'This card is read-only.'),
+        ('second-disk', 'Another disk looks like the card of this box.'),
         ('partition-growth', 'The card could not finish getting ready.'),
         ('filesystem-growth', 'The card could not finish getting ready.'),
     ]:
@@ -35,6 +36,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "can't start safely" in page
         if reason == 'media-too-small':
             assert '16 GB' in item['fix'] and '15000000000' in item['detail']
+        if reason == 'second-disk':
+            assert 'Unplug' in item['fix'] and 'recovery' not in item['fix']
         terminal = root / 'tty'
         console = a.Console(directory=root / 'console', terminal=str(terminal),
                             run=lambda *args: False, foreground=lambda: '1')

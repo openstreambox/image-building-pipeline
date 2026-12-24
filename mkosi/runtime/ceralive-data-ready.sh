@@ -48,7 +48,11 @@ fi
 reason=card-read-only
 [[ "$(lsblk -dnro RO "/dev/$root_parent")" == 0 ]] || refuse 'boot card is read-only or its state is unknown'
 reason=partition-growth
-systemctl is-active --quiet ceralive-grow-data.service || refuse 'partition growth failed or is pending'
+systemctl is-active --quiet ceralive-grow-data.service || {
+  root_label=$(lsblk -dnro PARTLABEL "$root") || root_label=""
+  [[ -z "$(other_disk_names "$root_parent" "${root_label%rootfs_[ab]}")" ]] || reason=second-disk
+  refuse 'partition growth failed or is pending'
+}
 reason=filesystem-growth
 systemctl is-active --quiet systemd-growfs@data.service || refuse 'filesystem growth failed or is pending'
 reason='data-unusable'

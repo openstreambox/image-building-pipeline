@@ -68,6 +68,9 @@ grow_data_main() {
   [[ "$parent" =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
   disk="/dev/$parent"
   grow_data_is_block_device "$disk" || return 1
+  other_disk_names "$parent" "$prefix" | while read -r name other; do
+    echo "Another disk has a partition named $name: $other. Unplug it, then restart." >&2
+  done
   boot=$(growth_device "${prefix}boot")
   [[ "$(readlink -f "$(findmnt -nro SOURCE "$GROW_BOOT")")" == "$boot" ]] || return 1
   data=$(growth_device "$data_label")

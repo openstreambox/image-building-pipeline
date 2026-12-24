@@ -29,6 +29,9 @@ HTTP local ofrece la misma información, sin acciones de escritura:
   revisar el sistema de archivos o vuelve a preparar la tarjeta con la imagen.
   Si el problema persiste, prepara otra tarjeta.
 - Solo lectura: revisa el seguro del adaptador. Si sigue así, cambia la tarjeta.
+- Otro disco parece la tarjeta de esta caja: tiene una partición llamada `boot`
+  o `data`. Desconéctalo y reinicia. El registro de `ceralive-grow-data` indica
+  cuál es.
 - Error de ampliación: revisa la tarjeta mediante recuperación local antes de
   reiniciar manualmente.
 
