@@ -109,12 +109,12 @@ is reachable:
 | `ceralive-ssh-firstboot.service` | Regenerates per-device SSH host keys, disables root password login, puts the default user's password entry from the backend's settings onto the booted slot (locked until the backend sets one when the settings hold none), marks the password expired once per card (cleared by the backend's first password) | `mkosi/runtime/ceralive-ssh-firstboot.sh` |
 | `ceralive-tls-firstboot.service` | Keeps a per-device self-signed TLS cert aligned with the committed hostname | `mkosi/runtime/ceralive-tls-firstboot.sh` |
 | `ceralive-provision.service` | Evaluates whether to start the WiFi provisioning portal | `mkosi/runtime/ceralive-provision.sh` |
-| `ceralive.service` | Starts the CeraUI backend (binds port 80) | CeraUI `.deb` |
-| `nginx.service` | Starts the TLS front (binds port 443) | `mkosi/runtime/ceralive-tls.nginx.conf` |
+| `ceralive.service` | Starts the CeraUI backend on port 18080 | CeraUI `.deb` + `mkosi/runtime/button-ingress/50-button-ingress.conf` |
+| `ceralive-button-ingress.service` | Browser front door on ports 80 and 443; proxies to `127.0.0.1:18080`. `nginx.service` is masked | `mkosi/runtime/button-ingress/` |
 
 **Timing:** the provisioning service waits up to 75 seconds for any network
 connectivity before deciding whether to start the WiFi portal
-(`ceralive-provision.sh` line 146: `GRACE_SECONDS=75`). On a device with no
+(`ceralive-provision.sh`: `GRACE_SECONDS="${CERALIVE_PROVISION_GRACE:-75}"`). On a device with no
 stored WiFi profile and no wired uplink, expect roughly 75-90 seconds before
 the setup hotspot appears.
 
@@ -137,8 +137,7 @@ The device broadcasts a WPA2 hotspot:
 | Passphrase | `ceralive-setup` |
 | Gateway / portal address | `192.168.42.1` |
 
-Source: `ceralive-provision.sh` lines 138, 155-160 (`AP_PASSPHRASE`,
-`ap_ssid()`).
+Source: `ceralive-provision.sh` (`AP_PASSPHRASE`, `ap_ssid()`).
 
 Connect your phone or laptop to this network. Most operating systems detect the
 captive portal automatically and open a sign-in page. If yours does not, open a
@@ -167,7 +166,7 @@ After you submit, the portal page says "Connecting…". The device then:
 2. Drops the setup hotspot (the `CeraLive-Setup-*` network disappears from
    your WiFi list).
 3. Switches `wlan0` to client mode and joins your network.
-4. Restarts CeraUI so it re-binds port 80 on the new IP.
+4. Restarts CeraUI and the button ingress so the page is reachable on the new IP.
 
 Source: `ceralive-provision.sh` `connect_target()` and `teardown_ap()`.
 
@@ -218,7 +217,7 @@ guessing ownership. The local allocation lock is bounded to 10 seconds. The
 private setup-hotspot address is deliberately excluded because separate devices
 cannot arbitrate ownership across isolated APs; Ethernet IPv4 link-local is still
 accepted as a real shared collision domain. After a local name change, the
-reconciler refreshes TLS/nginx and hawkBit enrollment and requeues boot
+reconciler refreshes TLS/the button ingress and hawkBit enrollment and requeues boot
 assessment. CeraUI and its stream keep running. An HTTPS client may need to
 reconnect using the new name. If only Avahi's publication drifted, reclaiming
 the same name leaves consumers running. A pending refresh from an interrupted
@@ -275,18 +274,23 @@ Source: `mkosi/customize/users.sh` (password-lock); `docs/ssh-hardening.md`.
 ssh ceralive@<selected-hostname>.local
 ```
 
-Because the account is password-locked, password SSH login is not possible
-until you set a password. The intended first-access paths are:
+On a production image `ssh.service` is not enabled, and the account ships
+password-locked, so password SSH login is not the first-access path. Use the
+web page first (see §6), then:
 
-- **Console** (HDMI or serial getty): log in as `ceralive` and set a password
-  with `passwd`.
-- **Key-based SSH**: add your public key to `/home/ceralive/.ssh/authorized_keys`
-  via the console, then SSH in normally. This path is a symlink to
-  `/data/ceralive/ssh/authorized_keys`, so operator keys survive A/B updates.
+- **CeraUI SSH Access**: after you create the UI password, open Settings →
+  Developer → SSH Access, turn SSH on, and copy the password the page shows.
+  The backend mints that password at first start (`ensureSshPasswordProvisioned`).
+- **Key-based SSH**: add your public key through the SSH Access dialog, or on
+  the console to `/home/ceralive/.ssh/authorized_keys`. That path is a symlink
+  to `/data/ceralive/ssh/authorized_keys`, so operator keys survive A/B updates.
 - **Root key-based SSH**: root retains key-based access for recovery
   (`PermitRootLogin prohibit-password`).
+- **Console**: a debug image can unlock `ceralive` with the build-time hash.
+  A production image keeps the account locked until the backend sets a password.
 
-Source: `ceralive-ssh-firstboot.sh` lines 56-64 (hardening drop-in).
+Source: `docs/ssh-hardening.md`; `mkosi/customize/postinst.d/tls-ssh.sh`
+(`production image: ssh.service NOT enabled`).
 
 ### 5.3 The password-expired mark
 
@@ -323,14 +327,15 @@ CeraUI is the on-device control plane. It is reachable on two ports:
 
 | Port | URL | Notes |
 |------|-----|-------|
-| 80 | `http://<selected-hostname>.local/` | Direct from the CeraUI backend |
-| 443 | `https://<selected-hostname>.local/` | nginx TLS front, reverse-proxies to port 80 |
+| 80 | `http://<selected-hostname>.local/` | Button ingress front door |
+| 443 | `https://<selected-hostname>.local/` | Same front door, TLS with the per-device certificate; proxies to CeraUI on `127.0.0.1:18080` |
 
 Both ports are real, supported entry points. There is no redirect from 80 to
-443.
+443. `nginx.service` is masked on current images.
 
-Source: `ceralive-tls.nginx.conf` lines 21-22 (`listen 443 ssl`; no `listen
-80`); `ceralive-provision.sh` header §PORT 80 HANDOFF.
+Source: `docs/button-ingress.md`; `mkosi/runtime/button-ingress/ingress.py`
+(`FrontDoor([(80, None), (443, context)])`, backend `127.0.0.1:18080`);
+`mkosi/customize/postinst.d/services.sh` `setup_button_ingress`.
 
 ### 6.1 The self-signed certificate warning
 
@@ -352,16 +357,15 @@ The certificate's CN and SAN are set to `<hostname>.local` plus the device's
 IPv4 at the time of generation.
 
 Source: `ceralive-tls-firstboot.sh` (`certificate_matches_identity` and the
-temporary key/cert commit); `ceralive-tls.nginx.conf` lines 14-18.
+temporary key/cert commit); `docs/button-ingress.md`.
 
 ### 6.2 WebSocket connections through the TLS proxy
 
-CeraUI uses a same-origin WebSocket for telemetry and RPC. The nginx proxy
-passes the WebSocket upgrade headers correctly, so `wss://` connections through
-port 443 work without any frontend change.
+CeraUI uses a same-origin WebSocket for telemetry and RPC. The button ingress
+forwards WebSocket upgrades, so `wss://` connections through port 443 work
+without any frontend change.
 
-Source: `ceralive-tls.nginx.conf` lines 37-39 (`proxy_http_version 1.1`,
-`Upgrade`, `Connection "upgrade"`).
+Source: `mkosi/runtime/button-ingress/ingress.py` (Upgrade/websocket handling).
 
 ### 6.3 Verify the services are running
 
@@ -371,8 +375,8 @@ ssh ceralive@<selected-hostname>.local
 # CeraUI backend
 systemctl status ceralive.service
 
-# nginx TLS front
-systemctl status nginx.service
+# browser front door (nginx is masked)
+systemctl status ceralive-button-ingress.service
 
 # TLS cert (generated on first boot)
 ls -la /data/ceralive/tls/
@@ -445,15 +449,17 @@ journalctl -t ceralive-provision -t ceralive-portal -n 50
 
 ### CeraUI is unreachable on port 80
 
-During WiFi provisioning, `ceralive.service` is stopped so the portal can use
-port 80. It restarts automatically when provisioning completes. If provisioning
-failed partway through, restart it manually:
+During WiFi provisioning, `ceralive.service` and
+`ceralive-button-ingress.service` are stopped so the portal can use port 80.
+They restart automatically when provisioning completes. If provisioning failed
+partway through, restart them manually:
 
 ```bash
 systemctl start ceralive.service
+systemctl start ceralive-button-ingress.service
 ```
 
-### nginx / HTTPS not working
+### HTTPS not working
 
 Check that the TLS cert was generated:
 
@@ -462,15 +468,18 @@ ls /data/ceralive/tls/
 # Should show ceralive.crt and ceralive.key
 
 journalctl -u ceralive-tls-firstboot.service
-journalctl -u nginx.service
+journalctl -u ceralive-button-ingress.service
 ```
 
 If the cert is missing, run the firstboot service manually:
 
 ```bash
 systemctl start ceralive-tls-firstboot.service
-systemctl restart nginx.service
+systemctl restart ceralive-button-ingress.service
 ```
+
+Do not start `nginx.service` on a current image: it is masked, and the button
+ingress owns ports 80 and 443.
 
 ### Hostname retries and boot health
 
@@ -486,9 +495,9 @@ systemctl reset-failed ceralive-hostname.service
 systemctl start ceralive-hostname.service
 ```
 
-Identity refresh restarts TLS-firstboot. The nginx Requires/After drop-in refreshes
-an already-running nginx and orders its initial start after certificate setup;
-identity refresh never explicitly starts a masked, missing or stopped nginx.
+Identity refresh restarts TLS-firstboot. The button ingress requires that unit
+(`PartOf=ceralive-tls-firstboot.service`), so a certificate change restarts the
+front door. nginx stays masked.
 
 Reconciliation restarts an activating boot healthcheck after a name change,
 giving it a fresh assessment deadline. Completed checks are only started, so

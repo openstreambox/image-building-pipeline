@@ -140,10 +140,13 @@ satisfy this; the smallest eMMC sold (16 GB → 14,800 usable) clears the exact 
 floor by +4,287 MiB. No
 storage size exists between 8 GB and 16 GB, so **N = 16 GB** is the clean cut.
 
-The canonical RK3588 factory image is **14,800 MiB**, not 16 GiB: a 16 GiB raw file is
-larger than a nominal 16 GB device. Provisioning must read the exact destination capacity
-and require `target_size_bytes >= raw_image_size_bytes`; `preflash-verify.sh` enforces that
-comparison. Media below the A/B floor must use the single-slot layout or be rejected.
+Unmarked v2 RK3588 media use a **14,800 MiB** layout, not 16 GiB: a 16 GiB raw
+file is larger than a nominal 16 GB device. Current factory A/B images for
+ROCK 5B+, Orange Pi 5+ and x86 mini-PC are **10,240 MiB** (v3, §8) and still
+require media of at least 15,000,000,000 measured bytes. Provisioning must read
+the exact destination capacity and require `target_size_bytes >= raw_image_size_bytes`;
+`preflash-verify.sh` enforces that comparison. Media below the A/B floor must
+use the single-slot layout or be rejected.
 
 ---
 

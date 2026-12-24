@@ -69,8 +69,8 @@ free on both the workspace and Docker-root filesystems (checked by
 `ci/check-builder-resources.sh` before any BuildKit work starts). A local
 dev box does not enforce that check, but budget similarly: the mkosi build
 cache (`mkosi/cache/<board>`, capped at 2 GiB in CI), the `.staging/<board>`
-tree holding fetched `.deb`s, and each board's output `.raw` (nominal 14,800
-MiB, sparse — see §2 "Artifacts" below) all live under `image-building-pipeline/`
+tree holding fetched `.deb`s, and each board's output `.raw` (nominal 10,240
+MiB factory image, sparse — see §2 "Artifacts" below) all live under `image-building-pipeline/`
 during a real build.
 
 ### Required packages
@@ -206,9 +206,12 @@ cd image-building-pipeline
 ```
 
 The build entry point is `build`, which calls `lib/orchestrate.sh`. It
-runs through nine stages: resolve manifest, fetch `.deb` packages, validate,
-run mkosi, assemble disk, write bootloader gap, and emit a signed `.raucb`
-bundle.
+runs the staged pipeline in `lib/orchestrate.sh`: resolve the manifest, fetch
+`.deb` packages, build the kernel and RAUC from pinned source, classify
+packages, gate the boot BSP, run mkosi, emit the rootfs tar, verify `/boot`,
+enforce the size and firmware gates, write the package lock, check parity,
+then assemble the disk (including the bootloader gap) and emit a signed
+`.raucb` bundle.
 
 **Dry run** (resolve and fetch plan only, no image written):
 
@@ -222,7 +225,7 @@ After a successful build, artifacts land in `images/<board>/`:
 
 ```text
 images/rock-5b-plus/
-  20260609T075534Z.raw      # flashable disk image (sparse, 14,800 MiB nominal)
+  20260609T075534Z.raw      # flashable disk image (sparse, 10,240 MiB factory nominal)
   20260609T075534Z.raw.sha256
   20260609T075534Z.raw.xz   # verified compressed transport for the same raw bytes
   20260609T075534Z.raw.xz.sha256
@@ -231,7 +234,11 @@ images/rock-5b-plus/
 ```
 
 The `.raw` is a sparse file. Actual on-disk size is much smaller than the
-nominal 14,800 MiB. Use `du -sh` to see the allocated host-file size. Every local
+nominal 10,240 MiB factory image (`lib/shared/layout.sh` `ceralive_factory_mb`;
+unmarked v2 media keep the 14,800 MiB layout in `docs/partition-contract.md`).
+Use `du -sh` to see the allocated host-file size. A 16 GB card is still
+required: preflash and first boot need at least 15,000,000,000 measured bytes.
+Every local
 full build also seals that exact raw through the same multithreaded `xz -T0 -6`
 path as releases, verifies the decompressed SHA-256 round trip, and writes the
 artifact-specific `.raw.sha256` and `.raw.xz.sha256` sidecars. The raw remains for
@@ -271,7 +278,7 @@ The Armbian vendor 6.1 BSP track — both the prebuilt overlay and the source-bu
 one that carried the HDMI-RX audio fix — is RETIRED, and is preserved at the
 annotated tag `vendor-kernel-final`. Full detail, including the honest MPP
 hardware-encode and v7.2 qualification boundaries:
-[`docs/kernel-build-from-source.md`](../docs/kernel-build-from-source.md).
+[`docs/kernel-build-from-source.md`](kernel-build-from-source.md).
 
 ### Production vs debug image variants (`CERALIVE_DEBUG_IMAGE`)
 
@@ -297,15 +304,16 @@ FACT.
 ### Image size gate
 
 Every real (non-`DRY_RUN`) build runs `lib/measure-size.sh` between the
-rootfs-tar emit and the parity check. A rootfs whose apparent content exceeds
-**1.5 GB** fails the build there — no `.raw`, no `.raucb`. Both shipped RK3588
-boards currently sit under the ceiling (`rock-5b-plus` 1,412,259,840 B,
-`orange-pi-5-plus` 1,418,792,960 B, measured on real production builds). The
-gate is invisible to the `DRY_RUN=1` PR-gate path — it only runs on a real
-build — so any doc claim about it is worth re-verifying against a real build,
-not a dry run. See [`docs/size-notes.md`](../docs/size-notes.md) §10 for
-the exact wiring and the levers that keep both boards under the line (locale
-strip, firmware audit, the Mesa software-GL prune).
+rootfs-tar emit and the parity check. The blocking ceiling is
+`manifests/size-budget.json`: **3,500,000,000 B** for `rock-5b-plus` and
+`orange-pi-5-plus`, and **1,500,000,000 B** for `x86-minipc`. A rootfs whose
+apparent content exceeds that board ceiling fails the build there — no `.raw`,
+no `.raucb`. The 2026-12-11 production measurements on kernel
+`7.2.0-ceralive9` are 2,173,245,440 B (`rock-5b-plus`) and 2,171,883,520 B
+(`orange-pi-5-plus`). The gate is invisible to the `DRY_RUN=1` PR-gate path —
+it only runs on a real build — so any doc claim about it is worth re-verifying
+against a real build, not a dry run. See [`docs/size-notes.md`](size-notes.md)
+for the exact wiring and the levers that keep both boards under the line.
 
 ### Image parity gate
 
@@ -325,7 +333,7 @@ each new slot bakes its own holds. First-party CeraLive packages
 ModemManager closure) are deliberately excluded from the freeze so
 `system.startUpdate()` keeps working. Verify on a booted device with
 `apt-mark showhold`, `apt-cache policy linux-image-7.2.0-ceralive-rk3588`, and
-`apt-get -s upgrade`. Full contract: [`docs/kernel-freeze-contract.md`](../docs/kernel-freeze-contract.md).
+`apt-get -s upgrade`. Full contract: [`docs/kernel-freeze-contract.md`](kernel-freeze-contract.md).
 
 ---
 
@@ -566,9 +574,9 @@ device," though the loader itself stays alive; retrying `wl` against the same
 still-live session then succeeds with no fresh `db` needed.
 
 **Timeout discipline — the single most important rule here.** A full `wl 0`
-write of the ~14.8 GB Rock 5B+ image over USB takes roughly **900-930 seconds
-(~15 minutes)**. Do not run it under a timeout or wrapper with less than about
-**1800 seconds (30 minutes)** of headroom above that baseline. Killing `wl`
+write of the Rock 5B+ factory image (10,240 MiB logical size) over USB should
+keep the older **1800 second (30 minute)** timeout headroom. The 900-930 second
+figure was measured on the previous 14,800 MiB geometry. Killing `wl`
 mid-write leaves the on-chip loader session wedged — a subsequent
 `rkdeveloptool rfi` fails with `Read Flash Info failed!` — and there is no
 resume. Recovering requires a full fresh Maskrom re-entry: power the board
@@ -697,21 +705,26 @@ Expected first-boot sequence:
      in `/data/ceralive/tls/` (RSA 2048, 3650 days, CN/SAN =
      `<hostname>.local` + device IPv4). It validates the cert/key pair and
      replaces it if deterministic collision recovery changes the hostname.
-     Runs `Before=nginx.service`.
+     The unit file still names `Before=nginx.service`; current images mask
+     nginx and the button ingress requires this unit.
      Source: `mkosi/runtime/ceralive-tls-firstboot.sh`.
    - `ceralive-provision.service` — evaluates whether to start the WiFi
      provisioning portal. On a device with no stored WiFi profiles and no
      wired uplink, waits 75 s then brings up the `CeraLive-Setup-<short-id>`
      WPA2 hotspot. Source: `mkosi/runtime/ceralive-provision.sh`.
-3. `ceralive.service` starts and binds port 80 (HTTP). If the provisioning
-   portal is active, `ceralive.service` is stopped first so the portal can
-   use port 80; it restarts automatically after provisioning completes.
-4. `nginx.service` starts and binds port 443 (HTTPS), reverse-proxying to
-   the CeraUI backend on `127.0.0.1:80`.
+3. `ceralive.service` starts with `PORT=18080` (`mkosi/runtime/button-ingress/50-button-ingress.conf`).
+   The drop-in also denies binds on 80, 81 and 8080. If the provisioning
+   portal is active, `ceralive.service` and `ceralive-button-ingress.service`
+   are stopped first so the portal can use port 80; they restart automatically
+   after provisioning completes.
+4. `ceralive-button-ingress.service` owns HTTP/80 and HTTPS/443 and proxies to
+   `127.0.0.1:18080`. `setup_button_ingress` masks `nginx.service`. See
+   [`docs/button-ingress.md`](button-ingress.md).
 5. The health gate (`ceralive-healthcheck.service`) runs after
    `ceralive.service` starts. On a fresh offline device the SRT reachability
    check is skipped; the mDNS probe logs a warning if mDNS is not yet
-   resolvable (non-fatal).
+   resolvable (non-fatal). The control-plane probe checks `:80` and `:443` on
+   the button ingress, not nginx.
 
 For the operator-facing walkthrough of the WiFi portal and first login, see
 [`docs/FIRST-BOOT.md`](FIRST-BOOT.md).
@@ -734,13 +747,12 @@ HDMI/serial console.
 A freshly-flashed, never-before-booted CeraUI image has **no usable
 credentials at all** — not SSH, not the web UI. Don't waste time guessing at an
 SSH password on a fresh board; there isn't one yet, by design (see
-[`docs/ssh-hardening.md`](../docs/ssh-hardening.md) for why the account
-ships password-locked). This is the practical two-stage flow to get in, verified
-live on a Rock 5B+ running a vendor-6.1 control image.
+[`docs/ssh-hardening.md`](ssh-hardening.md) for why the account
+ships password-locked). This is the practical two-stage flow to get in.
 
 **Step 1 — set the UI password.** Point a browser at `http://<board-ip>/`
 (HTTPS also works, but it's a self-signed cert — expect a browser warning; see
-the TLS front section above). On a genuine first boot, CeraUI immediately shows
+[`docs/FIRST-BOOT.md`](FIRST-BOOT.md) §6). On a genuine first boot, CeraUI immediately shows
 "You'll need to create a secure password to protect your account" with a New
 Password / Confirm Password form. This is also the fastest way to tell a
 first-boot state apart from an already-configured device — if you see that
@@ -765,7 +777,7 @@ board and IP will not work on a new flash.
 
 For the underlying mechanism — why the account is password-locked by default,
 and what the `CERALIVE_DEBUG_IMAGE` / `CERALIVE_DEBUG_PASSWORD_HASH` build-time
-knobs do — see [`docs/ssh-hardening.md`](../docs/ssh-hardening.md).
+knobs do — see [`docs/ssh-hardening.md`](ssh-hardening.md).
 
 **Check the boot slot:**
 
@@ -805,8 +817,8 @@ alone does not reload them.
 
 **Pending hardware run** — the `dev-sync --frontend` invocation and timing will
 be confirmed from `test-results/boot-log-<date>.txt` once a physical board is
-available. The script exists under `dev-sync`; consult
-[`docs/dev-loop.md`](../docs/dev-loop.md) for the current reference.
+available. The script exists as `dev-sync`; consult
+[`docs/dev-loop.md`](dev-loop.md) for the current reference.
 
 ### Environment knobs
 
@@ -1126,7 +1138,7 @@ real doc gap — file it rather than silently working around it.
 
 ## Related docs
 
-- [`docs/dev-loop.md`](../docs/dev-loop.md) — full dev-push reference
+- [`docs/dev-loop.md`](dev-loop.md) — full dev-push reference
 - [`docs/partition-contract.md`](partition-contract.md) — frozen GPT layout
 - [`docs/cert-rotation-policy.md`](cert-rotation-policy.md) — key rotation
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — contribution rules and testing gate

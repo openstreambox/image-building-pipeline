@@ -763,10 +763,8 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   profile, writes a `last-error` marker the portal shows, and re-arms the AP for a
   retry — the device is never left headless-dead.
 - **Port-80 coexistence:** the portal owns `192.168.42.1:80` only during provisioning;
-  CeraUI's backend (binds `[80, 8080, 81]`, tries 80 first) is stopped for the window
-  and restarted on teardown so it re-binds 80 on the new uplink IP. The Task-15 nginx
-  TLS front on **443** is unaffected (its `127.0.0.1:80` upstream is just briefly down
-  while there is no uplink — and thus no 443 client).
+  CeraUI listens on 18080 and the button ingress owns 80/443. Both are stopped for
+  the window and restarted on teardown. `nginx.service` is masked.
 - **Teardown — MAC6 end-state (all four, sandbox-verified):** (a) AP profile deleted;
   (b) device joined the target network; (c) portal unreachable (`ceralive-portal.socket`
   stopped, port 80 freed); (d) CeraUI reachable on the new IP (`ceralive.service`
@@ -781,25 +779,18 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   *Setup marker*). Offline proof harness:
   `tests/provision-portal.test.sh` (gated in `postinst-wiring.bats`).
 
-**CeraUI TLS front — nginx on 443 (Task 15, SC3)** [EXISTS]
+**CeraUI TLS front — button ingress on 80 and 443** [EXISTS]
 
-The device serves the CeraUI control plane over HTTPS on **443** via `nginx-light`,
-which terminates TLS and reverse-proxies to the CeraUI backend on `127.0.0.1:80`.
-Standalone artifacts under `mkosi/runtime/`
-(`ceralive-tls.nginx.conf`, `ceralive-tls-firstboot.{sh,service}`,
-`ceralive-tls-nginx.dropin.conf`), installed by
-`postinst-lib.sh::setup_tls_proxy` — NOT inlined in `mkosi.postinst.chroot`
-(drift-gate 950-line ceiling; `setup_tls_proxy` is wired into BOTH the postinst
-executor and `services.sh`, like `setup_provisioning`).
+The device serves the CeraUI control plane on HTTP/80 and HTTPS/443 through
+`ceralive-button-ingress.service`, which terminates TLS with the per-device
+certificate and proxies to the backend on `127.0.0.1:18080`. `setup_button_ingress`
+masks `nginx.service`. TLS material still comes from
+`ceralive-tls-firstboot.{sh,service}`. See [`docs/button-ingress.md`](../button-ingress.md).
 
-- **SC3 — port 80 is KEPT.** nginx binds **443 only**; the backend keeps serving
-  port 80 directly. `setup_tls_proxy` removes the stock nginx `sites-enabled/default`
-  (which would otherwise grab :80). There is deliberately **no** 80→443 redirect —
+- **Ports 80 and 443 stay.** There is deliberately **no** 80→443 redirect —
   both ports are a real, supported entry point.
-- **EC6 — WebSocket upgrade.** The proxy site sets
-  `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header
-  Connection "upgrade";` so CeraUI's same-origin telemetry/RPC WebSocket survives the
-  proxy (Task 1 already maps `https:`→`wss:` in the frontend; no UI change needed).
+- **WebSocket upgrade.** The ingress forwards websocket upgrades so CeraUI's
+  same-origin telemetry/RPC survives the front door.
 - **Self-signed cert (no ACME/mTLS).** `ceralive-tls-firstboot.service` keeps a
   per-device self-signed key+cert in `/data/ceralive/tls/` across reboots and A/B
   OTA slot swaps. It validates the real SAN and key pair on each run, remaining
@@ -807,15 +798,10 @@ executor and `services.sh`, like `setup_provisioning`).
   deterministic hostname advance. CN/SAN = `<hostname>.local` + the device IPv4.
   **Browser caveat (honest):** the first visit
   to `https://<device>.local` shows a "self-signed / not secure" warning — expected
-  for a headless LAN appliance with no public DNS and no ACME path (SC3 forbids
-  ACME/Let's Encrypt and mTLS). `openssl` is pinned in `shared.list` for the cert.
-- **Ordering.** `ceralive-tls-firstboot.service` runs `Before=nginx.service` (and
-  after the unique-hostname service); a `nginx.service.d/10-ceralive-tls.conf`
-  drop-in adds `Requires=`/`After=` so nginx never starts without a cert.
+  for a headless LAN appliance with no public DNS and no ACME path.
+- **Ordering.** The ingress unit `Requires=` `ceralive-tls-firstboot.service`.
 - **Healthcheck.** `ceralive-healthcheck.sh` probes BOTH `http://127.0.0.1/status`
-  (:80) and `https://127.0.0.1/status` (:443, `-k`); this is **non-fatal** (WARN
-  only, like the mDNS probe) — a UI/TLS hiccup must not roll back a slot whose
-  streaming stack is healthy and whose port 80 still serves.
-- **Coexistence with provisioning (Task 11):** the AP-mode portal uses port 80;
-  nginx only binds 443, so there is no conflict.
-- **Size:** ~+3–4 MB; see [`docs/size-notes.md §5`](../size-notes.md).
+  (:80) and `https://127.0.0.1/status` (:443, `-k`) through the front door; this
+  is **non-fatal** (WARN only, like the mDNS probe).
+- **Coexistence with provisioning (Task 11):** the AP-mode portal uses port 80,
+  so the ingress is stopped for that window.

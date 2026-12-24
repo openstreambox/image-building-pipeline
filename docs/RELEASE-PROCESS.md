@@ -433,10 +433,10 @@ The real build is:
 ```
 
 which execs [`lib/orchestrate.sh`](../lib/orchestrate.sh) through its
-staged pipeline (resolve manifest → fetch `.deb`s → validate → mkosi → assemble
-disk → write the bootloader gap → emit the signed `.raucb`). See
-[`docs/DEVICE-BRINGUP.md`](DEVICE-BRINGUP.md) §2 for the full stage list and
-artifact layout.
+staged pipeline (resolve → fetch → kernel/RAUC from source → mkosi → size and
+firmware gates → parity → assemble disk, including the bootloader gap → signed
+`.raucb`). See [`docs/DEVICE-BRINGUP.md`](DEVICE-BRINGUP.md) §2 for the full
+stage list and artifact layout.
 
 ### Production builder admission
 
@@ -836,7 +836,7 @@ a privileged container. `CERALIVE_RAUC_SIGNING=deferred` splits that:
 The RAUC signing PKI itself (root/intermediate/leaf tiers, validity, and how a
 leaf or intermediate rotates through the channel without a reflash) is a
 **separate** rotation procedure from the apt credentials in §7 — see
-[`docs/cert-rotation-policy.md`](../docs/cert-rotation-policy.md) for the
+[`docs/cert-rotation-policy.md`](cert-rotation-policy.md) for the
 full contract; it isn't duplicated here.
 
 ### CI determinism coverage — cross-runner build-plan gate (C6b)
@@ -1343,7 +1343,7 @@ of CI's private APT client key. Build-only credentials and reusable build caches
 must not become runtime credential or release-authority inputs.
 
 This is a **distinct** rotation from the RAUC signing PKI in
-[`docs/cert-rotation-policy.md`](../docs/cert-rotation-policy.md) — that
+[`docs/cert-rotation-policy.md`](cert-rotation-policy.md) — that
 doc governs the leaf/intermediate/root chain that signs `.raucb` bundles; this
 section governs the mTLS + GPG credential that authenticates a **build host**
 to the `apt.ceralive.tv` package feed. Don't conflate the two.
@@ -1403,7 +1403,7 @@ attempting an unverified download — see `main()` line ~671-676.
 2. **Base64-encode each value** exactly as the consumers expect (a single
    `base64` pass over the raw PEM/keyring bytes — no PASERK-style double
    wrapping, unlike the PASETO key contract in
-   [`docs/paseto-key-provisioning.md`](../docs/paseto-key-provisioning.md)):
+   [`docs/paseto-key-provisioning.md`](paseto-key-provisioning.md)):
    ```bash
    APT_GPG_PUBLIC_B64="$(base64 -w0 < new-ceralive-archive-keyring.asc)"
    APT_CLIENT_CRT_B64="$(base64 -w0 < new-client.crt)"
@@ -1672,10 +1672,10 @@ markers and exhausted counters. Inspect the marker's `boot-id` and the current
 ## See also
 
 - [`docs/DEVICE-BRINGUP.md`](DEVICE-BRINGUP.md) — the developer build/flash/dev-loop guide this doc's §4 and §6 summarize.
-- [`docs/cert-rotation-policy.md`](../docs/cert-rotation-policy.md) — RAUC signing-PKI rotation (leaf/intermediate/root) — a distinct procedure from §7.
+- [`docs/cert-rotation-policy.md`](cert-rotation-policy.md) — RAUC signing-PKI rotation (leaf/intermediate/root) — a distinct procedure from §7.
 - [`docs/paseto-key-provisioning.md`](paseto-key-provisioning.md) — the sibling runbook style this doc follows for a different credential (device-token PASETO keys).
 - [`fleet/hawkbit/README.md`](../fleet/hawkbit/README.md) + [`fleet/integration-contract.md`](../fleet/integration-contract.md) — the fleet rollout engine referenced in §5 and §8.
-- [`docs/DEFERRED.md`](../docs/DEFERRED.md) — index of every other deferred/hardware-gated item in this pipeline.
+- [`docs/DEFERRED.md`](DEFERRED.md) — index of every other deferred/hardware-gated item in this pipeline.
 - [`docs/kernel-release.md`](kernel-release.md) — the local kernel-only release
   runbook: version bump, candidate, gates, refused publication and the device
   records that report success or rollback.

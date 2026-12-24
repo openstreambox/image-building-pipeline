@@ -1230,7 +1230,7 @@ path verbatim.
 **Rock 5B+ production A/B contract** [EXISTS]
 
 `rock-5b-plus.yaml` resolves `single_slot_fallback: false` with RAUC
-`bootloader=custom`. The RK3588 assembler emits a 14,800 MiB factory image, writes
+`bootloader=custom`. The RK3588 assembler emits a 10,240 MiB factory image, writes
 the same bootable baseline into `rootfs_a` and `rootfs_b`, seeds A as primary, and
 passes `rauc.slot=A|B` on every automatic/manual boot path. The custom backend marks
 the inactive target bad before installation. With `activate-installed=false`, a
@@ -3640,7 +3640,7 @@ require the production candidate and physical real-HW jobs to pass, then create
 the next unused patch tag at that same proven commit. Never use a new tag as the
 first production execution of the repair, and never move or rerun the failed tag.
 
-The Rock 5B+ raw's 14,800 MiB logical geometry is intentional and starts sparse.
+The Rock 5B+ factory raw's 10,240 MiB logical geometry is intentional and starts sparse.
 Every construction/parity check and the release workflow's `preflash-verify.sh`
 gate reads that uncompressed raw. Both a local full build and candidate sealing run
 `ci/seal-raw-candidate.sh`, which deliberately uses `xz -T0 -6` and verifies the
