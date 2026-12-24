@@ -852,6 +852,15 @@ CONFIG_PSTORE_CONSOLE=y
 CONFIG_PSTORE_RAM=y
 CONFIG_REED_SOLOMON=y
 
+# --- Panic recovery -----------------------------------------------------------
+# PANIC_TIMEOUT defaults to 0, so a panicked kernel spins: until the DesignWare
+# WDT bites if the bootloader armed it, and forever if it did not. Only a reboot
+# brings the box back to the boot selector, where a bad slot spends its attempt
+# budget and the selector falls back to the other slot. Ten seconds leaves the
+# panic on the console (and in pstore) before the reset. PANIC_ON_OOPS stays
+# off: an oops in a modem or Wi-Fi driver usually leaves a working box.
+CONFIG_PANIC_TIMEOUT=10
+
 # --- Rockchip-only platform scope ------------------------------------------
 # arm64 `defconfig` is a MULTI-PLATFORM config: it turns on every SoC-vendor
 # platform arch/arm64/Kconfig.platforms offers, and each one drags in its own

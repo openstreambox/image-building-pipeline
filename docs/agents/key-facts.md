@@ -2433,8 +2433,8 @@ Three things to know before touching it:
   their parent's `if` block and need no entry — the same select/leaf rule as
   `RTW89_CORE` and `NF_TABLES_IPV4`.
 
-`manifests/kernel/required-symbols.list` (216 symbols) and
-`manifests/kernel/forbidden-symbols.list` (97) are the contract, and they are
+`manifests/kernel/required-symbols.list` (228 symbols) and
+`manifests/kernel/forbidden-symbols.list` (115) are the contract, and they are
 NOT a duplicate of the fragment. The fragment declares what CeraLive ADDS to
 defconfig; the manifests declare what the finished kernel must CARRY, including
 everything defconfig is expected to supply on its own. Only the second claim
@@ -2484,7 +2484,7 @@ while the POSITIONAL in-builder invocation is unchanged and still what
 `build-kernel.sh` uses. Both spellings are the same checker, and the suite proves
 they agree on a pass and on a failure. Non-vacuity: the same forbidden list
 applied to the PRE-trim config reports 50 violations. Guards:
-`tests/kernel-config-fragment.bats` (41 tests).
+`tests/kernel-config-fragment.bats` (68 tests).
 
 **Board-only device trees in the installed rootfs — BOTH locations, on BOTH
 kernel paths** [EXISTS]
