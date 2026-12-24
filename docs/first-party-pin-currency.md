@@ -538,6 +538,38 @@ row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
 
+## Image 13 CeraUI (2026-12-24)
+
+The image after 12 replaces the CeraUI build of the
+[test candidate after image 12](#test-candidate-after-image-12-2026-12-22),
+which image 12 also shipped. The version pin stays; the build is held by its row in
+`manifests/first-party-local-sha256.txt`. The same image takes the ModemManager
+rebuild `+osb5` and MediaMTX 1.23.0, whose new log lines this CeraUI reads.
+
+- **Source:** commit `bf6ba118410abb6ac61ea28153d6022b85eeee48`, 31 commits after
+  `9a22a0f4826cf767b66532f8be25807a7b424990`, which is an ancestor.
+- **What changed:**
+  - Page: it loads in 30 files instead of 116 and gets through a slow hotspot
+    without the failure screen; the sign-in page stays connected, and pages stay
+    connected when the clock steps forward.
+  - Updates page: it says when the device goes back to the previous version, and
+    promises that version only when it is there.
+  - Modems: a replugged modem's stored settings are read at once, and the page
+    sends nothing before they are there. A modem whose connection died during a
+    stream, was left disabled or never started is dialled again, and a box's first
+    AT&T or T-Mobile SIM gets its own APN.
+  - Going live: a missing camera, microphone or network, or a modem without data,
+    is named before the start.
+  - Camera gateway: the log lines of MediaMTX 1.23 are read, next to the old ones.
+- **Build:** the same container recipe as image 12's, from a clean clone of that
+  commit.
+- **Engine contract:** the package depends on `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. The engine pin below meets both.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261224T035027.bf6ba1184_arm64.deb` | `5ce3880348fc8e09eb83be099ff2a01108b308c6545167f781ea7d4661699172` |
+
 ## Test candidate after image 12 (2026-12-22)
 
 A bench test build, not a release. It takes image 12 and replaces two packages:
@@ -988,6 +1020,8 @@ the FM350-GL. amd64 keeps the released build.
   only `ModemManager` (the AT error parser) and `libmm-plugin-fm350gl.so` differ;
   `libmm-glib.so` is byte-identical. Besides that, only debug links, changelogs
   and versions differ.
+- **Tests:** the packages were built without their tests. The unit suite of the
+  patched source (0001 to 0008) ran apart on amd64 in `debian:trixie`: 32 of 32 pass.
 - **Ordering:** `~ceralive.3+osb4` < `~ceralive.3+osb5` < `~ceralive.4`.
 - **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
   the same rules as `+osb4`.
