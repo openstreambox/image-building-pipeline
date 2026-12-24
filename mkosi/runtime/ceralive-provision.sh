@@ -29,7 +29,18 @@
 #        condition (2) is false and the portal correctly does NOT start after an OTA.
 #   CONFLICT SAFETY: the AP only comes up when there is ZERO connectivity, so srtla
 #        bonding/streaming is impossible anyway and the AP never contends for a live
-#        uplink.
+#        uplink. An uplink that appears later ends the setup once nobody uses it (next).
+#
+# LATE UPLINK (ceralive-provision-watch.service, verb `watch`): a modem that registers
+#   after the grace window, a cable plugged in later or a second Wi-Fi adapter puts the
+#   box online while the setup AP is up, and the AP keeps the normal web page away. The
+#   watcher runs beside the AP and ends the setup (teardown_ap) once a default route has
+#   held for WATCH_QUIET seconds and nobody is using the hotspot. A joined station, or a
+#   save whose join is not settled, always keeps the setup; after either, the hotspot
+#   stays WATCH_GRACE seconds more, for a phone that was locked or left the network to
+#   look something up. An unreadable station list counts as somebody there. The setup a
+#   factory reset asked for (force flag) starts in spite of an uplink, so no uplink
+#   ends it either. A network joined by hand on wlan0 keeps its link.
 #
 # AP MODE: NetworkManager-NATIVE AP (802-11-wireless.mode ap + ipv4.method shared).
 #   Preferred over hostapd+dnsmasq — fewer moving parts and NO extra packages: NM
@@ -60,7 +71,11 @@
 #   uplink IP (MAC6 condition d). The portal owns port 80 only while the AP is up.
 #   With the button ingress, CeraUI moves to 18080 and ceralive-button-ingress.service
 #   owns :80/:443 per address, including 192.168.42.1%wlan0 once the AP is up; it is
-#   stopped and started together with CeraUI for the same reason.
+#   stopped together with CeraUI for the same reason, and stays down with the AP.
+#   CeraUI itself starts again there as soon as the portal listens: on 18080 it is in
+#   nobody's way, the setup marker keeps it off wlan0, and only CeraUI brings modems
+#   online, so with it stopped a late modem would never become an uplink at all.
+#   Without the ingress it would bind port 80, and stays stopped until teardown.
 #
 # CREDENTIAL HANDOFF (the captive-portal handoff problem): the portal POST handler
 #   writes the user's WiFi profile via nmcli (credentials land ONLY in NM's own
@@ -97,6 +112,8 @@
 #       client connection in that path).
 #     * stale marker on a boot that needs no portal → teardown_ap KEEP_LINK (a saved
 #       network may already be up on wlan0).
+#     * `watch`: the box is online another way and nobody uses the hotspot (§LATE
+#       UPLINK) → the same teardown as the out-of-band one.
 #   Plain `systemctl stop` runs ExecStop=`stop`, a link-down + portal-down clean stop
 #   that RETAINS the AP profile + the factory-reset flags so the next boot re-evaluates
 #   the trigger and does NOT silently disarm a pending factory reset.
@@ -151,6 +168,10 @@ CERAUI_SERVICE="${CERALIVE_CERAUI_SERVICE:-ceralive.service}"
 # stop/start below then fail quietly.
 INGRESS_SERVICE="${CERALIVE_INGRESS_SERVICE:-ceralive-button-ingress.service}"
 
+# Ends the setup once the box is online and nobody uses the hotspot (header §LATE
+# UPLINK). Started with the AP, never enabled; it leaves by itself when the marker goes.
+WATCH_SERVICE="${CERALIVE_WATCH_SERVICE:-ceralive-provision-watch.service}"
+
 # Captive-portal serving units. The socket is started imperatively when the AP comes
 # up and stopped on teardown — installed but NOT enabled at boot.
 PORTAL_SOCKET="${CERALIVE_PORTAL_SOCKET:-ceralive-portal.socket}"
@@ -198,6 +219,12 @@ POLL_INTERVAL="${CERALIVE_PROVISION_POLL:-5}"
 CONNECT_FLUSH_DELAY="${CERALIVE_CONNECT_FLUSH_DELAY:-2}"     # let the HTTP response flush before dropping the AP
 CONNECT_WAIT="${CERALIVE_CONNECT_WAIT:-45}"                  # nmcli --wait: bounds a bad-PSK auth loop
 CONNECT_HARD_TIMEOUT="${CERALIVE_CONNECT_HARD_TIMEOUT:-60}"  # outer guard against a wedged nmcli
+
+# Late uplink (the `watch` verb): seconds an uplink must have held with nobody on the
+# hotspot, seconds the hotspot waits for somebody who has used it, poll cadence.
+WATCH_QUIET="${CERALIVE_WATCH_QUIET:-60}"
+WATCH_GRACE="${CERALIVE_WATCH_GRACE:-600}"
+WATCH_POLL="${CERALIVE_WATCH_POLL:-5}"
 
 # --- SSID short-id: machine-id derived, mirroring ceralive-set-hostname --------
 ap_ssid() {
@@ -711,13 +738,19 @@ hold_port80() {
     die "could not write the web listener hand-back marker for $2"
 }
 
+# Only for a caller that took the lock and then changed nothing.
+release_port80() {
+  exec {PORT80_FD}<&-
+  PORT80_FD=""
+}
+
 # Stopping CeraUI and the ingress frees every :80 listener that could cover the
 # portal's 192.168.42.1:80 (CeraUI's own 0.0.0.0:80 on images without the ingress,
 # the ingress's device-bound 192.168.42.1%wlan0:80 with it). An explicit stop is not
 # reversed by Restart=always/on-failure, and nothing socket- or path-activates the
 # ingress. Its PartOf=ceralive-tls-firstboot.service only propagates try-restart,
 # which leaves a stopped unit stopped. Nothing needs button confirmation while the
-# AP is up: CeraUI itself is stopped.
+# AP is up: nobody reaches CeraUI without the ingress.
 #
 # Returns non-zero (logged) unless all units are confirmed inactive afterwards. An
 # image without the ingress unit reports it inactive (not loaded), which is fine.
@@ -750,6 +783,13 @@ start_ceraui() {
     fi
   fi
   return "${rc}"
+}
+# Behind the portal (header §PORT 80 HANDOFF). Only queued: the setup must not wait for,
+# or fail with, CeraUI. teardown_ap's start is then a no-op for it.
+start_ceraui_behind_portal() {
+  "${SYSTEMCTL}" cat "${INGRESS_SERVICE}" >/dev/null 2>&1 || return 0
+  "${SYSTEMCTL}" --no-block start "${CERAUI_SERVICE}" >/dev/null 2>&1 \
+    || log "ERROR: could not start ${CERAUI_SERVICE} behind the portal; a late modem stays offline until the setup ends"
 }
 # One word for log lines: what the restore actually achieved.
 restore_result() { if [ "$1" -eq 0 ]; then printf 'CeraUI restored'; else printf 'CeraUI/ingress restore FAILED'; fi; }
@@ -854,6 +894,9 @@ bring_up_ap() {
   # Port 80 on the AP gateway is free (CeraUI and the ingress stopped above).
   start_portal_socket || abort_and_die "captive portal could not take ${AP_GW}:80"
   log "provisioning AP active — captive portal on ${AP_GW}:80 (marker ${ACTIVE_FLAG})"
+  start_ceraui_behind_portal
+  "${SYSTEMCTL}" --no-block start "${WATCH_SERVICE}" >/dev/null 2>&1 \
+    || log "ERROR: could not start ${WATCH_SERVICE}; the setup will not end by itself when an uplink appears"
 }
 
 # --- clean link-down only (service ExecStop / shutdown) ------------------------
@@ -1024,6 +1067,9 @@ connect_target() {
   hold_port80 30 "credential handoff"
   [ "${own}" = 1 ] && hold_if_current "${uuid}"
   stop_portal_socket
+  # CeraUI must not see the radio without the AP and restore a hotspot of its own over
+  # the join. teardown_ap or bring_up_ap starts it again.
+  stop_ceraui || true
   down_setup_aps
   join_unlock
 
@@ -1056,6 +1102,70 @@ connect_target() {
   exit 1
 }
 
+# --- late uplink (header §LATE UPLINK); runs in ${WATCH_SERVICE} ----------------
+# With the shared AP up NM's connectivity state says little, so only a default route
+# counts as an uplink. The AP itself never has one.
+uplink_present() {
+  { "${IP_BIN}" -4 route show default; "${IP_BIN}" -6 route show default; } 2>/dev/null | grep -q '^default'
+}
+
+# 0 while somebody uses the hotspot or an attempt is under way (its worker owns wlan0).
+setup_in_use() {
+  local stations
+  [ -e "${PENDING_JOIN}" ] && return 0
+  stations="$("${IW_BIN}" dev "${AP_IFACE}" station dump 2>/dev/null)" && [ -z "${stations}" ] && return 1
+  # Once somebody joined a network on this radio by hand, the station is its router.
+  hotspot_gone && return 1
+  return 0
+}
+
+hotspot_gone() { local rc=0; ap_mode_active_on_iface || rc=$?; [ "${rc}" -eq 1 ]; }
+
+# The AP never has a default route, so one on this radio is a network joined by hand.
+joined_by_hand() {
+  { "${IP_BIN}" -4 route show default; "${IP_BIN}" -6 route show default; } 2>/dev/null \
+    | grep -qE "^default.* dev ${AP_IFACE}( |\$)" && hotspot_gone
+}
+
+# Returns when the setup has ended, by this function or another way. Time is counted in
+# polls: the clock is stepped by NTP just when the box gets online.
+watch_uplink() {
+  local online=0 idle=0 need="${WATCH_QUIET}"
+  while [ -e "${ACTIVE_FLAG}" ]; do
+    if [ -e "${FORCE_FLAG}" ]; then
+      log "setup was forced (${FORCE_FLAG}) → an uplink does not end it"
+      return 0
+    fi
+    if uplink_present; then online=$(( online + WATCH_POLL )); else online=0; fi
+    if setup_in_use; then
+      idle=0 need="${WATCH_GRACE}"
+    else
+      idle=$(( idle + WATCH_POLL ))
+      # While that network was being joined its router looked like a phone. Nobody can come
+      # back to a hotspot that is gone, so there is nothing to keep the ten minutes for.
+      if joined_by_hand; then need="${WATCH_QUIET}"; fi
+    fi
+    if [ "${online}" -gt "${WATCH_QUIET}" ] && [ "${idle}" -gt "${need}" ]; then
+      # Same lock order as the connect worker. A save, a join or another exit may have
+      # got in while waiting for the locks, so look once more under them.
+      hold_port80 30 "ending the setup"
+      join_lock || die "could not take ${JOIN_LOCK}"
+      if setup_in_use; then
+        idle=0 need="${WATCH_GRACE}"
+      elif [ -e "${ACTIVE_FLAG}" ] && [ ! -e "${FORCE_FLAG}" ] && uplink_present; then
+        log "online for ${online}s and nobody on the hotspot for ${idle}s → ending the setup"
+        if hotspot_gone; then teardown_ap 1; else teardown_ap 0; fi
+        return
+      fi
+      join_unlock
+      release_port80
+      online=0
+    fi
+    sleep "${WATCH_POLL}"
+  done
+  log "setup has ended"
+}
+
 main() {
   local cmd="${1:-start}"
   case "${cmd}" in
@@ -1072,8 +1182,9 @@ main() {
     stop)     stop_ap;       exit $? ;;
     teardown) teardown_ap 0; exit $? ;;
     connect)  connect_target "${2:-}" "${3:-}" ;;   # exits inside (success 0 / failure 1)
+    watch)    watch_uplink;  exit $? ;;
     start)    ;;
-    *)        die "unknown command: ${cmd} (use: start | stop | service-stop | shutdown | teardown | connect <con>)" ;;
+    *)        die "unknown command: ${cmd} (use: start | stop | service-stop | shutdown | teardown | connect <con> | watch)" ;;
   esac
 
   # Out-of-band teardown request (alt exit path): honor it and exit.

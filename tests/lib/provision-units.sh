@@ -28,7 +28,7 @@ stage_provision_units() {
 
 install_provision_units() {
   local root="$1" source="$2" unit
-  for unit in ceralive-provision.service ceralive-portal.socket ceralive-portal@.service; do
+  for unit in ceralive-provision.service ceralive-provision-watch.service ceralive-portal.socket ceralive-portal@.service; do
     install -D -m 0644 "${source}/${unit}" "${root}/etc/systemd/system/${unit}" || return 1
   done
 }
@@ -92,7 +92,7 @@ provision_verify() (
   cd "${SANDBOX}" || return 1
   while IFS= read -r name; do
     case "${name}" in
-      ceralive-provision.service|ceralive-portal.socket|ceralive-portal@.service|\
+      ceralive-provision.service|ceralive-provision-watch.service|ceralive-portal.socket|ceralive-portal@.service|\
       "${PROVISION_HANDLER}"|shutdown.target|sockets.target|multi-user.target|*"@."*) continue ;;
       *:*) inputs+=("${root}/usr/bin/true:${name}") ;;
       *) inputs+=("${name}") ;;
@@ -106,7 +106,7 @@ provision_verify() (
   # FILE:NAME handles the colons in the accepted connection name on older hosts.
   # Under --root the copied argument only supplies the name; the loader uses the staged paths.
   provision_systemd systemd-analyze --root="${root}" --man=no --generators=no \
-    --recursive-errors=yes verify ceralive-provision.service ceralive-portal.socket \
+    --recursive-errors=yes verify ceralive-provision.service ceralive-provision-watch.service ceralive-portal.socket \
     "${root}/usr/bin/true:${PROVISION_HANDLER}" "${inputs[@]}" "${targets[@]}"
 )
 

@@ -15,15 +15,16 @@ debugging the portal on hardware).
 |--------------------------------------------|--------------|------|
 | `ceralive-provision.sh` | `/usr/local/sbin/ceralive-provision` | Trigger, AP bring-up, portal lifecycle, `connect` handoff worker, teardown |
 | `ceralive-provision.service` | `/etc/systemd/system/` | Runs `ceralive-provision start` once at boot |
+| `ceralive-provision-watch.service` | `/etc/systemd/system/` | Runs `ceralive-provision watch` beside the setup AP; ends the setup once the device is online and nobody uses the hotspot |
 | `ceralive-portal.sh` | `/usr/local/sbin/ceralive-portal` | inetd-style bash HTTP handler (the captive page) |
 | `ceralive-portal.socket` | `/etc/systemd/system/` | Socket-activated listener on `192.168.42.1:80` (`Accept=yes`) |
 | `ceralive-portal@.service` | `/etc/systemd/system/` | Per-connection handler instance |
 | `brand/ceralive-mark-small-dark.svg` | `/usr/share/ceralive/brand/ceralive-mark-small-dark.svg` | Vendored CeraLive mark for the dark Ground Control page |
 
-All six are installed by `customize/postinst-lib.sh::setup_provisioning` (single
+All seven are installed by `customize/postinst-lib.sh::setup_provisioning` (single
 source of truth — no inline twin in `mkosi.postinst.chroot`). Only
-`ceralive-provision.service` is enabled at boot; the portal socket + template are
-started/stopped imperatively by `ceralive-provision`.
+`ceralive-provision.service` is enabled at boot; the portal socket + template and the
+watcher are started imperatively by `ceralive-provision`.
 
 ## State on `/data` (survives reboots and A/B OTA slot swaps)
 
@@ -56,7 +57,8 @@ static `Condition`):
    `ceralive-wifi` whose join is still pending does not count (see *Unverified join*).
 3. Else wait a **60–90 s grace window** (default 75 s): if NM reports connectivity
    (`full`/`limited`/`portal`) or a default route appears, an uplink exists → **do not
-   start**. Otherwise → **start**.
+   start**. Otherwise → **start**. An uplink that appears after that ends the setup
+   again once nobody uses it (see *Late uplink*).
 
 Provisioning first excludes its own setup AP by recorded UUID or settings
 fingerprint, using the same identification as cleanup. A station profile
@@ -92,6 +94,39 @@ with a colon cannot shift the UUID.
    is created with that `connection.uuid` and activated by it. NM-native AP (`802-11-wireless.mode ap` + `ipv4.method shared`), SSID
    `CeraLive-Setup-<short-id>`, passphrase `ceralive-setup`, gateway `192.168.42.1/24`.
 6. **Portal**: `systemctl start ceralive-portal.socket` (binds `192.168.42.1:80`).
+7. **CeraUI starts again behind the portal** on an image with the button ingress, where
+   it listens on 18080 only. The marker keeps it off `wlan0`. It has to run, because
+   CeraUI is what brings modems online: with it stopped, a modem that needs a profile
+   from CeraUI would never become an uplink (NetworkManager connects only those with a
+   saved autoconnect profile by itself). The ingress stays stopped. Without the ingress unit
+   CeraUI would need port 80 itself and stays stopped until teardown.
+8. **Watcher**: `ceralive-provision-watch.service` starts (see *Late uplink*).
+
+## Late uplink (`ceralive-provision watch`)
+
+A modem that registers after the grace window, a cable plugged in later or a second
+Wi-Fi adapter can put the device online while the setup AP is up. The AP keeps the
+normal page away, so the watcher ends the setup, with the same teardown as the
+`teardown` verb, once both hold:
+
+- an IPv4 or IPv6 default route has been there for more than 60 s without a gap (`CERALIVE_WATCH_QUIET`);
+- nobody has used the hotspot for that long. Once a phone or laptop has joined, it is ten
+  minutes from when it was last seen (`CERALIVE_WATCH_GRACE`), so a locked phone or
+  somebody looking up a password does not lose the setup. The same applies after a join
+  attempt.
+
+A joined station and an unsettled join (`pending-join`) always keep the setup. So does
+a station list that `iw dev wlan0 station dump` cannot read. The watcher takes the
+port-80 lock and the join lock and looks at everything again before it ends the setup, so a
+form that has been saved by then wins. Saving holds the join lock; the connect worker
+takes the port-80 lock after it. If somebody joined a network on `wlan0` by hand, for
+example over SSH, the hotspot is gone already: the setup ends a minute later, without the
+ten minutes, and that link stays.
+
+What it does not do: a setup forced with `force-portal` starts in spite of an uplink
+and is not ended by one. A phone that stays on the hotspot keeps the normal page away.
+With no uplink the hotspot stays up as before. A default route says nothing about
+working internet, which is the same rule as in the boot decision.
 
 ## The captive page (`ceralive-portal.sh`)
 
@@ -151,7 +186,8 @@ request:
      (a newer save replaced the attempt): checked under the join lock at start, around
      the AP drop and before the teardown or the failure handling,
    - sleeps briefly so the HTTP response flushes,
-   - stops the portal socket and brings the AP connection down (freeing the radio — it
+   - stops the portal socket and CeraUI, which must not restore a hotspot of its own over
+     the join, and brings the AP connection down (freeing the radio — it
      does **not** `device disconnect`, which would block the client activation),
    - joins with a bounded `timeout <hard> nmcli --wait <soft> connection up <con>` and
      verifies connectivity,
@@ -217,13 +253,15 @@ join was verified.
 | c | Portal no longer reachable | `systemctl stop ceralive-portal.socket` → port 80 freed |
 | d | CeraUI reachable on new IP | `systemctl start ceralive.service` and `ceralive-button-ingress.service` → page on ports 80 and 443 |
 
-Two teardown entry points:
+Three teardown entry points:
 
 - **`connect` success** → `teardown_ap` with **keep-link** (does *not* `device disconnect
   wlan0`; it is carrying the freshly-joined client connection).
 - **`ceralive-provision teardown`** (verb) or a `teardown-requested` flag → `teardown_ap`
   also releases `wlan0` (no client connection in this path) and clears the
   portal-active + force flags.
+- **`ceralive-provision watch`** → the same `teardown_ap` as the verb, when the device got
+  online another way (see *Late uplink*).
 
 `systemctl stop ceralive-provision` runs `ExecStop=ceralive-provision service-stop` — a
 link-down + portal-down clean stop that **retains** the AP profile and the factory-reset
@@ -276,13 +314,16 @@ exactly the time the setup AP is up or about to come up:
 
 - written before the AP profile is created or activated; if it cannot be written,
   no AP is brought up;
-- followed by stopping CeraUI and the ingress, still before the AP is created. The
+- followed by stopping CeraUI and the ingress, still before the AP is created (CeraUI
+  starts again once the AP is up). The
   marker stops new CeraUI activations, but a CeraUI AP already handed to
   NetworkManager just before can still be activating; activating `ceralive-ap` only
   after CeraUI has exited makes it the last request for `wlan0`, so NM gives it the
   device;
 - kept through the station join and any re-arm after a failed join;
-- removed before CeraUI starts again on every way out: a failed bring-up, a manual
+- there while CeraUI runs behind the portal, which is what keeps CeraUI off `wlan0`. A
+  join stops CeraUI before the AP goes down, so CeraUI never sees the radio change hands;
+- removed before the front door comes back on every way out: a failed bring-up, a manual
   stop, and teardown (after a successful join the station is up on `wlan0` first,
   so CeraUI's handover sees the joined station). It is removed only once
   NetworkManager shows no setup AP active (an inactive or deleted profile counts as
@@ -306,9 +347,9 @@ Three actors want HTTP ports in production:
 - **The captive portal** needs `192.168.42.1:80` for captive UX.
 
 The ingress on port 80 conflicts with `192.168.42.1:80` (the portal), so
-provisioning stops CeraUI and the ingress for the AP window and restarts them
-on teardown — `Restart=always` does **not** re-fire on an explicit
-`systemctl stop`, so they stay down until teardown. After teardown the front
+provisioning stops both, starts CeraUI again behind the portal once that listens,
+and starts the ingress on teardown — `Restart=always` does **not** re-fire on an
+explicit `systemctl stop`, so the ingress stays down until then. After teardown the front
 door recovers and the device is reachable at its selected mDNS hostname on the
 new network. The portal shows the hostname when it can verify publication.
 
@@ -338,8 +379,9 @@ its routed summary is in [`docs/agents/add-on-subsystem.md`](agents/add-on-subsy
 `tests/provision-portal.test.sh` runs offline with no radio or live systemd
 manager. It stubs `nmcli` / `ip` / `systemctl` / `systemd-run` / `timeout` and drives the
 real scripts through bring-up, the `GET`/`POST` page, the credential handoff, all four
-MAC6 conditions, the wrong-passphrase retry, the hard-timeout return-to-AP, and the
-out-of-band teardown verb. It also drives the unit's configured `ExecStop` after
+MAC6 conditions, the wrong-passphrase retry, the hard-timeout return-to-AP, the
+out-of-band teardown verb, and the watcher for a late modem, cable or Wi-Fi, a phone
+on the hotspot, a join under way, no uplink at all and a restart. It also drives the unit's configured `ExecStop` after
 a simulated uplink start that skips the portal, with an AP deactivation timeout,
 with a rejected asynchronous portal stop request, and for manual stops. In the
 rejected request and manual cases it checks scoped DNS removal and preservation
@@ -360,7 +402,7 @@ non-vacuity probes.
 
 The unit check uses native `systemctl --root` and `systemd-analyze verify` in
 scratch roots with generators disabled. It compares the installed and preset
-links, dependency edges on the three guarded units and three boot and shutdown
+links, dependency edges on the four guarded units and three boot and shutdown
 targets, ordered commands, selected lifecycle settings, conditions, assertions,
 and selected execution context against a separate expected fixture. The
 execution context projection includes environment directives, `ExecSearchPath`,

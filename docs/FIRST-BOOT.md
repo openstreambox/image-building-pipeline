@@ -119,7 +119,10 @@ is reachable:
 connectivity before deciding whether to start the WiFi portal
 (`ceralive-provision.sh`: `GRACE_SECONDS="${CERALIVE_PROVISION_GRACE:-75}"`). On a device with no
 stored WiFi profile and no wired uplink, expect roughly 75-90 seconds before
-the setup hotspot appears.
+the setup hotspot appears. If a modem, cable or second Wi-Fi adapter gets online
+after that and nobody uses the hotspot, the hotspot goes away about a minute later
+and the normal page is there. Once somebody has joined the hotspot, it stays until ten
+minutes after they have left.
 
 ---
 
@@ -452,9 +455,11 @@ journalctl -t ceralive-provision -t ceralive-portal -n 50
 
 ### CeraUI is unreachable on port 80
 
-During WiFi provisioning, `ceralive.service` and
-`ceralive-button-ingress.service` are stopped so the portal can use port 80.
-They restart automatically when provisioning completes. If provisioning failed
+During WiFi provisioning `ceralive-button-ingress.service` is stopped so the portal
+can use port 80. It starts again when provisioning completes, or when the device is online
+another way and nobody has used the hotspot for a while. A phone that stays connected to
+`CeraLive-Setup-*` keeps the normal page away: disconnect it, or run
+`ceralive-provision teardown` on the device console. If provisioning failed
 partway through, restart them manually:
 
 ```bash

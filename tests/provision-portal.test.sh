@@ -19,6 +19,8 @@
 #   + the setup marker exists before the AP profile is created or activated, through
 #     the station join, and is gone before CeraUI starts on every way out
 #   + CeraUI and the ingress are stopped after the marker and before the AP is created
+#   + the setup ends by itself once the box is online and nobody uses the hotspot, and
+#     never while somebody does
 #
 # Run: tests/provision-portal.test.sh   (also gated via tests/postinst-wiring.bats)
 #
@@ -100,6 +102,7 @@ case "$args" in
                                         while read -r u; do grep -q ":$u:" "$P" && echo "$u"; done <"$A"; exit 0 ;;
   *"-g GENERAL.STATE device show"*) [ -n "${STUB_DEV_READ_RC:-}" ] && exit "$STUB_DEV_READ_RC"
                                     if [ -n "${STUB_DEV_STATE:-}" ]; then echo "$STUB_DEV_STATE"
+                                    elif [ -s "${A%/*}/devstate" ]; then cat "${A%/*}/devstate"
                                     elif [ -s "$A" ]; then echo "100 (connected)"; else echo "30 (disconnected)"; fi; exit 0 ;;
   *"-f NAME,UUID,TYPE connection show"*) [ -n "${STUB_NM_READ_RC:-}" ] && exit "$STUB_NM_READ_RC"; rows nut; exit 0 ;;
   *"-f UUID,TYPE,NAME connection show"*) [ -n "${STUB_NM_READ_RC:-}" ] && exit "$STUB_NM_READ_RC"; rows utn; exit 0 ;;
@@ -154,6 +157,10 @@ cat >"${BIN}/iw" <<'STUB'
 #!/usr/bin/env bash
 echo "iw $*" >>"$CALL_LOG"
 [ -n "${STUB_IW_RC:-}" ] && exit "$STUB_IW_RC"
+if [ "${3:-}" = station ]; then   # `iw dev wlan0 station dump`: who has joined the AP
+  [ -e "$NMSTATE/stations-unreadable" ] && exit 1
+  cat "$NMSTATE/stations" 2>/dev/null; exit 0
+fi
 printf 'Interface %s\n\tifindex 3\n' "$2"
 if [ -n "${STUB_IW_TYPE+x}" ]; then
   [ -n "$STUB_IW_TYPE" ] && printf '\ttype %s\n' "$STUB_IW_TYPE"
@@ -169,7 +176,8 @@ chmod +x "${BIN}/iw"
 
 make_stub ip \
   'echo "ip $*" >>"$CALL_LOG"' \
-  '[ -n "${STUB_DEFAULT_ROUTE:-}" ] && echo "default via 10.0.0.1"; exit 0'
+  '[ -n "${STUB_DEFAULT_ROUTE:-}" ] && echo "default via 10.0.0.1"' \
+  'cat "$NMSTATE/route${1#-}" 2>/dev/null; exit 0'
 
 make_stub systemctl 'echo "systemctl $*" >>"$CALL_LOG"' "${MARK_CALL}" '[ "$1" = show ] && [ -n "${STUB_SHOW_RC:-}" ] && exit "$STUB_SHOW_RC"' '[ "$1" = show ] && printf "%s\n" "${STUB_UNIT_STATE:-inactive}"' 'exit 0'
 
@@ -697,7 +705,12 @@ env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_PROFILES_FILE=/d
 OWNERS="$(ap80_owners)"
 [ "${OWNERS}" = "ceralive-portal.socket" ]       && pass "portal is the only listener on 192.168.42.1:80" || fail "portal is the only listener on 192.168.42.1:80 (got: ${OWNERS//$'\n'/, })"
 [ ! -e "${UNITS}/ceralive-button-ingress.service" ] && pass "button ingress stopped while the AP is up" || fail "button ingress stopped while the AP is up"
-[ ! -e "${UNITS}/ceralive.service" ]             && pass "CeraUI stopped while the AP is up" || fail "CeraUI stopped while the AP is up"
+# CeraUI is down while the AP and the portal come up, and only then runs again, behind
+# the portal (it listens on loopback there). See scenario X for images without the ingress.
+awk '/^systemctl stop ceralive.service$/ { s = NR } /^nmcli connection up uuid / { a = NR }
+     /^systemctl start ceralive-portal.socket$/ { p = NR } /^systemctl (--no-block )?start ceralive.service$/ { c = NR; n++ }
+     END { exit !(s && s < a && a < p && p < c && n == 1) }' "${CALL_LOG}" \
+                                                 && pass "CeraUI stopped until the AP and the portal are up" || fail "CeraUI stopped until the AP and the portal are up"
 
 # Failed join re-arms the AP: the ingress stays down and the portal comes back alone.
 env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_USER_UP_RC=4 STUB_CON_SSID=HomeNet \
@@ -779,8 +792,10 @@ grep -qx 'TimeoutStopSec=10' "${PROVISION%.sh}.service" && pass "unit has a 10 s
 reset_state; boot_units
 : >"$(state_file force-portal)"
 env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_PROFILES_FILE=/dev/null bash "${PROVISION}" start >/dev/null 2>&1
+: >"${CALL_LOG}"
 env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_SYSTEM_STATE=stopping bash "${PROVISION}" service-stop >/dev/null 2>&1
-[ ! -e "${UNITS}/ceralive.service" ] && [ ! -e "${UNITS}/ceralive-button-ingress.service" ] \
+called "systemctl --no-block stop ceralive-portal.socket" && ! grep -qE '^systemctl (--no-block )?(re)?start ' "${CALL_LOG}" \
+  && [ ! -e "${UNITS}/ceralive-button-ingress.service" ] \
                                                  && pass "shutdown starts neither CeraUI nor the ingress" || fail "shutdown starts neither CeraUI nor the ingress"
 [ ! -e "${UNITS}/ceralive-portal.socket" ]       && pass "shutdown stops the portal (queued)" || fail "shutdown stops the portal (queued)"
 [ -e "$(state_file portal-active)" ] && [ -e "$(state_file force-portal)" ] \
@@ -1704,6 +1719,195 @@ env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_USER_UP_RC=0 STU
                                                  && pass "superseded worker leaves the portal and the AP alone" || fail "superseded worker leaves the portal and the AP alone"
 ! called "connection delete" && [ ! -e "$(state_file last-error)" ] && names "${USER_UUID}" && saved "${USER_UUID}" \
                                                  && pass "superseded worker deletes nothing, writes no error, B intact" || fail "superseded worker deletes nothing, writes no error, B intact"
+
+# ===========================================================================
+echo "== Scenario X: the setup ends by itself once the box is online and nobody uses the hotspot =="
+# The real `watch` verb against a timeline: a `sleep` stub counts the polls and applies
+# the lines "<poll> <shell command>" due at each one, so minutes pass in no time. The
+# commands change what `ip` and `iw` report (route4, route6, stations) or the state dir.
+# The box is powered off (watcher killed) after the last poll of the run.
+WATCHBIN="${SANDBOX}/watch-bin"; mkdir -p "${WATCHBIN}"
+cat >"${WATCHBIN}/sleep" <<'STUB'
+#!/usr/bin/env bash
+n=$(( $(cat "$NMSTATE/polls" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$NMSTATE/polls"
+cd "$NMSTATE" || exit 1
+while read -r at cmd; do [ "$at" = "$n" ] && eval "$cmd"; done <"$TIMELINE"
+[ "$n" -ge "${WATCH_POLLS:-400}" ] && kill -TERM "$PPID"
+exit 0
+STUB
+chmod +x "${WATCHBIN}/sleep"
+export TIMELINE="${SANDBOX}/timeline"
+LTE='echo "default via 10.64.0.1 dev wwan0 proto static metric 700"'
+PHONE='echo "Station 02:00:00:00:00:05 (on wlan0)"'
+start_portal() { # a box whose grace window ran out: hotspot and portal up
+  reset_state; boot_units
+  env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=0 "$@" \
+      bash "${PROVISION}" start >"${OUTF}" 2>&1
+}
+watch_run() { # stdin = timeline; $1 = polls until power-off; rest = env. Sets ENDED to the poll it ended at.
+  local polls="$1"; shift; WATCHED="${polls}"
+  cat >"${TIMELINE}"; rm -f "${NMSTATE}/polls"; : >"${CALL_LOG}"
+  env PATH="${WATCHBIN}:${PATH}" WATCH_POLLS="${polls}" SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" "$@" \
+      bash "${PROVISION}" watch >"${OUTF}" 2>&1
+  WATCH_RC=$?; ENDED="$(cat "${NMSTATE}/polls" 2>/dev/null || echo 0)"
+} 2>/dev/null   # the shell's "Terminated" at power-off
+page_back() { # hotspot and portal gone, normal front door up, nothing left behind
+  [ "${WATCH_RC}" -eq 0 ] && [ ! -e "${UNITS}/ceralive-portal.socket" ] && [ -e "${UNITS}/ceralive.service" ] \
+    && [ -e "${UNITS}/ceralive-button-ingress.service" ] && [ ! -e "$(state_file portal-active)" ] \
+    && [ ! -s "${NMSTATE}/active" ] && [ ! -e "${DNSDIR}/ceralive-portal.conf" ]
+}
+hotspot_up() { # nothing touched
+  [ "${ENDED}" -eq "${WATCHED}" ] && setup_untouched   # and still watching at power-off
+}
+setup_untouched() {
+  [ -e "${UNITS}/ceralive-portal.socket" ] && [ ! -e "${UNITS}/ceralive-button-ingress.service" ] \
+    && [ -e "$(state_file portal-active)" ] && grep -qx "${AP_UUID}" "${NMSTATE}/active" \
+    && ! called "connection down" && ! called "connection delete" && ! called "device disconnect"
+}
+
+# Bring-up leaves CeraUI running behind the portal, so a modem that registers late is
+# still dialled, and starts the watcher. Both are only queued: setup does not wait.
+start_portal
+[ -e "${UNITS}/ceralive.service" ] && [ ! -e "${UNITS}/ceralive-button-ingress.service" ] && called "systemctl --no-block start ceralive.service" \
+                                                 && pass "CeraUI runs behind the hotspot, the ingress stays down" || fail "CeraUI runs behind the hotspot, the ingress stays down"
+grep -qx "marker systemctl --no-block start ceralive.service" "${MARKER_LOG}" \
+                                                 && pass "CeraUI starts under the setup marker" || fail "CeraUI starts under the setup marker"
+called "systemctl --no-block start ceralive-provision-watch.service" \
+                                                 && pass "bring-up starts the watcher" || fail "bring-up starts the watcher"
+# Without the ingress CeraUI would bind port 80 itself, so it stays stopped there.
+start_portal STUB_NO_INGRESS=1
+[ ! -e "${UNITS}/ceralive.service" ] && [ -e "${UNITS}/ceralive-portal.socket" ] \
+                                                 && pass "without the ingress unit CeraUI stays stopped" || fail "without the ingress unit CeraUI stays stopped"
+
+# Late modem: online from poll 20 on, for a minute (12 polls of 5 s), nobody joined.
+start_portal; watch_run 400 <<<"20 ${LTE} >route4"
+page_back && [ "${ENDED}" -ge 31 ] && [ "${ENDED}" -le 33 ] \
+                                                 && pass "late modem: page back a minute after the box is online" || fail "late modem: page back a minute after the box is online (rc=${WATCH_RC:-}, poll ${ENDED})"
+# Late cable or a USB modem with its own router, and an IPv6-only uplink.
+start_portal; watch_run 400 <<<'5 echo "default via 192.168.8.1 dev eth0 proto dhcp metric 100" >route4'
+page_back                                        && pass "late cable: page back" || fail "late cable: page back"
+start_portal; watch_run 400 <<<'5 echo "default via fe80::1 dev wwan0 proto ra metric 700" >route6'
+page_back                                        && pass "late IPv6-only uplink: page back" || fail "late IPv6-only uplink: page back"
+# Late Wi-Fi: a second adapter joins a network by itself; wlan0 still carries the hotspot.
+start_portal; watch_run 400 <<<'5 echo "default via 10.0.0.1 dev wlan1 proto dhcp metric 600" >route4'
+page_back                                        && pass "late Wi-Fi on a second adapter: page back" || fail "late Wi-Fi on a second adapter: page back"
+# An uplink that comes and goes ends nothing before it has held for a minute.
+start_portal; watch_run 60 <<EOF
+5 ${LTE} >route4
+14 rm route4
+20 ${LTE} >route4
+29 rm route4
+EOF
+hotspot_up                                       && pass "flapping uplink: hotspot stays" || fail "flapping uplink: hotspot stays"
+
+# Somebody in the middle of setup is never thrown out: joined long before or just before
+# the uplink, for twice as long as an absent phone gets.
+start_portal; watch_run 250 <<EOF
+3 ${PHONE} >stations
+10 ${LTE} >route4
+EOF
+hotspot_up                                       && pass "phone on the hotspot: it stays for as long as the phone does" || fail "phone on the hotspot: it stays for as long as the phone does (poll ${ENDED})"
+start_portal; watch_run 100 <<EOF
+10 ${LTE} >route4
+20 ${PHONE} >stations
+EOF
+hotspot_up                                       && pass "phone joins in the last seconds: hotspot stays" || fail "phone joins in the last seconds: hotspot stays (poll ${ENDED})"
+# A phone that drops off (screen locked, looks up the Wi-Fi password) gets ten minutes.
+start_portal; watch_run 400 <<EOF
+3 ${PHONE} >stations
+10 ${LTE} >route4
+20 : >stations
+100 ${PHONE} >stations
+105 : >stations
+EOF
+page_back && [ "${ENDED}" -ge 224 ] && [ "${ENDED}" -le 226 ] \
+                                                 && pass "phone gone: ten minutes to come back, then the page" || fail "phone gone: ten minutes to come back, then the page (rc=${WATCH_RC}, poll ${ENDED})"
+# iw cannot tell who is there: assume somebody is.
+start_portal; watch_run 100 <<EOF
+1 : >stations-unreadable; ${LTE} >route4
+EOF
+hotspot_up                                       && pass "unreadable station list counts as somebody there" || fail "unreadable station list counts as somebody there"
+# Credentials sent, join still running: the worker decides, not the watcher.
+start_portal; watch_run 200 <<EOF
+1 ${LTE} >route4; printf 'ssid=HomeNet\ncon=ceralive-wifi\n' >"${PENDING}"
+EOF
+hotspot_up                                       && pass "a join under way is left to its worker" || fail "a join under way is left to its worker"
+# Save arrives while the watcher waits for the web listener: checked again under the locks.
+start_portal; (exec {held}<"${CERALIVE_PORT80_LOCK}"; flock -x "${held}"
+  for _ in {1..600}; do [ "$(cat "${NMSTATE}/polls" 2>/dev/null || echo 0)" -ge 12 ] && break; command sleep 0.05; done
+  command sleep 0.3; printf 'ssid=HomeNet\ncon=ceralive-wifi\n' >"${PENDING}") &
+command sleep 0.2; watch_run 40 <<<"0 :
+1 ${LTE} >route4"; wait
+hotspot_up                                       && pass "a save during the lock wait wins over the watcher" || fail "a save during the lock wait wins over the watcher"
+# A phone seen only in that second look gets its ten minutes too.
+start_portal; (exec {held}<"${CERALIVE_PORT80_LOCK}"; flock -x "${held}"
+  for _ in {1..600}; do [ "$(cat "${NMSTATE}/polls" 2>/dev/null || echo 0)" -ge 12 ] && break; command sleep 0.05; done
+  command sleep 0.3; eval "${PHONE}" >"${NMSTATE}/stations") &
+command sleep 0.2; watch_run 400 <<<"0 :
+1 ${LTE} >route4
+14 : >stations"; wait
+page_back && [ "${ENDED}" -ge 130 ] && [ "${ENDED}" -le 140 ] \
+                                                 && pass "phone joins during the lock wait: ten minutes from then" || fail "phone joins during the lock wait: ten minutes from then (rc=${WATCH_RC:-}, poll ${ENDED})"
+
+# Somebody joins a network on wlan0 by hand (over SSH): the hotspot is gone and the one
+# station iw lists is the router. The setup ends and that link stays.
+HANDJOIN="echo 0a0a0a0a-0000-4000-8000-000000000001 >active; ${PHONE} >stations"
+start_portal; watch_run 400 <<EOF
+5 ${HANDJOIN}; echo "default via 10.0.0.1 dev wlan0 proto dhcp metric 600" >route4
+EOF
+[ "${WATCH_RC}" -eq 0 ] && [ "${ENDED}" -lt 30 ] && [ ! -e "$(state_file portal-active)" ] && [ ! -e "${UNITS}/ceralive-portal.socket" ] \
+  && [ -e "${UNITS}/ceralive-button-ingress.service" ] && [ -s "${NMSTATE}/active" ] && ! called "device disconnect" \
+                                                 && pass "network joined by hand on wlan0: page back, link kept" || fail "network joined by hand on wlan0: page back, link kept (rc=${WATCH_RC:-}, poll ${ENDED})"
+# The watcher looks while that join is under way: the router is a station already and
+# NetworkManager says "activating". That is no phone that needs ten minutes.
+start_portal; watch_run 400 <<EOF
+5 ${HANDJOIN}; echo "50 (configuring)" >devstate
+7 rm -f devstate; echo "default via 10.0.0.1 dev wlan0 proto dhcp metric 600" >route4
+EOF
+[ "${WATCH_RC}" -eq 0 ] && [ "${ENDED}" -lt 30 ] && [ ! -e "$(state_file portal-active)" ] && [ -s "${NMSTATE}/active" ] && ! called "device disconnect" \
+                                                 && pass "looked at in the middle of a join by hand: page back after a minute" || fail "looked at in the middle of a join by hand: page back after a minute (rc=${WATCH_RC:-}, poll ${ENDED})"
+# NetworkManager cannot say what the radio does: assume the hotspot and a phone.
+start_portal; watch_run 100 STUB_DEV_READ_RC=1 <<EOF
+5 ${PHONE} >stations; ${LTE} >route4
+EOF
+hotspot_up                                       && pass "unknown radio state counts as hotspot in use" || fail "unknown radio state counts as hotspot in use"
+
+# Nothing ever connects: the hotspot is as it was.
+start_portal; watch_run 250 <<<'0 :'
+hotspot_up                                       && pass "nothing ever connects: hotspot stays" || fail "nothing ever connects: hotspot stays"
+# A factory reset asked for the setup in spite of an uplink: only the setup ends it.
+start_portal; : >"$(state_file force-portal)"; watch_run 100 <<<"1 ${LTE} >route4"
+setup_untouched && [ "${WATCH_RC}" -eq 0 ] && [ -e "$(state_file force-portal)" ] && pass "forced setup is not ended by an uplink" || fail "forced setup is not ended by an uplink"
+# Setup ended another way (join, teardown, stop): the watcher leaves without a trace.
+start_portal; watch_run 100 <<EOF
+3 rm -f "$(state_file portal-active)"; ${LTE} >route4
+EOF
+[ "${WATCH_RC}" -eq 0 ] && [ "${ENDED}" -eq 3 ] && ! grep -qE '^systemctl .*(start|stop)|connection (down|delete)' "${CALL_LOG}" \
+                                                 && pass "watcher leaves when the setup has ended" || fail "watcher leaves when the setup has ended (rc=${WATCH_RC}, poll ${ENDED})"
+
+# Restart in the middle: shutdown keeps the marker; the next boot decides anew.
+start_portal
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_SYSTEM_STATE=stopping bash "${PROVISION}" service-stop >/dev/null 2>&1
+boot_units; : >"${NMSTATE}/active"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=0 bash "${PROVISION}" start >/dev/null 2>&1
+watch_run 400 <<<"20 ${LTE} >route4"
+page_back                                        && pass "restart without an uplink: hotspot again, page back once online" || fail "restart without an uplink: hotspot again, page back once online"
+
+# CeraUI is stopped before the hotspot goes down for a join, so that it cannot restore a
+# hotspot of its own over it, and is back afterwards.
+start_portal; : >"${CALL_LOG}"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" bash "${PROVISION}" connect ceralive-wifi >/dev/null 2>&1
+stopped="$(grep -n '^systemctl stop ceralive.service' "${CALL_LOG}" | head -1 | cut -d: -f1)"
+dropped="$(grep -n 'connection down' "${CALL_LOG}" | head -1 | cut -d: -f1)"
+[ -n "${stopped}" ] && [ -n "${dropped}" ] && [ "${stopped}" -lt "${dropped}" ] && [ -e "${UNITS}/ceralive.service" ] \
+                                                 && pass "join: CeraUI stops before the hotspot does and comes back" || fail "join: CeraUI stops before the hotspot does and comes back (stop ${stopped:-none}, down ${dropped:-none})"
+
+# A failed join re-arms hotspot, CeraUI behind it and watcher.
+start_portal; : >"${CALL_LOG}"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_USER_UP_RC=4 STUB_CON_SSID=HomeNet \
+    bash "${PROVISION}" connect ceralive-wifi >/dev/null 2>&1
+[ -e "${UNITS}/ceralive.service" ] && called "systemctl --no-block start ceralive-provision-watch.service" \
+                                                 && pass "failed join: CeraUI and watcher are back with the hotspot" || fail "failed join: CeraUI and watcher are back with the hotspot"
 
 echo
 if [ "${FAILED}" -eq 0 ]; then
