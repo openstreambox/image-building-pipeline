@@ -154,6 +154,11 @@ RemainAfterExit=yes
 UNIT
     # fstab starts fsck as a sibling of the mount. It must not repair-write a
     # refused card while the mount itself is still waiting for partition growth.
+    # The default preen gives up on damage it is not sure about ("RUN fsck
+    # MANUALLY"). Both slots share /data, so the box would then come up without
+    # its app on every start. Repair instead, as slot-sync does for its target.
+    # systemd takes this answer only from the kernel command line, and a flashed
+    # card keeps its boot script: give this one process its own.
     local data_fsck
     data_fsck=$(systemd-escape --path --template=systemd-fsck@.service "/dev/disk/by-partlabel/${data_partlabel}")
     mkdir -p "/etc/systemd/system/${data_fsck}.d"
@@ -161,6 +166,9 @@ UNIT
 [Unit]
 Requires=ceralive-grow-data.service
 After=ceralive-grow-data.service
+
+[Service]
+Environment=SYSTEMD_PROC_CMDLINE=fsck.repair=yes
 UNIT
     # Gate update owners without adding a hard SSH/rescue dependency.
     # SSH still requires enablement and a successful persistent-identity guard.

@@ -8,6 +8,9 @@ debajo del tamaño medido de las tarjetas de 16 GB genuinas.
 Antes de modificar las particiones, se rechaza una tarjeta demasiado pequeña
 o de solo lectura. Si falla ese paso, no se monta ni se amplía `/data`, no se ejecuta su comprobación con reparación automática
 y no se migra la configuración. El arranque continúa con el diagnóstico independiente.
+Si termina bien, la comprobación repara lo que encuentra en `/data` en lugar de
+esperar a una persona, porque las dos ranuras comparten esa partición; solo un
+sistema de archivos irreparable queda sin montar.
 
 La migración también requiere que termine con éxito la ampliación del sistema
 de archivos antes de crear datos o habilitar los montajes de escritura de la
@@ -36,7 +39,7 @@ La aplicación de configuración puede consultar por HTTP, puerto 80,
 `/attention/status.json` (`highest.id` igual a `data-readiness`, gravedad
 `fatal`). GET/HEAD `/` y `/attention/` muestran la página. No se necesitan
 credenciales, TLS ni `/data`. Se conserva la red existente; no se crea un
-punto de acceso de recuperación. No hay reparación ni reinicio automático,
+punto de acceso de recuperación. Con el error en pantalla no hay reparación ni reinicio automático,
 confirmación de ranuras ni restablecimiento de intentos A/B.
 
 Los diagnósticos solo escriben en `/run`. No es una prueba completa de capacidad:

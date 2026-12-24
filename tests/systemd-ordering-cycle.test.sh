@@ -520,6 +520,9 @@ done
 # Requires alone can still start repair in parallel; prove the ordering too.
 data_fsck=$(systemd-escape --path --template=systemd-fsck@.service /dev/disk/by-partlabel/data)
 probe_orders_after "$data_fsck" ceralive-grow-data.service || fail 'fsck can start before growth finishes'
+# A preen that gives up leaves /data unmounted on every later start of both slots.
+grep -Fxq 'Environment=SYSTEMD_PROC_CMDLINE=fsck.repair=yes' "${ETC}/${data_fsck}.d/data-growth.conf" \
+  || fail 'the /data check stops at damage it could repair'
 for consumer in ceralive ceralive-healthcheck rauc rauc-hawkbit-updater; do
   probe_orders_after "${consumer}.service" ceralive-data-ready.service \
     || fail "${consumer} can precede data readiness"

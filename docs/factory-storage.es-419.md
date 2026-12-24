@@ -12,6 +12,8 @@ El flujo de publicación de imágenes firmadas incluye las dos placas RK3588, no
 
 Solo la imagen de fábrica incluye `grow.dat` en la partición FAT. El servicio verifica el disco y sus particiones antes de ampliar la última. Comprueba el tamaño que reconoce el kernel antes de reparar o montar la partición. La migración verifica ext4 y sincroniza los datos antes de borrar el marcador. Las actualizaciones OTA no agregan el marcador ni cambian el tamaño de las particiones existentes.
 
+En cada arranque se revisa la partición de datos antes de montarla. Los daños que la revisión normal deja en manos de una persona se reparan (`fsck.repair=yes`): las dos particiones raíz comparten `/data` y ninguna podría iniciar la aplicación sin ella. Los archivos que pierden su entrada de directorio quedan en `/data/lost+found`. Si el sistema de archivos no se puede reparar, no se monta y la caja muestra el error de almacenamiento.
+
 Sin `grow.dat`, la partición de datos debe medir al menos 2 GiB. Si es más pequeña, el sistema no la monta automáticamente ni confirma el arranque. Se verifica el tamaño total, no el espacio libre. No crees el marcador a mano. Si acabas de flashear la imagen, verifícala y vuelve a flashearla. Si ya usabas la instalación, respalda tus datos antes de intentar recuperarla.
 
 Si se interrumpe el proceso, revisa `ceralive-grow-data.service`, `systemd-growfs@data.service` y `ceralive-migrate-data.service` desde una consola local. Si el disco sigue íntegro y conserva el marcador, el proceso se repite al arrancar. No fuerces la confirmación. Si la tabla GPT se dañó, rescata los archivos antes de volver a flashear.
