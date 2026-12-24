@@ -610,21 +610,22 @@ NM_MM_DROPIN_SRC="mkosi/runtime/ceralive-nm-after-modemmanager.dropin.conf"
   [ "$(awk -F= '$1=="libqrtr-glib0"{print $2}' "$pins")" = "1.4.0-1~ceralive.3" ]
 }
 
-@test "modem closure: arm64 ModemManager is the downstream +osb4 rebuild, nothing else is overridden" {
+@test "modem closure: arm64 ModemManager is the downstream +osb5 rebuild, nothing else is overridden" {
   local pins="$PIPELINE_DIR/manifests/first-party-deb-versions.txt"
   # 1.24.2-2~ceralive.3 plus the fm350gl +CGCONTRDP fix, the two-digit AcT +CREG/+CGREG/+CEREG
   # parser fix, the fm350gl radio cycles (after CME 5847, and after the attach context is written
-  # while detached) and no +COPS=0 in automatic mode, built from the same source package.
+  # while detached), no +COPS=0 in automatic mode and the fm350gl disconnect after a lost PDP
+  # context, built from the same source package.
   # It is not on apt.ceralive.tv, so a build must supply it through --first-party-local-debs.
-  [ "$(awk -F= '$1=="modemmanager[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb4" ]
-  [ "$(awk -F= '$1=="libmm-glib0[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb4" ]
+  [ "$(awk -F= '$1=="modemmanager[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb5" ]
+  [ "$(awk -F= '$1=="libmm-glib0[arm64]"{print $2}' "$pins")" = "1.24.2-2~ceralive.3+osb5" ]
   # The other downstream pins are the arm64 srtla sender and the arm64 engine (own tests below).
   [ "$(grep -c 'osb[1-9]' "$pins")" -eq 4 ]
   # Each downstream pin has exactly one reviewed sha256 row; the only other row is CeraUI's (below).
   local shas="$PIPELINE_DIR/manifests/first-party-local-sha256.txt" row
   [ "$(awk '$1 !~ /^#/ && NF' "$shas" | wc -l)" -eq 5 ]
   for row in modemmanager libmm-glib0; do
-    [ "$(awk -v f="${row}_1.24.2-2~ceralive.3+osb4_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
+    [ "$(awk -v f="${row}_1.24.2-2~ceralive.3+osb5_arm64.deb" '$1 !~ /^#/ && $2 == f && $1 ~ /^[0-9a-f]{64}$/' "$shas" | wc -l)" -eq 1 ]
   done
   local pkg
   for pkg in $MODEM_CLOSURE_PKGS; do

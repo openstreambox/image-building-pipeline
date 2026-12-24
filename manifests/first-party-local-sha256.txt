@@ -6,8 +6,8 @@
 # sha256  filename (package_version_arch.deb). For a +osbN or .osbN pin this is the version in
 # first-party-deb-versions.txt. ceralive-device stays at CeraLive's release there; its row names
 # the CeraUI build the image carries.
-54baf41969b7e3e1de7d06e8aba9698b4d73ec1df64dc94077728b2aee24aade  modemmanager_1.24.2-2~ceralive.3+osb4_arm64.deb
-5ab28750df25c1995e0f43661cf68f8021c60ca49c0f0d9aff5047f403747f27  libmm-glib0_1.24.2-2~ceralive.3+osb4_arm64.deb
+549028a490725ad0fbf434040a5a67210be22b9b5e8dbca1aba476f01ae251f6  modemmanager_1.24.2-2~ceralive.3+osb5_arm64.deb
+61ac66100fdce6d53ae3e647a327e9890e32696df05646b324ec0f1337e18626  libmm-glib0_1.24.2-2~ceralive.3+osb5_arm64.deb
 500694e11cb154bb49f6800a92c4bd1998c37a66ba14d086d693956f88e6431f  srtla_4.3.0+git20261218.e4fa335.osb5_arm64.deb
 781f26bfe6cf502717b2669d06b6605300d8c18e301a75dd8b1d0336663096bd  cerastream_2026.12.0+osb6_arm64.deb
 eac8a39bb29f648004bf34d7e3fef7de09b9ebaa0c83544f60ec105a5d3ea1b3  ceralive-device_2026.12.1-20261222T174252.9a22a0f4_arm64.deb

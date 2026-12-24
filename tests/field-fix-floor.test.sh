@@ -30,9 +30,10 @@ FLOORS=(
   # +osb3: the FM350-GL no longer stays registered without data after
   # +CME ERROR: 5847 on the attach context. +osb4: a corrected APN reaches a
   # module that a wrong one left detached, and no +COPS=0 holds its AT port for
-  # 120 s in automatic mode.
-  "modemmanager[arm64]|1.24.2-2~ceralive.3+osb4|FM350 stays detached after its APN is corrected"
-  "libmm-glib0[arm64]|1.24.2-2~ceralive.3+osb4|libmm-glib0 must match the patched ModemManager"
+  # 120 s in automatic mode. +osb5: a disconnect succeeds when the module has
+  # already dropped its PDP context, so the next dial is not blocked.
+  "modemmanager[arm64]|1.24.2-2~ceralive.3+osb5|FM350 cannot redial after it lost its PDP context"
+  "libmm-glib0[arm64]|1.24.2-2~ceralive.3+osb5|libmm-glib0 must match the patched ModemManager"
   # 4.2.0+osb2: a stop or reload during uplink setup killed the sender by signal,
   # and a reload that added a link stalled every link on DNS. The rebuild on
   # 4.3.0 keeps both and judges a path that dies under a live link by its ACKs.

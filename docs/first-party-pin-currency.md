@@ -964,9 +964,42 @@ sequences already sent on the delivering socket, and its first ACK came 290 to
 sender process and ended with 38,622 packets received, 10 losses (all
 retransmitted in time) and no late drops at the receiver.
 
-## Downstream ModemManager rebuild +osb4 — 2026-12-19
+## Downstream ModemManager rebuild +osb5 — 2026-12-24
 
 On arm64 the image now selects `modemmanager` and `libmm-glib0`
+`1.24.2-2~ceralive.3+osb5`: the `+osb4` rebuild below plus one quilt patch for
+the FM350-GL. amd64 keeps the released build.
+
+- **0008, a disconnect succeeds when the PDP context is already gone.** After a
+  network mode change the module can drop its active PDP context by itself.
+  Deactivating it then answers `+CME ERROR: 54015` or `PDP context not found`, the
+  disconnect failed, and the bearer could not be dialled again. The plugin now
+  takes exactly these two answers as a successful disconnect.
+- The same patch parses a numeric CME code with a range check. A code too large
+  for an unsigned integer stays text and cannot wrap to another error.
+
+- **Source:** openstreambox/modem-stack at
+  `fa57661062d916118def5eeb66f63da404d5f0a6`, two commits on `+osb4`'s
+  `c9b89d21db6d2d5203078ca1aeb84698a2600069`. In `packaging/ModemManager/debian` it
+  adds only `0008-fm350gl-disconnect-missing-pdp-context.patch` and its
+  `patches/series` line. Built the same way as `+osb4`, with
+  `EXACT_SUFFIX='~ceralive.3+osb5'`.
+- **Content against `+osb4`:** same file lists in both packages. In loaded sections
+  only `ModemManager` (the AT error parser) and `libmm-plugin-fm350gl.so` differ;
+  `libmm-glib.so` is byte-identical. Besides that, only debug links, changelogs
+  and versions differ.
+- **Ordering:** `~ceralive.3+osb4` < `~ceralive.3+osb5` < `~ceralive.4`.
+- **Not on apt.ceralive.tv:** supplied with `--first-party-local-debs` under
+  the same rules as `+osb4`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `modemmanager_1.24.2-2~ceralive.3+osb5_arm64.deb` | `549028a490725ad0fbf434040a5a67210be22b9b5e8dbca1aba476f01ae251f6` |
+| `libmm-glib0_1.24.2-2~ceralive.3+osb5_arm64.deb` | `61ac66100fdce6d53ae3e647a327e9890e32696df05646b324ec0f1337e18626` |
+
+## Downstream ModemManager rebuild +osb4 — 2026-12-19
+
+Until the `+osb5` receipt above, arm64 selected `modemmanager` and `libmm-glib0`
 `1.24.2-2~ceralive.3+osb4`: the `+osb3` rebuild below plus two quilt patches for
 the FM350-GL. amd64 keeps the released build.
 
