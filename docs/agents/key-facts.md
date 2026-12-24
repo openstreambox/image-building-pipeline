@@ -4620,6 +4620,19 @@ covers a radio in hotspot mode, where the kernel does not apply the setting. A
 connection profile with its own `802-11-wireless.powersave` still wins. Check on a
 board with `iw dev <if> get power_save`. Offline guard: `tests/wifi-powersave.bats`.
 
+**The DHCP server of the hotspot and of a shared-LAN port is authoritative** [EXISTS]
+
+`configure_networking()` writes `dhcp-authoritative` to
+`/etc/NetworkManager/dnsmasq-shared.d/ceralive-dhcp.conf`. NetworkManager's own
+dnsmasq gives out one-hour leases in wall-clock time, and a board without a clock
+battery starts at the saved clock floor and jumps forward once it is online. After
+an hour or more switched off, a lease given out before the jump is expired at once.
+Without the option the renewal half an hour later is refused ("lease not found")
+and the client drops its address: 6.4 s without data for a busybox client (measured
+with dnsmasq 2.92). With it the server confirms the address. The setup portal keeps
+its own `ceralive-portal.conf` in the same folder and removes only that file.
+Offline guard: `tests/shared-dhcp-authoritative.bats`.
+
 **CeraUI's `revision`/`version`/`build-id` stamps follow the booted slot** [EXISTS]
 
 CeraUI reads `revision` (its commit) and `version` (its CalVer) from

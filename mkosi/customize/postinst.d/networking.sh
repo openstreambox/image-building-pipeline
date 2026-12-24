@@ -159,6 +159,18 @@ match-device=type:wifi
 wifi.powersave=2
 EOF
 
+  # NetworkManager runs its own dnsmasq as the DHCP server of the hotspot and of
+  # a shared-LAN port, with one-hour leases in wall-clock time. Without a clock
+  # battery the box starts at the last saved time and jumps forward once it is
+  # online, so after a longer break every lease given out before the jump is
+  # expired at once. By default dnsmasq then refuses the renewal half an hour
+  # later, and the phone or camera drops its address in the middle of the show.
+  # As the only DHCP server on these networks it may confirm the address instead.
+  mkdir -p /etc/NetworkManager/dnsmasq-shared.d
+  cat >/etc/NetworkManager/dnsmasq-shared.d/ceralive-dhcp.conf <<'EOF'
+dhcp-authoritative
+EOF
+
   # dns=systemd-resolved above makes NetworkManager DELEGATE DNS to resolved (it
   # forwards DHCP servers over D-Bus, never writing resolv.conf itself). resolved
   # only manages /etc/resolv.conf when it IS the symlink to its stub; on a plain
