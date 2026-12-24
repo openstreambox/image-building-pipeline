@@ -102,6 +102,7 @@ case "$args" in
                                         while read -r u; do grep -q ":$u:" "$P" && echo "$u"; done <"$A"; exit 0 ;;
   *"-g GENERAL.STATE device show"*) [ -n "${STUB_DEV_READ_RC:-}" ] && exit "$STUB_DEV_READ_RC"
                                     if [ -n "${STUB_DEV_STATE:-}" ]; then echo "$STUB_DEV_STATE"
+                                    elif [ -s "${A%/*}/devstate" ]; then cat "${A%/*}/devstate"
                                     elif [ -s "$A" ]; then echo "100 (connected)"; else echo "30 (disconnected)"; fi; exit 0 ;;
   *"-f NAME,UUID,TYPE connection show"*) [ -n "${STUB_NM_READ_RC:-}" ] && exit "$STUB_NM_READ_RC"; rows nut; exit 0 ;;
   *"-f UUID,TYPE,NAME connection show"*) [ -n "${STUB_NM_READ_RC:-}" ] && exit "$STUB_NM_READ_RC"; rows utn; exit 0 ;;
@@ -1857,6 +1858,14 @@ EOF
 [ "${WATCH_RC}" -eq 0 ] && [ "${ENDED}" -lt 30 ] && [ ! -e "$(state_file portal-active)" ] && [ ! -e "${UNITS}/ceralive-portal.socket" ] \
   && [ -e "${UNITS}/ceralive-button-ingress.service" ] && [ -s "${NMSTATE}/active" ] && ! called "device disconnect" \
                                                  && pass "network joined by hand on wlan0: page back, link kept" || fail "network joined by hand on wlan0: page back, link kept (rc=${WATCH_RC:-}, poll ${ENDED})"
+# The watcher looks while that join is under way: the router is a station already and
+# NetworkManager says "activating". That is no phone that needs ten minutes.
+start_portal; watch_run 400 <<EOF
+5 ${HANDJOIN}; echo "50 (configuring)" >devstate
+7 rm -f devstate; echo "default via 10.0.0.1 dev wlan0 proto dhcp metric 600" >route4
+EOF
+[ "${WATCH_RC}" -eq 0 ] && [ "${ENDED}" -lt 30 ] && [ ! -e "$(state_file portal-active)" ] && [ -s "${NMSTATE}/active" ] && ! called "device disconnect" \
+                                                 && pass "looked at in the middle of a join by hand: page back after a minute" || fail "looked at in the middle of a join by hand: page back after a minute (rc=${WATCH_RC:-}, poll ${ENDED})"
 # NetworkManager cannot say what the radio does: assume the hotspot and a phone.
 start_portal; watch_run 100 STUB_DEV_READ_RC=1 <<EOF
 5 ${PHONE} >stations; ${LTE} >route4

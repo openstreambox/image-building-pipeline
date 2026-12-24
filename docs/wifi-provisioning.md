@@ -120,7 +120,8 @@ a station list that `iw dev wlan0 station dump` cannot read. The watcher takes t
 port-80 lock and the join lock and looks at everything again before it ends the setup, so a
 form that has been saved by then wins. Saving holds the join lock; the connect worker
 takes the port-80 lock after it. If somebody joined a network on `wlan0` by hand, for
-example over SSH, the hotspot is gone already: the setup ends the same way and that link stays.
+example over SSH, the hotspot is gone already: the setup ends a minute later, without the
+ten minutes, and that link stays.
 
 What it does not do: a setup forced with `force-portal` starts in spite of an uplink
 and is not ended by one. A phone that stays on the hotspot keeps the normal page away.

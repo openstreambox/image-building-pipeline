@@ -1121,6 +1121,12 @@ setup_in_use() {
 
 hotspot_gone() { local rc=0; ap_mode_active_on_iface || rc=$?; [ "${rc}" -eq 1 ]; }
 
+# The AP never has a default route, so one on this radio is a network joined by hand.
+joined_by_hand() {
+  { "${IP_BIN}" -4 route show default; "${IP_BIN}" -6 route show default; } 2>/dev/null \
+    | grep -qE "^default.* dev ${AP_IFACE}( |\$)" && hotspot_gone
+}
+
 # Returns when the setup has ended, by this function or another way. Time is counted in
 # polls: the clock is stepped by NTP just when the box gets online.
 watch_uplink() {
@@ -1131,7 +1137,14 @@ watch_uplink() {
       return 0
     fi
     if uplink_present; then online=$(( online + WATCH_POLL )); else online=0; fi
-    if setup_in_use; then idle=0 need="${WATCH_GRACE}"; else idle=$(( idle + WATCH_POLL )); fi
+    if setup_in_use; then
+      idle=0 need="${WATCH_GRACE}"
+    else
+      idle=$(( idle + WATCH_POLL ))
+      # While that network was being joined its router looked like a phone. Nobody can come
+      # back to a hotspot that is gone, so there is nothing to keep the ten minutes for.
+      if joined_by_hand; then need="${WATCH_QUIET}"; fi
+    fi
     if [ "${online}" -gt "${WATCH_QUIET}" ] && [ "${idle}" -gt "${need}" ]; then
       # Same lock order as the connect worker. A save, a join or another exit may have
       # got in while waiting for the locks, so look once more under them.
