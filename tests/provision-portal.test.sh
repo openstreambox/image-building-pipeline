@@ -361,6 +361,31 @@ called "systemctl start ceralive.service"        && pass "(d) CeraUI restarted o
 [ ! -e "${DNSDIR}/ceralive-portal.conf" ]        && pass "DNS capture removed"           || fail "DNS capture removed"
 
 # ===========================================================================
+echo "== Scenario D2: a hidden network typed in by name is saved as hidden =="
+# The first `connection up` asks for any name. NM's autoconnect looks for a hidden one only
+# when the profile says so.
+USER_UUID=0000aaaa-0000-4000-8000-0000000000d4
+join_with() { # <ssid as nmcli prints it>
+  reset_state; seed_setup_ap
+  printf 'portal-active' >"$(state_file portal-active)"
+  [ -n "${SCANNED-HomeNet}" ] && printf 'Cafe: Wifi\nHomeNet\n' >"$(state_file scan.txt)"
+  printf 'ceralive-wifi:%s:802-11-wireless\n' "${USER_UUID}" >>"${NMSTATE}/profiles"
+  printf '%s 802-11-wireless.ssid %s\n' "${USER_UUID}" "$1" >>"${NMSTATE}/details"
+  printf 'ssid=%s\ncon=ceralive-wifi\nuuid=%s\n' "$1" "${USER_UUID}" >"$(state_file pending-join)"
+  env STUB_USER_UP_RC=0 STUB_CONNECTIVITY=full STUB_CON_SSID="$1" \
+      bash "${PROVISION}" connect ceralive-wifi "${USER_UUID}" >/dev/null 2>&1 || fail "the join itself failed ($1)"
+}
+MODIFY="nmcli connection modify uuid ${USER_UUID}"
+join_with BackStage
+grep -qxF -- "${MODIFY} wifi.hidden yes" "${CALL_LOG}" && pass "a name the scan did not list is saved as hidden" || fail "a name the scan did not list is saved as hidden"
+join_with HomeNet
+! called "${MODIFY}"                             && pass "a listed network stays as saved" || fail "a listed network stays as saved"
+join_with 'Cafe\: Wifi'
+! called "${MODIFY}"                             && pass "a listed name with a colon is recognised" || fail "a listed name with a colon is recognised"
+SCANNED='' join_with BackStage
+! called "${MODIFY}"                             && pass "without a scan nothing is guessed" || fail "without a scan nothing is guessed"
+
+# ===========================================================================
 echo "== Scenario E: connect FAILURE (wrong passphrase) -> back to AP mode =="
 reset_state
 printf 'portal-active' >"$(state_file portal-active)"

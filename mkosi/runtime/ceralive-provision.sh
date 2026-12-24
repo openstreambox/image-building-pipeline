@@ -947,6 +947,17 @@ bounded_connect() { # connection id args: <name> or uuid <uuid>
   fi
 }
 
+# Autoconnect looks for a hidden name only when the profile says that it is hidden. Without
+# that NM knows it only by access points it has seen, and forgets those with every update
+# (/var/lib/NetworkManager lies on the system slot). The join itself asks for any name.
+mark_hidden_network() {
+  local uuid="$1" ssid
+  ssid="$(con_ssid uuid "${uuid}" | sed 's/\\:/:/g')"   # as cache_scan writes it
+  if [ -z "${ssid}" ] || [ ! -s "${SCAN_CACHE}" ] || grep -qxF -- "${ssid}" "${SCAN_CACHE}"; then return 0; fi
+  "${NMCLI}" connection modify uuid "${uuid}" wifi.hidden yes >/dev/null 2>&1 \
+    || log "could not save ${uuid} as a hidden network; NetworkManager may not rejoin it by itself"
+}
+
 # For a worker started with its attempt's UUID: take the join lock and return holding
 # it while ${PENDING_JOIN} still names $1. Otherwise a newer save has replaced this
 # attempt (or the lock cannot be taken): exit quietly, touching nothing - the newer
@@ -997,6 +1008,7 @@ connect_target() {
     [ "${own}" = 1 ] && hold_if_current "${uuid}"
     log "joined target network (${con}) — finalising provisioning teardown"
     rm -f "${ERROR_MARKER}"
+    [ -n "${uuid}" ] && mark_hidden_network "${uuid}"
     [ -n "${uuid}" ] && retire_pending_join "${uuid}"
     join_unlock
     teardown_ap 1     # KEEP_LINK: wlan0 is carrying the new client connection

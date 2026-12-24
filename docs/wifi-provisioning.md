@@ -153,9 +153,19 @@ request:
      does **not** `device disconnect`, which would block the client activation),
    - joins with a bounded `timeout <hard> nmcli --wait <soft> connection up <con>` and
      verifies connectivity,
-   - **success** → run the four-condition teardown keeping the new client link,
+   - **success** → save a hidden network as hidden (see below), then run the
+     four-condition teardown keeping the new client link,
    - **failure / timeout** → delete the bad profile, write `last-error`, and re-arm the
      AP (`bring_up_ap`) so the operator reconnects and retries.
+
+### Hidden network
+
+`connection up` asks the air for any name, but NetworkManager's autoconnect asks only for
+the names of profiles marked hidden. Otherwise it recognises a hidden network by access
+points it has seen before, and it forgets those with every system update. So after a
+verified join the worker sets `wifi.hidden yes` when `scan.txt` does not list the name.
+Without a scan nothing is guessed. If saving fails, that is logged and the join stands. A
+name that is only missing from the list costs one extra probe request per scan.
 
 ### Unverified join
 
