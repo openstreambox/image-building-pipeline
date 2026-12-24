@@ -75,7 +75,7 @@ assert_unreadable_to_runner() {
 # Parity — one definition of every state verb, in the core
 # ---------------------------------------------------------------------------
 CORE_VERBS=(
-  slot_partlabel is_valid_slot left_of set_left in_order
+  slot_partlabel is_valid_slot left_of set_left in_order move_to_front
   cmd_init cmd_get_order cmd_get_left cmd_get_primary cmd_set_primary
   cmd_get_state cmd_set_state cmd_mark_good cmd_boot_select cmd_dump
   boot_state_main
@@ -234,6 +234,54 @@ for backend in rk x86; do
     || fail "${backend}: a re-marked slot is not good again"
 done
 ok "counters: 3->2->1->0 exhausts the budget and mark-good restores it from zero"
+
+# ---------------------------------------------------------------------------
+# BOOT_ORDER after a fallback
+# ---------------------------------------------------------------------------
+reset_backends
+for backend in rk x86; do
+  # The last resort boots the HEAD of the order. After an automatic fallback the
+  # head is the slot that failed, so confirming the older slot must take the lead
+  # back: otherwise three interrupted starts of the good slot hand every later
+  # boot to the failed one, and nothing on the device writes the state again.
+  "${backend}" init >/dev/null
+  "${backend}" set-primary B
+  for attempt in 1 2 3; do
+    [[ "$("${backend}" boot-select)" == "B rootfs_b" ]] \
+      || fail "${backend}: trial start ${attempt} did not pick B"
+  done
+  [[ "$("${backend}" boot-select)" == "A rootfs_a" ]] \
+    || fail "${backend}: three unconfirmed starts of B did not fall back to A"
+  "${backend}" mark-good A
+  [[ "$("${backend}" get-order)" == "A B" ]] \
+    || fail "${backend}: the confirmed slot does not lead an order whose head is exhausted"
+  [[ "$("${backend}" get-primary)" == "A" && "$("${backend}" get-state B)" == "bad" ]] \
+    || fail "${backend}: reordering changed the primary or revived the failed slot"
+  for attempt in 1 2 3; do
+    [[ "$("${backend}" boot-select)" == "A rootfs_a" ]] \
+      || fail "${backend}: interrupted start ${attempt} did not pick A"
+  done
+  [[ "$("${backend}" boot-select)" == "A rootfs_a" ]] \
+    || fail "${backend}: with every attempt spent the failed slot B was started, not the confirmed A"
+done
+ok "order: a confirmed slot leads once the slot in front has no attempts left"
+
+reset_backends
+for backend in rk x86; do
+  # A head that still has attempts keeps its place. This is an armed update: a
+  # late confirmation of the running slot must not undo it.
+  "${backend}" init >/dev/null
+  "${backend}" mark-good B
+  [[ "$("${backend}" get-order)" == "A B" ]] \
+    || fail "${backend}: confirming the other slot changed an order whose head has attempts"
+  "${backend}" set-primary B
+  "${backend}" boot-select >/dev/null
+  "${backend}" boot-select >/dev/null
+  "${backend}" mark-good A
+  [[ "$("${backend}" get-order)" == "B A" && "$("${backend}" get-primary)" == "B" ]] \
+    || fail "${backend}: confirming A took the lead from B with an attempt left"
+done
+ok "order: confirming a slot never passes a head that still has attempts"
 
 # An out-of-budget counter is stale/corrupt state. The RK backend's CRC-guarded
 # reader must refuse it rather than honouring it or fabricating defaults.

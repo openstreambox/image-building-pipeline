@@ -70,6 +70,14 @@ in_order() {
   return 1
 }
 
+# move_to_front <slot> — make the slot the head of BOOT_ORDER, the rest follows in
+# its old sequence. The head is also what boots once every attempt is spent.
+move_to_front() {
+  local rest="" s
+  for s in ${BOOT_ORDER}; do [[ "${s}" == "$1" ]] || rest+="${s} "; done
+  BOOT_ORDER="$(printf '%s %s' "$1" "${rest}" | tr -s ' ')"; BOOT_ORDER="${BOOT_ORDER% }"
+}
+
 # ---------------------------------------------------------------------------
 # Subcommands. Identical surface on both platforms — that symmetry is the point.
 # ---------------------------------------------------------------------------
@@ -117,9 +125,7 @@ cmd_get_primary() {
 cmd_set_primary() {
   local slot="${1:?set-primary needs a slot}"; is_valid_slot "${slot}" || die "invalid slot '${slot}'"
   load_state
-  local rest="" s
-  for s in ${BOOT_ORDER}; do [[ "${s}" == "${slot}" ]] || rest+="${s} "; done
-  BOOT_ORDER="$(printf '%s %s' "${slot}" "${rest}" | tr -s ' ')"; BOOT_ORDER="${BOOT_ORDER% }"
+  move_to_front "${slot}"
   set_left "${slot}" "${BOOT_ATTEMPTS}"
   store_state
 }
@@ -136,7 +142,9 @@ cmd_get_state() {
   fi
 }
 
-# set-state <slot> good|bad — good: reset attempts (slot proved itself this boot).
+# set-state <slot> good|bad — good: reset attempts (slot proved itself this boot),
+# and lead BOOT_ORDER if the slot in front has no attempts left. After a fallback
+# that is the slot that failed; left in front, it is what the last resort boots.
 # bad: zero attempts AND remove from BOOT_ORDER so the selector skips it.
 cmd_set_state() {
   local slot="${1:?set-state needs a slot}" state="${2:?set-state needs good|bad}"
@@ -146,6 +154,9 @@ cmd_set_state() {
     good)
       set_left "${slot}" "${BOOT_ATTEMPTS}"
       in_order "${slot}" || BOOT_ORDER="$(printf '%s %s' "${BOOT_ORDER}" "${slot}" | tr -s ' ')"
+      local head; read -r head _ <<<"${BOOT_ORDER}"
+      # A head that still has attempts (an armed update) keeps its place.
+      if (( "$(left_of "${head}")" == 0 )); then move_to_front "${slot}"; fi
       ;;
     bad)
       set_left "${slot}" 0
