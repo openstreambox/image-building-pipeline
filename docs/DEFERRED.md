@@ -291,9 +291,9 @@ firewall** (`mkosi/runtime/ingest-firewall/ingest-firewall.nft` +
 **WAN/modem/WWAN/ppp** uplink interface classes
 (`usb*`/`enx*`/`ww*`/`ppp*`; loopback and LAN/hotspot ifaces are untouched). So a publisher out on the public internet (a modem's public/CGNAT
 address) can NEVER reach the anonymous ingest, while a phone/OBS on the LAN or the
-device hotspot still can. Verified on nftables v1.1.6 by a veth/netns packet test:
-`:1935`/`:4001` ingress on a modem-class iface (`usb9`) is DROPPED (drop counters
-fire); the same ports on a LAN-class iface (`eth9`) connect/deliver bytes.
+device hotspot still can. The same table keeps strangers on a modem link away from
+the page (`:80`/`:443`) and SSH. `tests/ingest-firewall.bats` proves both with real
+packets for every link name and kind of sender.
 
 **RESIDUAL THREAT (still deferred):** the accepted surface is **unauthenticated LAN
 ingest** — anything reachable on the LAN, the device hotspot, or a bonded
@@ -372,10 +372,11 @@ modem/WAN NIC. The checklist to close this gap:
    `usb*`/`enx*`/`ww*`/`ppp*` interface holding a routable address), confirm the
    ingress firewall (`ceralive-ingest-firewall.service`) is active
    (`systemctl is-active` = `active`; `nft list table inet ceralive_ingest_fw`
-   shows the two drop rules) and that a publisher reaching the device's **modem/WAN
-   address** on `:1935` / `:4001` is REFUSED while the **LAN/hotspot address**
-   still accepts (the host-side veth/netns packet proof only exercises the rule
-   logic, not a real modem NIC). Capture the `nft` drop-counter deltas.
+   shows the drop rules) and that a publisher reaching the device's **modem/WAN
+   address** on `:1935` / `:4001` is REFUSED, like a browser on `:80` / `:443` and
+   ssh, while the **LAN/hotspot address** still accepts (the host-side veth/netns
+   packet proof only exercises the rule logic, not a real modem NIC). Capture the
+   `nft` drop-counter deltas.
 4. **All three** confirmations must be captured with evidence (screen recording or
    `test-results/` capture showing the LiveView active-encode state, plus the
    `journalctl` output for the corresponding gateway unit and the `nft list

@@ -3088,6 +3088,21 @@ fragment with the parent declared ahead of the `inet` child, `=m` rejected,
 `CONFIG_NFT_COUNTER` forbidden, and the real fragment driven against a
 reproduction of the board's own `# CONFIG_NF_TABLES is not set` answer.
 
+**The page and SSH are closed towards modem links; where the link's name says
+nothing, the sender's address decides** [EXISTS]
+
+A mobile plan can give the modem a public address (a public IPv4 option, global
+IPv6), and the page has no owner until its first visitor sets a password.
+`ingest-firewall.nft` drops `:22`/`:80`/`:443` on `ww*`/`ppp*`. By name, `usb*`,
+`enx*` and any `eth*` but the on-board `eth0` can be a modem as well as a phone on
+its cable or a network adapter; a second modem with the same MAC address stays
+`eth1`. There only private, link-local and unique local senders pass. Others get a
+TCP reset, not silence, so a browser that tried the device's global IPv6 address
+from the same link goes on to IPv4 at once; the reset needs the built-in
+`CONFIG_NFT_REJECT` family. A ruleset that does not load leaves the device as open
+as without it: the page does not require this unit, because that would lock the
+operator out. Guard: `tests/ingest-firewall.bats`.
+
 **One A/B slot-state core, two persistence adapters** [EXISTS]
 
 RK3588 and x86 run the SAME A/B + bootcount model (`BOOT_ORDER` + per-slot
