@@ -46,7 +46,9 @@ the shared non-cancelling `ceralive-kernel-floor` job group. Strict channel JSON
 is unchanged.
 See [kernel reuse](../kernel-build-from-source.md#released-kernel-reuse-exists)
 and [release admission](../RELEASE-PROCESS.md#signed-channel-publishing-ceraui-os-agent).
-The fork source revision is `7.2.0-ceralive17+osb3`, built and pinned: `17+osb2`
+The fork source revision is `7.2.0-ceralive17+osb4`, built and pinned: `17+osb3`
+with `CONFIG_PANIC_TIMEOUT=10`, so a panic before systemd runs ends in a restart and
+the boot selector can fall back; `17+osb3` is `17+osb2`
 plus the Rock 5B+ PMIC reset mode (0063, `rockchip,reset-mode = <1>`, so the ramoops
 record survives a SoC reset); `17+osb2` is `17+osb1`
 plus the RK806 power-key long-press report (0062, a momentary `KEY_VENDOR`), and

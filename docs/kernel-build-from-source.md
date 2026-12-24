@@ -43,9 +43,28 @@ Two overlays exist, and both build from pinned source:
 
 ## 1. The variant model
 
-### Current pin — revision 17+osb3 with the Rock 5B+ PMIC reset mode
+### Current pin — revision 17+osb4 with a restart after a kernel panic
 
 `manifests/families/rk3588.yaml` pins `patches_commit`
+`c7c50ddc83b18189268bb848dcfe1ced2094d590` from
+[openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches),
+package version `7.2.0-ceralive17+osb4`. The patches are `17+osb3`'s; one config
+symbol changes, `CONFIG_PANIC_TIMEOUT` from 0 to 10. With 0 the board hangs after
+a panic until someone cuts the power, and userspace sets `kernel.panic=10` only
+once systemd runs. A slot whose root file system is damaged therefore hung in its
+first start and the boot selector never got to fall back. Now the kernel restarts
+the board 10 s after a panic, each start spends one boot attempt, and after three
+the other slot starts. `PANIC_ON_OOPS` stays off.
+
+This revision is built and pinned
+(`manifests/kernel/pins/7.2.0-ceralive17+osb4.json`, written from a cold build).
+All 987 modules, the device trees and `built-modules.txt` are byte-identical to
+`17+osb3`'s; the kernel image, its symbol map, the config file and the changelog
+differ. It has not been booted on a board.
+
+### Previous pin — revision 17+osb3 with the Rock 5B+ PMIC reset mode
+
+`manifests/families/rk3588.yaml` pinned `patches_commit`
 `c7c50ddc83b18189268bb848dcfe1ced2094d590` from
 [openstreambox/rk3588-kernel-patches](https://github.com/openstreambox/rk3588-kernel-patches),
 package version `7.2.0-ceralive17+osb3`. It is `17+osb2` with one first-party
@@ -59,11 +78,10 @@ driver and the config are `17+osb2`'s.
 
 This revision is built and pinned
 (`manifests/kernel/pins/7.2.0-ceralive17+osb3.json`, written from a cold build).
-The property was measured on one Rock 5B+ with a patched device tree; this
-package has not been booted on a board. The fork commit must be pushed before a
-fresh clone or CI can fetch it.
+It ran on one Rock 5B+: the record was still there after a reboot, a panic and a
+watchdog reset, and gone after a power cut.
 
-### Previous pin — revision 17+osb2 with the RK806 power-key long press
+### Earlier pin — revision 17+osb2 with the RK806 power-key long press
 
 `manifests/families/rk3588.yaml` pinned `patches_commit`
 `e2b50641c71188af3713acc040cbb3ad7a86e82b` from
@@ -558,7 +576,8 @@ The kernel epoch comes from the pinned kernel commit's **committer** time in
 the verified clone, before patches are applied, for image and kernel-only
 builds alike. It does not use image-repository HEAD or an ambient epoch override.
 Debian packaging timestamps, including its changelog, use that same pinned epoch.
-The fork source pin is `7.2.0-ceralive17+osb3`, built and pinned. It is `17+osb2`
+The fork source pin is `7.2.0-ceralive17+osb4`, built and pinned. It is `17+osb3`
+with `CONFIG_PANIC_TIMEOUT=10`, a restart 10 s after a panic; `17+osb3` is `17+osb2`
 with the Rock 5B+ PMIC reset mode (0063); `17+osb2` is `17+osb1`
 with the RK806 power-key long-press report (0062), and `17+osb1` is revision 16
 on the kernel-patches #35 series, with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
@@ -571,7 +590,7 @@ ramoops reservation) on top of revision 8, which added nftables reject for
 NetworkManager shared mode and the Rock 5B+ sink-first Type-C default through
 the kernel-patches PR #28 pin. Revision 10 was an unpublished candidate and is retired.
 Bluetooth drivers and firmware roots are unchanged. Revisions 1 to 16,
-`17+osb1`, `17+osb2` and `17+osb3` must never be reissued with changed bytes.
+`17+osb1`, `17+osb2`, `17+osb3` and `17+osb4` must never be reissued with changed bytes.
 
 The family fingerprint excludes DTB paths and local container image IDs, but
 includes Dockerfile bytes, base digest, sorted package/version/architecture
@@ -600,7 +619,7 @@ all-module compatibility allowlist.
 `tests/fixtures/kernel-firmware-v7.2.json` records real module metadata,
 built-in dependencies, and the pinned archive's file/link names and
 targets, not payload blobs. It is captured from the pinned cold build of
-`7.2.0-ceralive17+osb3`. The regression binds that provenance to the current
+`7.2.0-ceralive17+osb4`. The regression binds that provenance to the current
 source, patch and version pins, so every new pin needs a new capture. It also rejects
 excluded module paths and any remaining `nvidia/` consumer. It reconstructs
 the namespace, checks the image-equivalent closure and removes required
@@ -1092,7 +1111,8 @@ consume artifacts; they do not authorize publication or add a kernel workflow.
 See the [kernel release runbook](kernel-release.md) for the production source
 pin and signed APT availability requirements. Publication remains owner-gated.
 
-The fork source pin is `7.2.0-ceralive17+osb3`, built and pinned. It is `17+osb2`
+The fork source pin is `7.2.0-ceralive17+osb4`, built and pinned. It is `17+osb3`
+with `CONFIG_PANIC_TIMEOUT=10`, a restart 10 s after a panic; `17+osb3` is `17+osb2`
 with the Rock 5B+ PMIC reset mode (0063); `17+osb2` is `17+osb1`
 with the RK806 power-key long-press report (0062), and `17+osb1` is revision 16
 on the kernel-patches #35 series, with the RK3588 family's excluded discrete GPU, Intel integrated GPU, datacenter NIC
