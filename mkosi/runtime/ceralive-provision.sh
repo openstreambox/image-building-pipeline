@@ -634,6 +634,7 @@ should_start_portal() {
   local n; n="$(stored_wifi_profile_count "${PENDING_UUIDS:-}")"
   if [ "${n}" -gt 0 ]; then
     log "found ${n} stored WiFi profile(s) on /data → portal not needed (EC4: OTA-preserved profiles keep it down)"
+    mark_hidden_of_older_setup
     return 1
   fi
 
@@ -954,6 +955,24 @@ bounded_connect() { # connection id args: <name> or uuid <uuid>
     "${TIMEOUT_BIN}" "${CONNECT_HARD_TIMEOUT}" "${NMCLI}" --wait "${CONNECT_WAIT}" connection up "$@"
   else
     "${NMCLI}" --wait "${CONNECT_WAIT}" connection up "$@"
+  fi
+}
+
+# A network saved before the portal kept ${SCAN_ALL} has no hidden mark, and after an update
+# NM would not look for it. The list from that setup is still there: a name that is not in it
+# gets the mark now. Only the stored profile changes, nothing is joined or disconnected.
+mark_hidden_of_older_setup() {
+  local uuid ssid
+  if [ -e "${SCAN_ALL}" ] || [ ! -s "${SCAN_CACHE}" ]; then return 0; fi
+  uuid="$(user_con_uuids)" || return 0
+  case "${uuid}" in ''|*$'\n'*) return 0 ;; esac
+  ssid="$(con_ssid uuid "${uuid}")"
+  if [ -z "${ssid}" ] || grep -qxF -- "${ssid}" "${SCAN_CACHE}"; then return 0; fi
+  [ "$("${NMCLI}" -g 802-11-wireless.hidden connection show uuid "${uuid}" 2>/dev/null)" = yes ] && return 0
+  if "${NMCLI}" connection modify uuid "${uuid}" wifi.hidden yes >/dev/null 2>&1; then
+    log "${USER_CON_NAME} (${uuid}) was not in the scan of its setup → saved as a hidden network"
+  else
+    log "could not save ${USER_CON_NAME} (${uuid}) as a hidden network; NetworkManager may not rejoin it by itself"
   fi
 }
 

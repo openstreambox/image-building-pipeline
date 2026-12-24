@@ -437,6 +437,29 @@ reset_state; air HomeNet; setup_up; save_form HomeNet; join 4
 [ "$(flag)" = unsaved ] && save_form HomeNet; join 0
 [ "$(flag)" = visible ]                          && pass "a visible network stays visible after a wrong password" || fail "a visible network stays visible after a wrong password"
 
+# After an update: a network that an older portal saved has no mark, and only the 50 names of
+# its scan are left. The boot sets the mark from them, at once and without touching a link.
+old_setup() { # <stored name> [names of the old list]
+  reset_state
+  echo "ceralive-wifi:${USER_UUID}:802-11-wireless" >>"${NMSTATE}/profiles"
+  echo "${USER_UUID} 802-11-wireless.ssid $1" >>"${NMSTATE}/details"
+  shift; [ "$#" -eq 0 ] || printf '%s\n' "$@" >"$(state_file scan.txt)"
+}
+next_boot() { : >"${CALL_LOG}"; env STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=600 timeout 20 bash "${PROVISION}" start >/dev/null 2>&1; }
+old_setup BackStage HomeNet 'Cafe: Wifi'
+next_boot; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(flag)" = hidden ]      && pass "a hidden network of an older setup is marked at the next boot, without a wait" || fail "a hidden network of an older setup is marked at the next boot, without a wait (rc=${rc})"
+! called "nmcli connection up" && ! called "nmcli connection down" && ! called "nmcli device disconnect" \
+                                                 && pass "nothing is joined or disconnected for it" || fail "nothing is joined or disconnected for it"
+next_boot
+! called "nmcli connection modify"               && pass "it is marked once" || fail "it is marked once"
+old_setup 'Cafe: Wifi' HomeNet 'Cafe: Wifi'; next_boot
+[ "$(flag)" = visible ]                          && pass "a listed network of an older setup stays as saved" || fail "a listed network of an older setup stays as saved"
+old_setup BackStage; next_boot
+[ "$(flag)" = visible ]                          && pass "without its old list nothing is guessed" || fail "without its old list nothing is guessed"
+reset_state; seq -f 'Net-%02g' 60 >"${AIR}"; setup_up; save_form Net-60; join 0; next_boot
+[ "$(flag)" = visible ]                          && pass "a network of a newer setup is not judged by the 50 names" || fail "a network of a newer setup is not judged by the 50 names"
+
 # ===========================================================================
 echo "== Scenario E: connect FAILURE (wrong passphrase) -> back to AP mode =="
 reset_state
