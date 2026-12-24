@@ -1,0 +1,14 @@
+[Unit]
+Description=CeraLive WiFi provisioning: end the setup once the device is online and nobody uses the hotspot
+# Started by ceralive-provision whenever the setup AP comes up; there is deliberately NO
+# [Install] section. It exits by itself when the setup has ended, by it or another way.
+# After= the setup: queued during its start, and stopped before its ExecStop runs.
+RequiresMountsFor=/data
+After=ceralive-provision.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ceralive-provision watch
+# A busy lock or an incomplete teardown (setup marker kept) is tried again.
+Restart=on-failure
+RestartSec=5

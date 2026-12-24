@@ -1,0 +1,9 @@
+[Unit]
+RequiresMountsFor=/data
+After=ceralive-provision.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ceralive-provision watch
+Restart=on-failure
+RestartSec=5

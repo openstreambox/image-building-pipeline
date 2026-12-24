@@ -347,11 +347,13 @@ setup_provisioning() {
   install -m 0755 "${src}/ceralive-provision.sh" /usr/local/sbin/ceralive-provision
   install -m 0755 "${src}/ceralive-portal.sh"    /usr/local/sbin/ceralive-portal
   install -m 0644 "${src}/ceralive-provision.service"  /etc/systemd/system/ceralive-provision.service
+  install -m 0644 "${src}/ceralive-provision-watch.service" /etc/systemd/system/ceralive-provision-watch.service
   install -m 0644 "${src}/ceralive-portal.socket"      /etc/systemd/system/ceralive-portal.socket
   install -m 0644 "${src}/ceralive-portal@.service"    /etc/systemd/system/ceralive-portal@.service
   install -D -m 0644 "${src}/brand/ceralive-mark-small-dark.svg" /usr/share/ceralive/brand/ceralive-mark-small-dark.svg
-  # Only the trigger service is enabled at boot; the portal socket + template are driven
-  # imperatively by ceralive-provision (start on AP up, stop on teardown).
+  # Only the trigger service is enabled at boot; the portal socket + template and the
+  # watcher that ends the setup once the device is online are driven imperatively by
+  # ceralive-provision (start on AP up, stop on teardown).
   enable_service ceralive-provision.service
 }
 

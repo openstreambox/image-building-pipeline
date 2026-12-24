@@ -715,8 +715,8 @@ Expected first-boot sequence:
 3. `ceralive.service` starts with `PORT=18080` (`mkosi/runtime/button-ingress/50-button-ingress.conf`).
    The drop-in also denies binds on 80, 81 and 8080. If the provisioning
    portal is active, `ceralive.service` and `ceralive-button-ingress.service`
-   are stopped first so the portal can use port 80; they restart automatically
-   after provisioning completes.
+   are stopped first so the portal can use port 80. `ceralive.service` starts again
+   behind the portal, the ingress after provisioning completes.
 4. `ceralive-button-ingress.service` owns HTTP/80 and HTTPS/443 and proxies to
    `127.0.0.1:18080`. `setup_button_ingress` masks `nginx.service`. See
    [`docs/button-ingress.md`](button-ingress.md).

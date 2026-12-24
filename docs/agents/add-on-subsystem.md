@@ -672,7 +672,7 @@ never survives into a shared layer.
 `ceralive-provision.service` brings up a self-hosted WPA2 setup hotspot AND a
 captive portal so a headless, never-configured device can be handed WiFi
 credentials with no screen or keyboard. Standalone artifacts under
-`mkosi/runtime/` (`ceralive-provision.{sh,service}` plus the captive portal
+`mkosi/runtime/` (`ceralive-provision.{sh,service}`, `ceralive-provision-watch.service` plus the captive portal
 `ceralive-portal.{sh,socket,@.service}`), installed by
 `postinst-lib.sh::setup_provisioning` — NOT inlined in `mkosi.postinst.chroot`
 (drift-gate 950-line ceiling; `setup_provisioning` is in the gate's
@@ -692,8 +692,9 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   deleted, `last-error` says `not_verified` and the AP returns.
 - **EC4 — OTA-safe:** a RAUC update that preserves `/data` keeps the WiFi profiles,
   so the portal correctly does **not** start after an update.
-- **Conflict safety:** the AP only runs when there is zero connectivity, so srtla
-  bonding is impossible anyway and nothing contends for the uplink. (Until this was
+- **Conflict safety:** the AP only starts when there is zero connectivity, so srtla
+  bonding is impossible anyway and nothing contends for the uplink. An uplink that
+  appears later ends the setup. (Until this was
   retired, the SRTLA NM dispatcher was the other half of this argument; it no longer
   exists — see "SRTLA source-policy routing is RETIRED" below.)
 - **AP mode:** NetworkManager-native (`802-11-wireless.mode ap` + `ipv4.method
@@ -745,8 +746,13 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   firmware loader searches first (`updates/`, `updates/<kver>/`, `<kver>/`). Guard:
   `postinst-wiring.bats` section 24. The alternative, shipping Debian's certificate
   through `CONFIG_CFG80211_EXTRA_REGDB_KEYDIR`, would need a kernel rebuild.
-- **Captive portal (Task 14):** while the AP is up, `ceralive-provision` stops the
-  CeraUI backend (`ceralive.service`) to free port 80 and starts
+- **Late uplink:** `ceralive-provision-watch.service` runs beside the AP and ends the
+  setup (same teardown as the verb) once a default route has held for a minute and nobody
+  uses the hotspot; after a phone was there it waits ten minutes. A joined station, a join under
+  way and a forced setup are never interrupted. CeraUI runs behind the portal on 18080
+  meanwhile, because only CeraUI brings modems online (docs/wifi-provisioning.md, *Late uplink*).
+- **Captive portal (Task 14):** before the AP comes up, `ceralive-provision` stops the
+  CeraUI backend (`ceralive.service`) and the ingress to free port 80, then starts
   `ceralive-portal.socket` — a systemd socket-activated (`Accept=yes`) **bash** HTTP
   handler on `192.168.42.1:80`. It is the lightest server already in the image (no
   busybox/python3/socat/nc ship — socat/netcat were moved to the debug add-on), and is
@@ -763,8 +769,8 @@ The portal mark is vendored under `mkosi/runtime/brand/`, pinned by `brand-asset
   profile, writes a `last-error` marker the portal shows, and re-arms the AP for a
   retry — the device is never left headless-dead.
 - **Port-80 coexistence:** the portal owns `192.168.42.1:80` only during provisioning;
-  CeraUI listens on 18080 and the button ingress owns 80/443. Both are stopped for
-  the window and restarted on teardown. `nginx.service` is masked.
+  CeraUI listens on 18080 and the button ingress owns 80/443. Both stop
+  before the AP comes up; CeraUI starts again behind the portal, the ingress on teardown. `nginx.service` is masked.
 - **Teardown — MAC6 end-state (all four, sandbox-verified):** (a) AP profile deleted;
   (b) device joined the target network; (c) portal unreachable (`ceralive-portal.socket`
   stopped, port 80 freed); (d) CeraUI reachable on the new IP (`ceralive.service`

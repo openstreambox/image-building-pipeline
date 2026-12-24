@@ -259,6 +259,7 @@ tests/provision-portal.test.sh	shell	unit	invoked-by-suite	offline captive-porta
 tests/lib/provision-units.sh	helper	support	invoked-by-suite	native offline systemd lifecycle contracts for provisioning and portal units
 tests/lib/provision-observables.awk	helper	support	invoked-by-suite	normalizes native provisioning unit and target observations
 tests/fixtures/provision-units/ceralive-provision.service	fixture	support	not-executed	expected provisioning activation and shutdown contract
+tests/fixtures/provision-units/ceralive-provision-watch.service	fixture	support	not-executed	expected lifecycle of the late-uplink watcher
 tests/fixtures/provision-units/ceralive-portal.socket	fixture	support	not-executed	expected portal listener lifecycle
 tests/fixtures/provision-units/ceralive-portal@.service	fixture	support	not-executed	expected portal handler lifecycle
 tests/package-migration-coverage.sh	tool	support	invoked-by-suite	legacy-to-v2 package accounting set consumed by lib/parity-check.sh
