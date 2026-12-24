@@ -190,7 +190,7 @@ join was verified.
 | a | AP mode disabled | `nmcli connection down` + `delete ceralive-ap` |
 | b | Device joined target | `nmcli connection up <con>` activated + connectivity verified |
 | c | Portal no longer reachable | `systemctl stop ceralive-portal.socket` → port 80 freed |
-| d | CeraUI reachable on new IP | `systemctl start ceralive.service` → re-binds port 80 |
+| d | CeraUI reachable on new IP | `systemctl start ceralive.service` and `ceralive-button-ingress.service` → page on ports 80 and 443 |
 
 Two teardown entry points:
 
@@ -274,19 +274,18 @@ exactly the time the setup AP is up or about to come up:
 
 Three actors want HTTP ports in production:
 
-- **CeraUI backend** (`ceralive.service`) binds `[80, 8080, 81]`, trying 80 first.
-- **nginx TLS front** (Task 15) binds **443** and reverse-proxies to the backend on
-  `127.0.0.1:80`.
+- **CeraUI backend** (`ceralive.service`) listens on **18080**
+  (`PORT=18080` in `50-button-ingress.conf`; binds on 80/81/8080 are denied).
+- **Button ingress** (`ceralive-button-ingress.service`) owns **80** and **443**
+  and proxies to `127.0.0.1:18080`. `nginx.service` is masked.
 - **The captive portal** needs `192.168.42.1:80` for captive UX.
 
-`0.0.0.0:80` (the backend) conflicts with `192.168.42.1:80` (the portal), so provisioning
-stops the backend for the AP window and restarts it on teardown — `Restart=always` does
-**not** re-fire on an explicit `systemctl stop`, so the backend stays down until teardown.
-nginx on 443 is unaffected; while there is no uplink there is no 443 client, and its
-`127.0.0.1:80` upstream simply returns 502 until the backend restarts. After teardown the
-backend re-binds 80, nginx's upstream recovers, and the device is reachable at
-its selected mDNS hostname on the new network. The portal shows the hostname
-when it can verify publication.
+The ingress on port 80 conflicts with `192.168.42.1:80` (the portal), so
+provisioning stops CeraUI and the ingress for the AP window and restarts them
+on teardown — `Restart=always` does **not** re-fire on an explicit
+`systemctl stop`, so they stay down until teardown. After teardown the front
+door recovers and the device is reachable at its selected mDNS hostname on the
+new network. The portal shows the hostname when it can verify publication.
 
 ## Hardware qualification (`[PARTIAL]` overall)
 
