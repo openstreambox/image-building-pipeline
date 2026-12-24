@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
         except ValueError:
             pass
     # Every readiness class produces a shared fatal condition and outputs.
-    for reason in ['media-too-small','partition-growth','filesystem-growth','filesystem-incomplete','data-full','data-unusable','readiness-failed']:
+    for reason in ['media-too-small','second-disk','partition-growth','filesystem-growth','filesystem-incomplete','data-full','data-unusable','readiness-failed']:
         receipt=root/'receipt'
         receipt.write_text(reason+' 5923405824 unknown unknown unknown')
         a.data_condition(receipt)

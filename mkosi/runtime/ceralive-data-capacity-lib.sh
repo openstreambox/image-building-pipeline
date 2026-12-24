@@ -34,3 +34,15 @@ data_fills_disk() {
   tail=$((media - start * 512 - bytes))
   (( tail >= 33 * 512 && tail <= 1048576 ))
 }
+
+# Print "name disk" for each partition on another disk that is named like this
+# box's own boot or data partition. The mounts go by name, so it stops the start.
+other_disk_names() {
+  local parent="$1" prefix="$2" rows path label kind owner
+  rows=$(lsblk -nrpo PATH,PARTLABEL,TYPE) || return 1
+  while read -r path label kind; do
+    [[ "$kind" == part && ( "$label" == "${prefix}boot" || "$label" == "${prefix}data" ) ]] || continue
+    owner=$(lsblk -dnro PKNAME "$path") || return 1
+    [[ "$owner" == "$parent" ]] || printf '%s %s\n' "$label" "$owner"
+  done <<<"$rows"
+}

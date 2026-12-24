@@ -39,6 +39,10 @@ case "$*" in
    '-dnro PKNAME /dev/test2') echo test ;;
   '-dnro PKNAME /dev/test4') echo "${DATA_PARENT:-test}" ;;
   '-dnro PARTLABEL /dev/test4') echo data ;;
+  '-dnro PARTLABEL /dev/test2') echo rootfs_a ;;
+  '-nrpo PATH,PARTLABEL,TYPE') printf '%s part\n' '/dev/test1 boot' '/dev/test2 rootfs_a' '/dev/test4 data' "/dev/other1 ${SECOND_DISK:-backup}" ;;
+  '-dnro PKNAME /dev/test1') echo test ;;
+  '-dnro PKNAME /dev/other1') echo other ;;
   *) exit 1 ;;
 esac
 SH
@@ -151,12 +155,13 @@ grep -qx 'BOOT_B_LEFT=0' "$CERALIVE_BOOT_STATE_FILE"
 echo 'capacity boundary, terminal refusal and finite boot-attempt regression pass'
 
 # Receipts distinguish every fatal readiness class without disclosing device paths.
-for scenario in media growth filesystem incomplete full readonly inventory cardro io; do
+for scenario in media growth second-boot second-data filesystem incomplete full readonly inventory cardro io; do
   case "$scenario" in
     cardro) envs=(CARD_RO=1); expected='card-read-only' ;;
     io) envs=(IO_FAIL=1); expected='card-io-failed' ;;
     media) envs=(MEDIA_BYTES=8000000000); expected='media-too-small' ;;
     growth) envs=(GROW_STATE=failure); expected='partition-growth' ;;
+    second-*) envs=(GROW_STATE=failure "SECOND_DISK=${scenario#second-}"); expected='second-disk' ;;
     filesystem) envs=(FS_STATE=failure); expected='filesystem-growth' ;;
     incomplete) envs=(SMALL_FS=1); expected='filesystem-incomplete' ;;
     full) envs=(LOW_FREE=1); expected='data-full' ;;
@@ -164,7 +169,7 @@ for scenario in media growth filesystem incomplete full readonly inventory cardr
     inventory) envs=(ROOT_BYTES=unknown); expected='readiness-failed' ;;
   esac
   if env "${envs[@]}" bash "$helper" --update; then exit 1; fi
-  grep -q "^$expected " "$CERALIVE_DATA_STATUS_FILE"
+  grep -Eqx "$expected( ([0-9]+|unknown)){4}" "$CERALIVE_DATA_STATUS_FILE" || { echo "$scenario receipt: $(<"$CERALIVE_DATA_STATUS_FILE")"; exit 1; }
   if [[ "$scenario" == io ]]; then
     python3 - "$CERALIVE_DATA_STATUS_FILE" "$work" <<'PY_MESSAGE'
 import importlib.util, json, sys
@@ -185,6 +190,9 @@ PY_MESSAGE
   fi
 done
 bash "$helper"
+[[ ! -e $CERALIVE_DATA_STATUS_FILE ]]
+# A disk that appears after growth has passed is the health check's business.
+SECOND_DISK=data bash "$helper"
 [[ ! -e $CERALIVE_DATA_STATUS_FILE ]]
 
 # Retail 16 GB policy: the floor and published 16 GB card sizes pass.

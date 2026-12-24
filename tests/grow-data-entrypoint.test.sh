@@ -12,7 +12,7 @@ source mkosi/runtime/ceralive-grow-data.sh
 scenario=$1
 growth_layout "${2:-/boot}"
 GROW_MARKER="$GROW_TEST_WORK/grow.dat"
-if [[ $scenario != existing ]]; then printf 'ceralive-ab-v3\n' >"$GROW_MARKER"; fi
+if [[ $scenario != existing* ]]; then printf 'ceralive-ab-v3\n' >"$GROW_MARKER"; fi
 if [[ $scenario == corrupt ]]; then printf 'partial' >"$GROW_MARKER"; fi
 prefix=""; slot=a; fixture_root_bytes=4294967296
 case "$scenario" in bench-*) prefix=x ;; esac
@@ -44,9 +44,11 @@ inventory() {
       echo "/dev/mockdisk0p2 ${prefix}rootfs_a part"
       echo "/dev/mockdisk0p3 ${prefix}rootfs_b part"
       if [[ "$scenario" != foreign ]]; then echo "/dev/mockdisk0p4 ${prefix}data part"; fi
-      if [[ "$scenario" == foreign || "$scenario" == twin ]]; then echo "/dev/other4 data part"; fi ;;
+      if [[ "$scenario" == foreign || "$scenario" == twin || "$scenario" == *-data-twin ]]; then echo "/dev/other4 data part"; fi
+      if [[ "$scenario" == *-boot-twin ]]; then echo "/dev/other1 boot part"; fi
+      echo "/dev/other5 backup part" ;;
     '-dnro PKNAME /dev/mockdisk0p'[14]) echo mockdisk0 ;;
-    '-dnro PKNAME /dev/other4') echo other ;;
+    '-dnro PKNAME /dev/other'[145]) echo other ;;
     '-bdnro SIZE /dev/mockdisk0p4') echo "${UNMARKED_BYTES:-2147483648}" ;;
     '-bdnro START,SIZE /dev/mockdisk0p4')
       if [[ "$scenario" == stale ]]; then echo '17334272 1862250496'
@@ -141,6 +143,19 @@ for scenario in corrupt foreign twin data-ro single-a too-small readonly nonbloc
   [[ -z "$(find "$GROW_TEST_WORK" -maxdepth 1 -name 'run.*' -print)" ]]
   echo "$scenario rejected before repart"
 done
+# A card that is already set up refuses a second disk with its own partition names
+# too. The log has to name the disk: nothing else on the box tells what to unplug.
+for scenario in existing-data-twin existing-boot-twin twin; do
+  GROW_TEST_WORK="$work/named-$scenario"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
+  label=data; [[ $scenario != existing-boot-twin ]] || label=boot
+  if bash "$work/harness" "$scenario" 2>"$GROW_TEST_WORK/log"; then echo "accepted $scenario"; exit 1; fi
+  [[ ! -e "$GROW_TEST_WORK/invoked" ]]
+  grep -Fxq "Another disk has a partition named $label: other. Unplug it, then restart." "$GROW_TEST_WORK/log" \
+    || { echo "$scenario refused without naming the other disk"; exit 1; }
+done
+GROW_TEST_WORK="$work/named-missing"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
+if bash "$work/harness" wrong-parent 2>"$GROW_TEST_WORK/log"; then echo 'accepted wrong-parent'; exit 1; fi
+if grep -q 'Another disk' "$GROW_TEST_WORK/log"; then echo 'blamed a disk with other names'; exit 1; fi
 GROW_TEST_WORK="$work/repart-fail"; export GROW_TEST_WORK; mkdir "$GROW_TEST_WORK"
 if bash "$work/harness" repart-fail; then echo 'swallowed repart failure'; exit 1; fi
 [[ -f "$GROW_TEST_WORK/invoked" && -z "$(find "$GROW_TEST_WORK" -maxdepth 1 -name 'run.*' -print)" ]]

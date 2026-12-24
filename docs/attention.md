@@ -245,6 +245,9 @@ safely”, followed by the cause and fix:
   establish that the card has misreported capacity.
 - “This card is read-only.” Check the adapter lock; replace a card that stays
   read-only.
+- “Another disk looks like the card of this box.” A second card, reader or drive
+  has a partition named `boot` or `data`, so the box cannot tell which one is
+  its own. Unplug it, then restart. The `ceralive-grow-data` journal names it.
 - Growth failures say the card could not finish getting ready, with local
   recovery instructions. No automatic repeat, resize or repair is attempted.
 
