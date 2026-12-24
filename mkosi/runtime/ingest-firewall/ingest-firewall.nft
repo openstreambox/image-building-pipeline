@@ -74,14 +74,15 @@ table inet ceralive_ingest_fw {
 		tcp dport { 22, 80, 443 } iifname { "ww*", "ppp*" } counter drop
 
 		# The other names may be a modem as well as a local link. eth0 is the
-		# board's own port.
+		# board's own port; a board's second one is eth1, by name like an adapter.
 		iifname "eth0" accept
 		tcp dport { 22, 80, 443, 1935 } iifname { "usb*", "enx*", "eth*" } jump strangers
 		udp dport 4001 iifname "eth*" jump strangers
 	}
 
-	# Refuse, not drop: a browser or ssh that tried the box's public IPv6 address
-	# from the same link goes on to its IPv4 address at once.
+	# Refuse, not drop: a browser or ssh that opened the box's name and tried its
+	# public IPv6 address first goes on at once to its private IPv4 address, if
+	# the name has one.
 	chain strangers {
 		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept
 		ip6 saddr { fe80::/10, fc00::/7 } accept

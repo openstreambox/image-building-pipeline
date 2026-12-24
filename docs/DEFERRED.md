@@ -368,15 +368,22 @@ modem/WAN NIC. The checklist to close this gap:
    in CeraUI's LiveView that the stream starts with `pipeline=srt` selected
    (`data-testid="network-ingest-select-srt"`) and that live video/audio flows
    through identically to the RTMP path.
-3. **INGRESS BOUNDARY path (firewall):** with a modem/WWAN uplink attached (a
-   `usb*`/`enx*`/`ww*`/`ppp*` interface holding a routable address), confirm the
-   ingress firewall (`ceralive-ingest-firewall.service`) is active
-   (`systemctl is-active` = `active`; `nft list table inet ceralive_ingest_fw`
-   shows the drop rules) and that a publisher reaching the device's **modem/WAN
-   address** on `:1935` / `:4001` is REFUSED, like a browser on `:80` / `:443` and
-   ssh, while the **LAN/hotspot address** still accepts (the host-side veth/netns
-   packet proof only exercises the rule logic, not a real modem NIC). Capture the
-   `nft` drop-counter deltas.
+3. **INGRESS BOUNDARY path (firewall):** confirm the ingress firewall
+   (`ceralive-ingest-firewall.service`) is active (`systemctl is-active` =
+   `active`; `nft list table inet ceralive_ingest_fw` shows the rules). Then try
+   the page (`:80`, `:443`), ssh (`:22`), RTMP (`:1935`) and SRT (`:4001`) on the
+   device's address on each kind of link, with a routable address on the modem
+   links, and note which counter moves:
+
+   | Link | From a public or carrier address | From a private address on that link |
+   | --- | --- | --- |
+   | `ww*`, `ppp*` | everything times out; `drop` counters | the same |
+   | `usb*`, `enx*` | page and ssh refused, `reject` counter; RTMP and SRT time out, `drop` counters | page and ssh answer; RTMP and SRT time out, `drop` counters |
+   | `eth1` and higher | page, ssh and RTMP refused, `reject` counter; SRT times out, `drop` counter of `strangers` | everything answers |
+   | `eth0`, Wi-Fi, hotspot | everything answers | everything answers |
+
+   The host-side proof (`tests/ingest-firewall.bats`) sends the same packets
+   through virtual links, not through a real modem NIC.
 4. **All three** confirmations must be captured with evidence (screen recording or
    `test-results/` capture showing the LiveView active-encode state, plus the
    `journalctl` output for the corresponding gateway unit and the `nft list
