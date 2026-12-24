@@ -545,6 +545,9 @@ CONFIG_WATCHDOG=y
 CONFIG_WATCHDOG_CORE=y
 CONFIG_WATCHDOG_SYSFS=y
 CONFIG_DW_WATCHDOG=y
+# A panic reboots after 10 s instead of hanging, so the boot selector can count
+# the attempt and fall back. The default 0 hangs; see rk3588-edge.fragment.
+CONFIG_PANIC_TIMEOUT=10
 
 # --- Rockchip platform ------------------------------------------------------
 # The one platform that must survive the Rockchip-only block in the fragment.

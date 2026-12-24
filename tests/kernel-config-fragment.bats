@@ -1091,3 +1091,21 @@ EOF
     done
   done
 }
+
+# --- panic recovery ------------------------------------------------------------
+
+@test "rk3588-edge.fragment: a panic reboots after 10 s, in the fragment and the required list" {
+  # PANIC_TIMEOUT defaults to 0: a panicked kernel spins until the hardware
+  # watchdog bites, if the bootloader armed it, and forever if not. The boot
+  # attempt budget only counts boots that reach the selector again.
+  grep -Fxq 'CONFIG_PANIC_TIMEOUT=10' "$FRAGMENT"
+  grep -Fxq 'CONFIG_PANIC_TIMEOUT=10' "$REQUIRED"
+}
+
+@test "verify-kernel-config: --required rejects a resolved config that kept PANIC_TIMEOUT=0" {
+  printf 'CONFIG_PANIC_TIMEOUT=0\n' >"$WORK/res"
+
+  run "$VERIFY" --config "$WORK/res" --required "$REQUIRED"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CONFIG_PANIC_TIMEOUT: REQUIRED as CONFIG_PANIC_TIMEOUT=10, resolved config has CONFIG_PANIC_TIMEOUT=0"* ]]
+}

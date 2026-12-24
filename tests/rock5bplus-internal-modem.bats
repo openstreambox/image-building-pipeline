@@ -13,8 +13,8 @@ setup() {
   local variant expected_version
   for variant in edge edge-test; do
     case "$variant" in
-      edge) expected_version='7.2.0-ceralive17+osb3' ;;
-      edge-test) expected_version='7.2.0-ceralive17+osb3+test1' ;;
+      edge) expected_version='7.2.0-ceralive17+osb4' ;;
+      edge-test) expected_version='7.2.0-ceralive17+osb4+test1' ;;
     esac
     run bash "$PIPELINE_DIR/lib/resolve.sh" rock-5b-plus --variant "$variant"
     [ "$status" -eq 0 ]
