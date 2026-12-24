@@ -220,7 +220,10 @@ On the current ROCK image, the minimum is a 16 GB card. The measured floor is
 15,000,000,000 bytes, below the measured size of genuine 16 GB cards. The pre-growth check refuses smaller
 or read-only media before repartitioning. Failure of that oneshot blocks the
 data mount, its filesystem check, automatic filesystem growth and dependent
-persistence migration. Migration also requires successful online filesystem
+persistence migration. Once it has passed, the check repairs what it finds on
+`/data` instead of stopping for an operator, because both slots share that
+partition; only a filesystem it cannot repair stays unmounted.
+Migration also requires successful online filesystem
 growth before seeding data or enabling the writable application, log and
 NetworkManager profile binds. A growfs failure leaves those writers stopped;
 the independent readiness/attention path reports the terminal storage failure.
