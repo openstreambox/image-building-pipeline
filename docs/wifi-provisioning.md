@@ -175,10 +175,12 @@ NetworkManager lists a hidden network by name for a while after a join has asked
 So the scan after a failed join leaves the name in `last-error` out of `scan-all.txt`,
 unless the list from before that join had it.
 
-A setup from before `scan-all.txt` existed left no mark. At the next boot, while that file
-is missing, provisioning compares the stored `ceralive-wifi` with the old `scan.txt` and
-marks it when the list does not have its name. It waits for nothing and joins nothing. An
-empty old list says nothing, then the profile stays as it is.
+A setup from before `scan-all.txt` existed left no mark. At every boot, while that file is
+missing, provisioning compares the stored `ceralive-wifi` with the old `scan.txt` and marks it
+when the list does not have its name, also when the list is empty or gone. It waits for
+nothing and joins nothing. The old list ends at 50 names, so a visible network beyond them can
+get the mark: it still joins, as above. Only the profile the portal saved counts. It is bound
+to `wlan0` by name, a network joined on the CeraUI page to an adapter's address.
 
 ### Unverified join
 

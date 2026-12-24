@@ -380,9 +380,9 @@ save_form() { # <ssid, form-encoded>
     | bash "${PORTAL}" serve >/dev/null 2>&1
 }
 join() { env STUB_SCAN_FILE="${AIR}" STUB_CONNECTIVITY=full STUB_USER_UP_RC="$1" bash "${PROVISION}" connect ceralive-wifi "${USER_UUID}" >/dev/null 2>&1; }
-flag() { # hidden | visible | unsaved: what NM has stored for the network
-  grep -q ":${USER_UUID}:" "${NMSTATE}/profiles" || { echo unsaved; return; }
-  grep -qxF -- "${USER_UUID} 802-11-wireless.hidden yes" "${NMSTATE}/details" && echo hidden || echo visible
+flag() { # [uuid] -> hidden | visible | unsaved: what NM has stored for the network
+  grep -q ":${1:-${USER_UUID}}:" "${NMSTATE}/profiles" || { echo unsaved; return; }
+  grep -qxF -- "${1:-${USER_UUID}} 802-11-wireless.hidden yes" "${NMSTATE}/details" && echo hidden || echo visible
 }
 
 reset_state; air HomeNet '' 'Cafe\: Wifi' 'Back\\Room'
@@ -439,11 +439,13 @@ reset_state; air HomeNet; setup_up; save_form HomeNet; join 4
 
 # After an update: a network that an older portal saved has no mark, and only the 50 names of
 # its scan are left. The boot sets the mark from them, at once and without touching a link.
+stored() { # <uuid> <name> <the detail that binds it>: a saved network called ceralive-wifi
+  echo "ceralive-wifi:$1:802-11-wireless" >>"${NMSTATE}/profiles"
+  printf '%s 802-11-wireless.ssid %s\n%s %s\n' "$1" "$2" "$1" "$3" >>"${NMSTATE}/details"
+}
 old_setup() { # <stored name> [names of the old list]
-  reset_state
-  echo "ceralive-wifi:${USER_UUID}:802-11-wireless" >>"${NMSTATE}/profiles"
-  echo "${USER_UUID} 802-11-wireless.ssid $1" >>"${NMSTATE}/details"
-  shift; [ "$#" -eq 0 ] || printf '%s\n' "$@" >"$(state_file scan.txt)"
+  reset_state; stored "${USER_UUID}" "$1" 'connection.interface-name wlan0'
+  shift; : >"$(state_file scan.txt)"; [ "$#" -eq 0 ] || printf '%s\n' "$@" >"$(state_file scan.txt)"
 }
 next_boot() { : >"${CALL_LOG}"; env STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=600 timeout 20 bash "${PROVISION}" start >/dev/null 2>&1; }
 old_setup BackStage HomeNet 'Cafe: Wifi'
@@ -455,8 +457,20 @@ next_boot
 ! called "nmcli connection modify"               && pass "it is marked once" || fail "it is marked once"
 old_setup 'Cafe: Wifi' HomeNet 'Cafe: Wifi'; next_boot
 [ "$(flag)" = visible ]                          && pass "a listed network of an older setup stays as saved" || fail "a listed network of an older setup stays as saved"
+# Only hidden networks around left an empty list. That setup may be the only way in.
 old_setup BackStage; next_boot
-[ "$(flag)" = visible ]                          && pass "without its old list nothing is guessed" || fail "without its old list nothing is guessed"
+[ ! -s "$(state_file scan.txt)" ] && [ "$(flag)" = hidden ] \
+                                                 && pass "an older setup that saw no name at all is marked" || fail "an older setup that saw no name at all is marked"
+old_setup BackStage; rm "$(state_file scan.txt)"; next_boot
+[ "$(flag)" = hidden ]                           && pass "so is one whose list is gone" || fail "so is one whose list is gone"
+# The page binds a network it joined to an adapter's address, whatever the network is called.
+PAGE_UUID=0000aaaa-0000-4000-8000-0000000000d5
+reset_state; stored "${PAGE_UUID}" ceralive-wifi '802-11-wireless.mac-address 02:00:00:00:00:01'
+echo HomeNet >"$(state_file scan.txt)"; next_boot
+[ "$(flag "${PAGE_UUID}")" = visible ]           && pass "a network joined on the page stays as saved" || fail "a network joined on the page stays as saved"
+old_setup BackStage HomeNet; stored "${PAGE_UUID}" ceralive-wifi '802-11-wireless.mac-address 02:00:00:00:00:01'; next_boot
+[ "$(flag)" = hidden ] && [ "$(flag "${PAGE_UUID}")" = visible ] \
+                                                 && pass "beside one the portal saved, only that one is marked" || fail "beside one the portal saved, only that one is marked"
 reset_state; seq -f 'Net-%02g' 60 >"${AIR}"; setup_up; save_form Net-60; join 0; next_boot
 [ "$(flag)" = visible ]                          && pass "a network of a newer setup is not judged by the 50 names" || fail "a network of a newer setup is not judged by the 50 names"
 
