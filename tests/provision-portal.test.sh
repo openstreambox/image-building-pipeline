@@ -1833,11 +1833,35 @@ EOF
 hotspot_up                                       && pass "a join under way is left to its worker" || fail "a join under way is left to its worker"
 # Save arrives while the watcher waits for the web listener: checked again under the locks.
 start_portal; (exec {held}<"${CERALIVE_PORT80_LOCK}"; flock -x "${held}"
-  for _ in {1..100}; do [ "$(cat "${NMSTATE}/polls" 2>/dev/null || echo 0)" -ge 12 ] && break; command sleep 0.05; done
+  for _ in {1..600}; do [ "$(cat "${NMSTATE}/polls" 2>/dev/null || echo 0)" -ge 12 ] && break; command sleep 0.05; done
   command sleep 0.3; printf 'ssid=HomeNet\ncon=ceralive-wifi\n' >"${PENDING}") &
 command sleep 0.2; watch_run 40 <<<"0 :
 1 ${LTE} >route4"; wait
 hotspot_up                                       && pass "a save during the lock wait wins over the watcher" || fail "a save during the lock wait wins over the watcher"
+# A phone seen only in that second look gets its ten minutes too.
+start_portal; (exec {held}<"${CERALIVE_PORT80_LOCK}"; flock -x "${held}"
+  for _ in {1..600}; do [ "$(cat "${NMSTATE}/polls" 2>/dev/null || echo 0)" -ge 12 ] && break; command sleep 0.05; done
+  command sleep 0.3; eval "${PHONE}" >"${NMSTATE}/stations") &
+command sleep 0.2; watch_run 400 <<<"0 :
+1 ${LTE} >route4
+14 : >stations"; wait
+page_back && [ "${ENDED}" -ge 130 ] && [ "${ENDED}" -le 140 ] \
+                                                 && pass "phone joins during the lock wait: ten minutes from then" || fail "phone joins during the lock wait: ten minutes from then (rc=${WATCH_RC:-}, poll ${ENDED})"
+
+# Somebody joins a network on wlan0 by hand (over SSH): the hotspot is gone and the one
+# station iw lists is the router. The setup ends and that link stays.
+HANDJOIN="echo 0a0a0a0a-0000-4000-8000-000000000001 >active; ${PHONE} >stations"
+start_portal; watch_run 400 <<EOF
+5 ${HANDJOIN}; echo "default via 10.0.0.1 dev wlan0 proto dhcp metric 600" >route4
+EOF
+[ "${WATCH_RC}" -eq 0 ] && [ "${ENDED}" -lt 30 ] && [ ! -e "$(state_file portal-active)" ] && [ ! -e "${UNITS}/ceralive-portal.socket" ] \
+  && [ -e "${UNITS}/ceralive-button-ingress.service" ] && [ -s "${NMSTATE}/active" ] && ! called "device disconnect" \
+                                                 && pass "network joined by hand on wlan0: page back, link kept" || fail "network joined by hand on wlan0: page back, link kept (rc=${WATCH_RC:-}, poll ${ENDED})"
+# NetworkManager cannot say what the radio does: assume the hotspot and a phone.
+start_portal; watch_run 100 STUB_DEV_READ_RC=1 <<EOF
+5 ${PHONE} >stations; ${LTE} >route4
+EOF
+hotspot_up                                       && pass "unknown radio state counts as hotspot in use" || fail "unknown radio state counts as hotspot in use"
 
 # Nothing ever connects: the hotspot is as it was.
 start_portal; watch_run 250 <<<'0 :'
@@ -1859,6 +1883,15 @@ boot_units; : >"${NMSTATE}/active"
 env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" STUB_CONNECTIVITY=none CERALIVE_PROVISION_GRACE=0 bash "${PROVISION}" start >/dev/null 2>&1
 watch_run 400 <<<"20 ${LTE} >route4"
 page_back                                        && pass "restart without an uplink: hotspot again, page back once online" || fail "restart without an uplink: hotspot again, page back once online"
+
+# CeraUI is stopped before the hotspot goes down for a join, so that it cannot restore a
+# hotspot of its own over it, and is back afterwards.
+start_portal; : >"${CALL_LOG}"
+env SYSTEMCTL="${BIN}/systemctl-stateful" UNITS="${UNITS}" bash "${PROVISION}" connect ceralive-wifi >/dev/null 2>&1
+stopped="$(grep -n '^systemctl stop ceralive.service' "${CALL_LOG}" | head -1 | cut -d: -f1)"
+dropped="$(grep -n 'connection down' "${CALL_LOG}" | head -1 | cut -d: -f1)"
+[ -n "${stopped}" ] && [ -n "${dropped}" ] && [ "${stopped}" -lt "${dropped}" ] && [ -e "${UNITS}/ceralive.service" ] \
+                                                 && pass "join: CeraUI stops before the hotspot does and comes back" || fail "join: CeraUI stops before the hotspot does and comes back (stop ${stopped:-none}, down ${dropped:-none})"
 
 # A failed join re-arms hotspot, CeraUI behind it and watcher.
 start_portal; : >"${CALL_LOG}"

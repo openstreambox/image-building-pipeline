@@ -40,7 +40,7 @@
 #   stays WATCH_GRACE seconds more, for a phone that was locked or left the network to
 #   look something up. An unreadable station list counts as somebody there. The setup a
 #   factory reset asked for (force flag) starts in spite of an uplink, so no uplink
-#   ends it either.
+#   ends it either. A network joined by hand on wlan0 keeps its link.
 #
 # AP MODE: NetworkManager-NATIVE AP (802-11-wireless.mode ap + ipv4.method shared).
 #   Preferred over hostapd+dnsmasq — fewer moving parts and NO extra packages: NM
@@ -1067,6 +1067,9 @@ connect_target() {
   hold_port80 30 "credential handoff"
   [ "${own}" = 1 ] && hold_if_current "${uuid}"
   stop_portal_socket
+  # CeraUI must not see the radio without the AP and restore a hotspot of its own over
+  # the join. teardown_ap or bring_up_ap starts it again.
+  stop_ceraui || true
   down_setup_aps
   join_unlock
 
@@ -1110,9 +1113,13 @@ uplink_present() {
 setup_in_use() {
   local stations
   [ -e "${PENDING_JOIN}" ] && return 0
-  stations="$("${IW_BIN}" dev "${AP_IFACE}" station dump 2>/dev/null)" || return 0
-  [ -n "${stations}" ]
+  stations="$("${IW_BIN}" dev "${AP_IFACE}" station dump 2>/dev/null)" && [ -z "${stations}" ] && return 1
+  # Once somebody joined a network on this radio by hand, the station is its router.
+  hotspot_gone && return 1
+  return 0
 }
+
+hotspot_gone() { local rc=0; ap_mode_active_on_iface || rc=$?; [ "${rc}" -eq 1 ]; }
 
 # Returns when the setup has ended, by this function or another way. Time is counted in
 # polls: the clock is stepped by NTP just when the box gets online.
@@ -1130,9 +1137,11 @@ watch_uplink() {
       # got in while waiting for the locks, so look once more under them.
       hold_port80 30 "ending the setup"
       join_lock || die "could not take ${JOIN_LOCK}"
-      if [ -e "${ACTIVE_FLAG}" ] && [ ! -e "${FORCE_FLAG}" ] && uplink_present && ! setup_in_use; then
+      if setup_in_use; then
+        idle=0 need="${WATCH_GRACE}"
+      elif [ -e "${ACTIVE_FLAG}" ] && [ ! -e "${FORCE_FLAG}" ] && uplink_present; then
         log "online for ${online}s and nobody on the hotspot for ${idle}s → ending the setup"
-        teardown_ap 0
+        if hotspot_gone; then teardown_ap 1; else teardown_ap 0; fi
         return
       fi
       join_unlock

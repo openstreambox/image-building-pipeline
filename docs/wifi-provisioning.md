@@ -96,8 +96,9 @@ with a colon cannot shift the UUID.
 6. **Portal**: `systemctl start ceralive-portal.socket` (binds `192.168.42.1:80`).
 7. **CeraUI starts again behind the portal** on an image with the button ingress, where
    it listens on 18080 only. The marker keeps it off `wlan0`. It has to run, because
-   CeraUI is what brings modems online: with it stopped, a modem that registers late
-   would never become an uplink. The ingress stays stopped. Without the ingress unit
+   CeraUI is what brings modems online: with it stopped, a modem that needs a profile
+   from CeraUI would never become an uplink (NetworkManager connects only those with a
+   saved autoconnect profile by itself). The ingress stays stopped. Without the ingress unit
    CeraUI would need port 80 itself and stays stopped until teardown.
 8. **Watcher**: `ceralive-provision-watch.service` starts (see *Late uplink*).
 
@@ -117,7 +118,9 @@ normal page away, so the watcher ends the setup, with the same teardown as the
 A joined station and an unsettled join (`pending-join`) always keep the setup. So does
 a station list that `iw dev wlan0 station dump` cannot read. The watcher takes the
 port-80 lock and the join lock and looks at everything again before it ends the setup, so a
-form sent in the last second wins. The service handling that form holds the port-80 lock until it is done.
+form that has been saved by then wins. Saving holds the join lock; the connect worker
+takes the port-80 lock after it. If somebody joined a network on `wlan0` by hand, for
+example over SSH, the hotspot is gone already: the setup ends the same way and that link stays.
 
 What it does not do: a setup forced with `force-portal` starts in spite of an uplink
 and is not ended by one. A phone that stays on the hotspot keeps the normal page away.
@@ -182,7 +185,8 @@ request:
      (a newer save replaced the attempt): checked under the join lock at start, around
      the AP drop and before the teardown or the failure handling,
    - sleeps briefly so the HTTP response flushes,
-   - stops the portal socket and brings the AP connection down (freeing the radio — it
+   - stops the portal socket and CeraUI, which must not restore a hotspot of its own over
+     the join, and brings the AP connection down (freeing the radio — it
      does **not** `device disconnect`, which would block the client activation),
    - joins with a bounded `timeout <hard> nmcli --wait <soft> connection up <con>` and
      verifies connectivity,
@@ -309,13 +313,15 @@ exactly the time the setup AP is up or about to come up:
 
 - written before the AP profile is created or activated; if it cannot be written,
   no AP is brought up;
-- followed by stopping CeraUI and the ingress, still before the AP is created. The
+- followed by stopping CeraUI and the ingress, still before the AP is created (CeraUI
+  starts again once the AP is up). The
   marker stops new CeraUI activations, but a CeraUI AP already handed to
   NetworkManager just before can still be activating; activating `ceralive-ap` only
   after CeraUI has exited makes it the last request for `wlan0`, so NM gives it the
   device;
 - kept through the station join and any re-arm after a failed join;
-- there while CeraUI runs behind the portal, which is what keeps CeraUI off `wlan0`;
+- there while CeraUI runs behind the portal, which is what keeps CeraUI off `wlan0`. A
+  join stops CeraUI before the AP goes down, so CeraUI never sees the radio change hands;
 - removed before the front door comes back on every way out: a failed bring-up, a manual
   stop, and teardown (after a successful join the station is up on `wlan0` first,
   so CeraUI's handover sees the joined station). It is removed only once
