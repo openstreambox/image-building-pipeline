@@ -429,11 +429,54 @@ or only traffic passed on for others. Only the own stream pauses lending.
 |---|---|
 | `moblink-lend_1.1.0+git202612170157.c5e6aec2_arm64.deb` | `448f39393c90a9e8ae2bfe3866fae52169492fa6ae811f78248c80d0c91cb6bc` |
 
+## Reviewed Debian rebuild: NetworkManager +ceralive.2 (2026-12-24)
+
+On arm64 `network-manager` and `libnm0` go from `1.52.1-1+ceralive.1` to `1.52.1-1+ceralive.2`:
+the rebuild of the next section plus two patches that bring the device back to a Wi-Fi
+network it already knows. `wpasupplicant` stays at `2:2.10-24+deb13u2+ceralive.1`, and
+amd64 keeps Debian's packages.
+
+- **A broken handshake no longer shuts a known network out (`0005`).** A WPA handshake that
+  breaks off at the edge of range looks like a wrong password. NetworkManager has nobody to
+  ask for a new one, so it left the network alone until somebody connected by hand, edited
+  the profile or restarted the service. A profile that connected before and still has its
+  password now gets the ordinary tries: four, a pause of 300 seconds, then the next four.
+  Passwords that never worked, 802.1X accounts and SIM PINs are still not tried again.
+- **A WPA2 profile also finds an access point that offers only WPA3 (`0006`).** This is
+  upstream's `6b56139c`, released in 1.58.2. Before, the device joined such a network once
+  and never again by itself.
+- **Source:** openstreambox/modem-stack at `7d970ce69638d413ca79c3d9c3900d50161c2328`, one
+  commit on top of `74e07fa8652a1d629502a58098a501163739995c`, the source of `+ceralive.1`.
+  In the package it adds the two patches and their lines in `patches/series`. Built the
+  same way against the same Debian snapshot, `20261201T023649Z`.
+- **Against `+ceralive.1`:** the same file lists, conffiles, maintainer scripts and
+  relations, apart from the version. Of the 19 programs, libraries and plugins 16 hold the
+  same bytes, not counting the references to their debug files. The code differs in the
+  daemon and in one function of `libnm` (`nm_setting_wireless_ap_security_compatible`, for
+  `0006`). In `nm-initrd-generator` only line numbers differ.
+- **Tests of these two packages:** an arm64 virtual machine with simulated radios, first
+  with `+ceralive.1`, then after an upgrade with `dpkg`. With `+ceralive.1` the device was
+  not back within the 60 seconds watched, neither after a broken handshake nor, on the
+  WPA3-only network, after a loss of 45 seconds. After the upgrade it was back by itself
+  2.4 seconds after handshakes got through again (263 seconds when four tries had failed
+  before that), and 14 seconds after the WPA3-only access point returned. The saved
+  networks were untouched, hotspot and address sharing worked, and a password that never
+  worked was still given up.
+- **Ordering:** `1.52.1-1+ceralive.1` < `1.52.1-1+ceralive.2` < `1.52.1-2`, so a later Debian
+  upload outranks this rebuild too.
+- **Supplied, locked and pinned** under the same rules as `+ceralive.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `network-manager_1.52.1-1+ceralive.2_arm64.deb` | `8b99e4cfe6b1af58b06970ae629e393cd4271ec127cf230fdce659391673f52c` |
+| `libnm0_1.52.1-1+ceralive.2_arm64.deb` | `e771dd4064b9781e0e4bee5e20ee06df70e6450730317eabc5811589adfedea4` |
+
 ## Reviewed Debian rebuilds: NetworkManager and wpa_supplicant +ceralive.1 (2026-12-14)
 
 On arm64 the image now carries `network-manager` and `libnm0` `1.52.1-1+ceralive.1`
-and `wpasupplicant` `2:2.10-24+deb13u2+ceralive.1` in place of trixie's `1.52.1-1` and
-`2:2.10-24`. They let NetworkManager's `Reapply` change the BSSID of an active Wi-Fi
+(since replaced, see the section above) and `wpasupplicant` `2:2.10-24+deb13u2+ceralive.1`
+in place of trixie's `1.52.1-1` and `2:2.10-24`.
+They let NetworkManager's `Reapply` change the BSSID of an active Wi-Fi
 station and move it to that BSS without dropping the connection. CeraUI's Wi-Fi roaming
 `steer` level is the only caller, and it is off by default. These packages have no flag
 of their own. Stock `Reapply` behaves as before for every caller that does not change
