@@ -12,8 +12,8 @@
 #   * suppress_unusable_boot_units
 #                              the seven stock units this image cannot use
 #   * configure_ntp, setup_boot_healthcheck, pin_system_locale,
-#     setup_avahi_restart, setup_cerastream_ordering, setup_ceralive_watchdog_margin,
-#     setup_rtmp_gateway
+#     setup_avahi_restart, setup_cerastream_ordering, setup_cerastream_restart,
+#     setup_ceralive_watchdog_margin, setup_rtmp_gateway
 #
 # NOT to be confused with customize/services.sh one directory up: that is a
 # run-all.sh module (an ENTRY the mkosi hooks dispatch), while this is a library
@@ -645,6 +645,25 @@ setup_cerastream_ordering() {
   local dropin_dir="${CERASTREAM_ORDERING_DROPIN_DIR:-/etc/systemd/system/ceralive.service.d}"
   mkdir -p "${dropin_dir}"
   install -m 0644 "${src}/ceralive-cerastream-ordering.dropin.conf" "${dropin_dir}/30-cerastream-ordering.conf"
+}
+
+# ---------------------------------------------------------------------------
+# cerastream.service start limit off. The engine package gives up for good after
+# five failed starts in 60 s, and nothing on the device starts a `failed` engine
+# again, so an engine whose start fails for half a minute stayed away until the
+# box was restarted. With the drop-in it keeps trying every RestartSec=5.
+# Installed from the committed artifact under CERALIVE_RUNTIME_SRC, like
+# setup_cerastream_ordering.
+# CERASTREAM_RESTART_DROPIN_DIR overrides the drop-in directory for the offline unit test.
+# ---------------------------------------------------------------------------
+setup_cerastream_restart() {
+  log "removing the cerastream.service start limit (additive StartLimitIntervalSec=0 drop-in)"
+  local src="${CERALIVE_RUNTIME_SRC:-}"
+  [[ -n "${src}" && -f "${src}/ceralive-cerastream-restart.dropin.conf" ]] \
+    || die "cerastream-restart source not found: ${src}/ceralive-cerastream-restart.dropin.conf (is \$SRCDIR/runtime mounted?)"
+  local dropin_dir="${CERASTREAM_RESTART_DROPIN_DIR:-/etc/systemd/system/cerastream.service.d}"
+  mkdir -p "${dropin_dir}"
+  install -m 0644 "${src}/ceralive-cerastream-restart.dropin.conf" "${dropin_dir}/50-ceralive-restart.conf"
 }
 
 # ---------------------------------------------------------------------------

@@ -430,7 +430,7 @@ that layer.
 |---|---|
 | `postinst.d/networking.sh` | `configure_networking`, `install_interface_naming` + `link_path_match`, `setup_provisioning`, `setup_ingest_firewall`, `setup_uplink_sharing_carrier` |
 | `postinst.d/hostname.sh` | `setup_hostname_service` — the Avahi-arbitrated `<hostname>.local` claim |
-| `postinst.d/services.sh` | `ensure_group`/`enable_service`/`disable_service`/`mask_service`, `configure_ntp`, `install_console_font_service`, `configure_services`, `suppress_unusable_boot_units`, `setup_boot_healthcheck`, `setup_avahi_restart`, `setup_cerastream_ordering`, `setup_rtmp_gateway` |
+| `postinst.d/services.sh` | `ensure_group`/`enable_service`/`disable_service`/`mask_service`, `configure_ntp`, `install_console_font_service`, `configure_services`, `suppress_unusable_boot_units`, `setup_boot_healthcheck`, `setup_avahi_restart`, `setup_cerastream_ordering`, `setup_cerastream_restart`, `setup_rtmp_gateway` |
 | `postinst.d/hardware.sh` | `setup_typec_policy`, `setup_fan_curve`, `setup_fan_kickstart`, `setup_led_status` |
 | `postinst.d/persistence.sh` | `setup_data_persistence`, `CERALIVE_NEVER_FREEZE_PKGS` + `freeze_boot_packages` |
 | `postinst.d/tls-ssh.sh` | `configure_debug_access`, `configure_ssh_enablement`, `setup_ssh_firstboot`, `setup_tls_proxy`, `setup_cert_rotation`, `setup_paseto_public_key` |
@@ -5688,6 +5688,26 @@ in that repo. Guards: `postinst-wiring.bats` "cerastream ordering: an additive
 After=cerastream.service drop-in is baked …" + "… is ordering-ONLY (no
 Requires=/Requisite=/BindsTo= hard dependency)" (+ fail-closed + executor-wiring
 cases).
+
+**`cerastream.service` has no start limit — an engine that could not start for a
+while comes back by itself** [EXISTS]
+
+The engine package ships `Restart=on-failure`, `RestartSec=5` and a start limit of
+five in 60 s. An engine that dies during its own start uses that up in about 25 s
+and stays `failed`; nothing on the device starts a `failed` engine again. CeraUI only
+waits for the control socket, so its page announced a reconnect that never came and
+kept Start blocked until the box was restarted, also after the cause was gone.
+`setup_cerastream_restart` (in `customize/postinst.d/services.sh`, called from the
+runtime `mkosi.postinst.chroot`) bakes the ADDITIVE drop-in
+`/etc/systemd/system/cerastream.service.d/50-ceralive-restart.conf` with
+`StartLimitIntervalSec=0`, installed from
+`mkosi/runtime/ceralive-cerastream-restart.dropin.conf`. The package's `RestartSec=5`
+stays and is the damping: a failing engine makes at most about ten starts a minute.
+Restart policy, watchdog and `KillMode=` stay the package's, and a deliberate
+`systemctl stop` (the console update tool) still stops the engine, which `Upholds=`
+would undo. Guard: `tests/cerastream-restart.bats` (installer,
+fail-closed, wiring, the drop-in's only setting, and the behaviour under a user
+manager with the packaged limit as control).
 
 **Supported-modem matrix + the WWAN module-presence check, which is FAIL-CLOSED
 on the USB datapath and advisory only on MHI** [EXISTS — severity split 2026-09]
