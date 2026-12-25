@@ -480,16 +480,29 @@ class FrontDoor:
         basis.writers.add(writer)
         backend = None
         pumps = []
+        rpc = False
+        moved = 0
         async def pump(source, sink):
+            nonlocal moved
             while True:
-                data = await asyncio.wait_for(source.read(65536), 120)
+                before = moved
+                try:
+                    data = await asyncio.wait_for(source.read(65536), 120)
+                except asyncio.TimeoutError:
+                    # A preview or download only moves one way. A page's RPC
+                    # socket sends keepalives: silence there is a gone phone.
+                    if rpc or moved == before:
+                        raise
+                    continue
                 if not data:
                     return
+                moved += 1
                 sink.write(data)
                 await asyncio.wait_for(sink.drain(), 10)
         try:
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             head = parse_head(raw)
+            rpc = head[1].partition('?')[0] == '/ws'
             peer = writer.get_extra_info('peername')[0]
             local = writer.get_extra_info('sockname')[0]
             if self.drain_events():
@@ -530,7 +543,8 @@ class FrontDoor:
                 pumps.append(asyncio.create_task(pump(reader, backend)))
             # Inspect upstream response before tunnelling: no second HTTP request
             # may reach the private endpoint after a rejected upgrade.
-            response = await asyncio.wait_for(upstream.readuntil(b'\r\n\r\n'), 5)
+            # A modem's own page, fetched for the browser, may take 15 s.
+            response = await asyncio.wait_for(upstream.readuntil(b'\r\n\r\n'), 20)
             writer.write(response)
             await asyncio.wait_for(writer.drain(), 5)
             if trusted and not response.startswith(b'HTTP/1.1 101 '):

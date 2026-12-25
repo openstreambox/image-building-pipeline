@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -688,5 +689,43 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                 for service in (server, unix, ordinary):
                     service.close()
                     await service.wait_closed()
+
+    async def test_one_way_traffic_and_slow_answers(self):
+        """The preview only sends video down, and a modem's own page may take
+        up to 15 s to answer. A silent /ws still ends after the idle limit."""
+        real, scale = asyncio.wait_for, 50
+        async def backend(reader, writer):
+            head = await reader.readuntil(b'\r\n\r\n')
+            if head.startswith(b'GET /modem '):
+                await asyncio.sleep(15 / scale)
+                writer.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npage')
+            else:
+                writer.write(b'HTTP/1.1 101 Switching Protocols\r\n\r\n')
+                for _ in range(20 if b'/quiet' not in head else 0):
+                    writer.write(b'frame')
+                    await asyncio.sleep(10 / scale)
+                await reader.read()
+            writer.close()
+        async def fetch(box, path):
+            reader, writer = await asyncio.open_connection('127.0.0.1', box.ports[('eth7', '192.168.2.1')])
+            box.clients.append(writer)
+            writer.write(f'GET {path} HTTP/1.1\r\nHost: box.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'.encode())
+            started = time.monotonic()
+            answer = await real(reader.read(), 20)
+            return answer.partition(b'\r\n\r\n')[2], (time.monotonic() - started) * scale
+        async with Box([ETH7]) as box:
+            service = await asyncio.start_server(backend, '127.0.0.1', 0)
+            box.front.backend_address = service.sockets[0].getsockname()[:2]
+            box.front.trusted_ready = False
+            with patch.object(m.asyncio, 'wait_for', lambda what, limit: real(what, limit / scale)):
+                page, video, rpc, quiet = await asyncio.gather(*[
+                    fetch(box, path) for path in ('/modem', '/preview?token=1', '/ws', '/preview?token=2/quiet')])
+            service.close()
+        self.assertEqual(page[0], b'page')
+        self.assertEqual(video[0], b'frame' * 20)
+        # Each read has its own limit, so all four have ended by now: the silent
+        # ones first, the video one idle limit after its last frame.
+        self.assertLess(len(rpc[0]), len(video[0]))
+        self.assertLess(quiet[1], video[1])
 
 if __name__ == '__main__': unittest.main()

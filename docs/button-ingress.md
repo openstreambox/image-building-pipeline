@@ -110,10 +110,13 @@ Unexpected files/symlinks stop startup. Missing Unix ingress falls back to
 ordinary password-only RPC; it cannot authorize button operations.
 
 Limits: 128 admitted connections, 16 KiB handshake, 5 s public/header and TLS
-handshakes, 3 s upstream connection, 5 s upstream handshake, 64 KiB copy blocks,
-10 s write drain, 120 s idle read, service 128 MiB and 1024 descriptors. Ordinary
-HTTP asks the backend to close after one response. WebSocket pumps terminate
-both sides together. These limits need realistic preview/load qualification.
+handshakes, 3 s upstream connection, 20 s for the upstream response headers (a
+modem's own page may take 15 s), 64 KiB copy blocks, 10 s write drain, service
+128 MiB and 1024 descriptors. The idle limit is 120 s: on `/ws` for each
+direction, because the page sends keepalives there; elsewhere for both together,
+because a preview or a download only moves one way. Ordinary HTTP asks the
+backend to close after one response. WebSocket pumps terminate both sides
+together. These limits need realistic preview/load qualification.
 
 ## Service ownership
 
