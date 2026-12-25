@@ -583,11 +583,17 @@ row in `manifests/first-party-local-sha256.txt`.
 
 ## Image 15 CeraUI (2026-12-25)
 
-The arm64 device package uses commit `0fa163d543ca569b9720d7f758979ba59b905b16`.
-It keeps the selected camera through reconnects, reports failed startup checks,
-recovers package checks after a failed installation and rechecks mobile data
-permission before transfers. The sender and kernel pins stay unchanged.
+The arm64 device package uses commit `0351875b43cc02003bff1ac53f265375e42c9ac5`.
+It lets the right password in while another device is guessing, keeps the box
+running while a lost stream or camera is brought back, takes the encoder's
+video only from the box itself and explains passwords, APN and stream keys in
+plain words. Restarting a modem asks first unless the sender reports another
+working link. The sender and kernel pins stay unchanged.
 The build uses the same container recipe as image 14.
+
+The row below and the matching line in
+`manifests/first-party-local-sha256.txt` still name the package of the earlier
+commit `0fa163d54`. Building the package replaces both.
 
 | Package (arm64) | sha256 |
 |---|---|
