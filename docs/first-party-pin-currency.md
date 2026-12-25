@@ -595,6 +595,22 @@ The build uses the same container recipe as image 14.
 |---|---|
 | `ceralive-device_2026.12.1-20261225T084102.0351875b4_arm64.deb` | `f897c5eab5e9aa7308313e369196281cf46b4194d13854e4aee559ff0108894b` |
 
+## Downstream engine rebuild 2026.12.0+osb9 (2026-12-25)
+
+The arm64 engine uses commit `6e0d96629e863f1f0e2301358224ae654cd586f4`,
+on `+osb8`'s `e132347b6ef76491a780b24bd4044a052a2e6066`.
+A Start tries every connected camera and closes it again. A USB camera in
+H.264 can need longer than 0.25 s to close, and the Start was refused. The
+engine now waits up to 3 s more and goes on as soon as the camera is closed.
+The build uses the same recipe as `+osb8` with the commit time as
+`SOURCE_DATE_EPOCH`.
+The package order is `2026.12.0+osb8 < 2026.12.0+osb9 < 2026.12.1`.
+The amd64 package remains at `2026.12.0`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb9_arm64.deb` | `8e7cab81d93f87199120853e26f61239f4ee3e59a3a07f2c62e518123675d0bb` |
+
 ## Downstream engine rebuild 2026.12.0+osb8 (2026-12-25)
 
 The arm64 engine uses commit `e132347b6ef76491a780b24bd4044a052a2e6066`.
