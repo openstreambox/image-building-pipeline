@@ -161,6 +161,13 @@ rauc_fetch_debian_packaging() {
   trap "rm -rf '${work}'" RETURN
 
   local mirror="https://deb.debian.org/debian"
+  # unstable drops a source version as soon as the next one is in. A build with a
+  # Debian snapshot reads the pinned version from that snapshot: same signature,
+  # same index, same digest checks. Sealed inputs are recorded under the mirror's
+  # own address and keep it.
+  if [[ -n "${CERALIVE_DEBIAN_SNAPSHOT:-}" && -z "${CERALIVE_SEALED_INPUTS:-}" ]]; then
+    mirror="https://snapshot.debian.org/archive/debian/${CERALIVE_DEBIAN_SNAPSHOT}"
+  fi
   local inrelease="${work}/InRelease" verified_release="${work}/Release"
   log_info "rauc-build: fetching ${mirror}/dists/${suite}/InRelease"
   input_fetch "${mirror}/dists/${suite}/InRelease" "${inrelease}" \
