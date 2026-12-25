@@ -37,7 +37,7 @@ FLOORS=(
   # 4.2.0+osb2: a stop or reload during uplink setup killed the sender by signal,
   # and a reload that added a link stalled every link on DNS. The rebuild on
   # 4.3.0 keeps both and judges a path that dies under a live link by its ACKs.
-  "srtla[arm64]|4.3.0+git20261218.e4fa335.osb5|sender keeps using a dead path, stops during uplink setup"
+  "srtla[arm64]|4.3.0+git20261224.25908c6.osb7|sender keeps using a dead path, stops during uplink setup"
 )
 
 # pin_of FILE KEY: the version a manifest pins KEY to, empty when it has no row.

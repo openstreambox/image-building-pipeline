@@ -581,6 +581,42 @@ row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
 
+## Image 14 CeraUI (2026-12-25)
+
+The version pin stays; the build is held by its row in
+`manifests/first-party-local-sha256.txt`. The same image takes the engine
+`+osb7`, the sender osb7 and the kernel `+osb4`.
+
+- **Source:** commit `549029e546df921c2e89be7f91a9dc97d6b94fca`,
+  on [image 13](#image-13-ceraui-2026-12-24)'s `490762d7d53b27c0851ebbe84186fcd288b3edd0`.
+- **What changed:**
+- modems: a modem that comes back, on another port or with a new number, is
+    dialled again by itself, also during a stream; a returning SIM gets its stored
+    APN and attach setting again;
+  - hotspot: the page and the camera ports answer over the hotspot while a cable
+    is in, and "Turn Off" asks first;
+  - cameras: the shown SRT address carries the stream id the ingest asks for; the
+    page says at once that a network camera is away; saved size and frame rate
+    stay when an HDMI camera sends another mode for a while;
+  - start: a Start waits for a modem that is being set up, start at boot waits for
+    the first link and the receiver, and a refusal by the receiver is named;
+  - Wi-Fi: a saved network can move to another adapter, and a network's own
+    sign-in page opens from its row;
+  - page: smaller first load, reconnects at once after a lost link, keeps typed
+    values, sliders and switches as the operator set them, and starts in the
+    phone's language;
+  - updates: an ordinary curl library update no longer restarts the whole box, and
+    after a fall-back to an image before 2026.12 streams and update checks work
+    again.
+- **Build:** the same container recipe as image 12's, from a clean clone of that
+  commit.
+- **Engine contract:** the package depends on `cerastream (>= 2026.12.0)` and
+  `cerastream-ipc-1`. The engine pin below meets both.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261224T224657.549029e54_arm64.deb` | `b6c460624ba27f11d7964dc58e54159f7093b2097cc7b7551ba89b2b204e64bf` |
+
 ## Image 13 CeraUI (2026-12-24)
 
 The image after 12 replaces the CeraUI build of the
@@ -639,9 +675,37 @@ build is held by its row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261222T174252.9a22a0f4_arm64.deb` | `eac8a39bb29f648004bf34d7e3fef7de09b9ebaa0c83544f60ec105a5d3ea1b3` |
 
+## Downstream engine rebuild 2026.12.0+osb7 (2026-12-25)
+
+On arm64 the image now selects `cerastream` `2026.12.0+osb7`. amd64 keeps
+CeraLive's `2026.12.0`. It is the `+osb6` build below plus these fixes:
+
+- memory: freed video buffers go back to the system, so the engine no longer
+  grows with every stream;
+- camera over SRT: a pause between two dials of a camera app that is away;
+- links: the engine asks the local sender again every few seconds while nobody
+  answers, so the stream returns sooner after all links were gone;
+- settings: a change applied while the camera or the receiver is away keeps the
+  stream; one that needs the missing main camera of a picture in picture, or
+  that comes while the network camera on air sends nothing, is refused;
+- USB cameras: the chosen camera stays on air when its twin returns or another
+  one turns up in its place, is followed to a new port, gets more time to come
+  back, and opens at a size it has in a 480p stream;
+- sound: the microphone stays whole at a long audio delay.
+
+- **Source:** commit `7ea8797a32afd05bf9218d0cf3b9d38b5ca486a1`, on
+  `+osb6`'s `31bc56086214ecde4152548c16fa58f128c86502`.
+- **Build:** the same recipe as `+osb1`, with `SOURCE_DATE_EPOCH` set to the
+  commit time.
+- **Ordering:** `2026.12.0+osb6 < 2026.12.0+osb7 < 2026.12.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb7_arm64.deb` | `a946a9b4a05c6f8ef46e2c49626053c8a39d00bc0a23fd896c525a85686d934f` |
+
 ## Downstream engine rebuild 2026.12.0+osb6 (2026-12-22)
 
-On arm64 the image now selects `cerastream` `2026.12.0+osb6`. amd64 keeps
+On arm64 the image selected `cerastream` `2026.12.0+osb6`. amd64 keeps
 CeraLive's `2026.12.0`. It is the `+osb5` build below plus these fixes:
 
 - encoder: the burst when a picture returns after black is bounded, black is told
@@ -842,9 +906,29 @@ fixes and the adaptive bitrate recovery), and five engine fixes on top:
 |---|---|
 | `cerastream_2026.12.0+osb1_arm64.deb` | `afee1dbae40457af4c9403ed6db040e63a84d41276bb2e4d1fad951ef87e593f` |
 
+## Downstream srtla sender rebuild on 4.3.0, osb7 (2026-12-25)
+
+On arm64 the image now selects `srtla` `4.3.0+git20261224.25908c6.osb7`:
+the osb5 build below plus these fixes:
+
+- the first link that is back carries the stream at once;
+- a registration that got no answer is asked again;
+- a late acknowledgement of the previous session is not counted, and a resend the
+  receiver already has is not logged;
+- a link the receiver has no address for no longer blocks a reload of the others.
+
+- **Source:** commit `25908c61eed584183c3a771a4c03b5eb39c61577`,
+  which the version names.
+- **Build:** osb5's recipe, offline, twice, with identical packages.
+- **Ordering:** `4.3.0+git20261218.e4fa335.osb5 < 4.3.0+git20261224.25908c6.osb7 < 4.3.1`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `srtla_4.3.0+git20261224.25908c6.osb7_arm64.deb` | `cad4f2c9edb2be28a2f6385c0ebc785d5e3c962a80b8149d8d3fd8e4e1c23a9e` |
+
 ## Downstream srtla sender rebuild on 4.3.0, osb5 (2026-12-19)
 
-On arm64 the image now selects `srtla` `4.3.0+git20261218.e4fa335.osb5`, the
+On arm64 the image selected `srtla` `4.3.0+git20261218.e4fa335.osb5`, the
 fork's sender on CeraLive's v4.3.0. amd64 keeps CeraLive's `4.3.0`. Both
 architectures now carry the same upstream release, where arm64 was a 4.2.0
 rebuild before. The `+osb2` changes below are part of this build. It adds 95
