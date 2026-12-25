@@ -501,6 +501,76 @@ assess_boot() {
     bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
 }
 
+# Replace streaming binary $1 by one that answers --version the way $2 names. The
+# loader's words and exit codes are glibc's own; the crash is a real signal.
+stub_probe() {
+  case "$2" in
+    version-error)
+      cat > "$1" <<'SH'
+#!/bin/bash
+echo "$0: /lib/aarch64-linux-gnu/libc.so.6: version \`GLIBC_2.42' not found (required by $0)" >&2
+exit 1
+SH
+      ;;
+    symbol-error)
+      cat > "$1" <<'SH'
+#!/bin/bash
+echo "$0: symbol lookup error: $0: undefined symbol: srt_getsockstate" >&2
+exit 127
+SH
+      ;;
+    illegal-instruction) printf '#!/bin/bash\nkill -ILL $$\n' > "$1" ;;
+    engine)
+      cat > "$1" <<'SH'
+#!/bin/bash
+[[ "$*" == --version ]] || exit 2
+echo 'allocator policy enabled: PeriodicThresholds' >&2
+echo 'cerastream 2026.12.0+e132347'
+SH
+      ;;
+    sender)
+      cat > "$1" <<'SH'
+#!/bin/bash
+[[ "$*" == --version ]] || exit 2
+echo '4.3.0+git20261224.25908c6.osb7 [srtla_send]'
+SH
+      ;;
+  esac
+}
+
+@test "an engine or sender that cannot start is refused, whatever its loader says" {
+  local bin fault want
+  for bin in "$CERASTREAM_BIN" "$SRTLA_SEND_BIN"; do
+    for fault in version-error:1 symbol-error:127 illegal-instruction:132; do
+      stub_probe "$CERASTREAM_BIN" engine
+      stub_probe "$SRTLA_SEND_BIN" sender
+      stub_probe "$bin" "${fault%:*}"
+      want="FAIL: streaming binary '$bin' does not start (--version exit ${fault#*:}):"
+      run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+      echo "$bin $fault: $output"
+      [ "$status" -ne 0 ]
+      grep -Fq "$want" <<< "$output"
+      run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+      [ "$status" -ne 0 ]
+      run grep -q mark-good "$TEST_CALLS"
+      [ "$status" -eq 1 ]
+    done
+  done
+  grep -Fxq BOOT_B_LEFT=0 "$CERALIVE_BOOT_STATE_FILE"
+}
+
+@test "an engine and a sender that answer --version pass the probe and confirm the slot" {
+  stub_probe "$CERASTREAM_BIN" engine
+  stub_probe "$SRTLA_SEND_BIN" sender
+  run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -Fq "OK: streaming binary '$CERASTREAM_BIN' present and loads" <<< "$output"
+  grep -Fq "OK: streaming binary '$SRTLA_SEND_BIN' present and loads" <<< "$output"
+  bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh" --mark-good
+  grep -Fxq 'mark-good B' "$TEST_CALLS"
+}
+
 @test "health verdict does not confirm the slot before boot completion" {
   run bash "$ROOT/mkosi/runtime/ceralive-healthcheck.sh"
   [ "$status" -eq 0 ]

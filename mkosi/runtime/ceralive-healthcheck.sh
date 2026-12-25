@@ -19,9 +19,10 @@
 #      release that crashed every 20 s: Restart=always made each probe see a fresh
 #      process. A restart count never returns to 0 by waiting, so NRestarts>0
 #      fails at once.
-#   2. cerastream binary present + LOADS   — runs under a hard timeout; a dynamic
-#   3. srtla_send binary present + LOADS      loader failure (missing libsrt / wrong
-#                                            arch) is the canonical can't-encode
+#   2. cerastream binary present + LOADS   — --version under a hard timeout must
+#   3. srtla_send binary present + LOADS      exit 0; a dynamic loader failure
+#                                            (missing libsrt / wrong arch) or a
+#                                            crash is the canonical can't-encode
 #                                            signature → hard fail.
 #   4. SRT/SRTLA port reachable            — TCP connect to IRL_SERVER_HOST:PORT;
 #                                            WARN only, never fatal.
@@ -558,10 +559,11 @@ wait_confirmable() {
   done
 }
 
-# Steps 2 & 3 — a streaming binary exists, is executable, and its shared libs
-# resolve. We do NOT require a specific exit code (srtla_send has no --version and
-# prints usage to stderr); we DO fail on a loader error, which
-# is the real "boots but can't encode" signature.
+# Steps 2 & 3 — a streaming binary exists, is executable and starts. cerastream
+# and srtla_send both answer --version with exit 0 before they open a device, a
+# socket or a config, so any other exit is a binary that cannot run in this slot:
+# a missing library (127), library version (1) or symbol (127), an illegal
+# instruction (132). That is the real "boots but can't encode" signature.
 check_binary() {
   local bin="$1"
   local path out rc
@@ -578,6 +580,10 @@ check_binary() {
   fi
   if printf '%s' "${out}" | grep -qiE 'error while loading shared libraries|cannot open shared object'; then
     fail "streaming binary '${path}' cannot load its shared libraries (broken encode stack): ${out}"
+    return 1
+  fi
+  if [ "${rc}" -ne 0 ]; then
+    fail "streaming binary '${path}' does not start (--version exit ${rc}): ${out}"
     return 1
   fi
   log "OK: streaming binary '${path}' present and loads"

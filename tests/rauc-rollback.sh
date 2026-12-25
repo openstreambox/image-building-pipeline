@@ -198,8 +198,8 @@ exit 0
 EOF
   cat >"${bin}/srtla_send" <<'EOF'
 #!/usr/bin/env bash
-echo "usage: srtla_send PORT HOST PORT BINDFILE" >&2
-exit 1
+echo "4.3.0 [srtla_send] (mock healthy slot)"
+exit 0
 EOF
   chmod +x "${bin}"/*
 
