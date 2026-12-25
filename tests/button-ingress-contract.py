@@ -731,4 +731,59 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(rpc[0]), len(video[0]))
         self.assertLess(quiet[1], video[1])
 
+    async def test_backend_learns_the_real_visitor(self):
+        """Password checks take turns by visitor, so the address the backend
+        reads must be the front door's own, never one the browser sent."""
+        heads = []
+        async def backend(reader, writer):
+            with contextlib.suppress(asyncio.IncompleteReadError):
+                while True:
+                    heads.append(await reader.readuntil(b'\r\n\r\n'))
+                    # Like the real backend: a refused upgrade keeps the line open.
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno')
+                    if b'connection: close' in heads[-1].lower():
+                        break
+            writer.close()
+        plain = b'GET / HTTP/1.1\r\nHost: box.local\r\n'
+        def sent(head):
+            return [line for line in head.split(b'\r\n') if line.lower().startswith(b'x-ceralive-peer')]
+        async with Box([ETH7]) as box:
+            service = await asyncio.start_server(backend, '127.0.0.1', 0)
+            box.front.backend_address = service.sockets[0].getsockname()[:2]
+            async def ask(raw):
+                reader, writer = await asyncio.open_connection('127.0.0.1', box.ports[('eth7', '192.168.2.1')])
+                box.clients.append(writer)
+                writer.write(raw)
+                answer = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                return reader, writer, answer
+            for start in (plain, UPGRADE + b'Via: proxy\r\n'):
+                for forged in (b'', b'X-Ceralive-Peer: 192.0.2.9\r\n', b'x-ceralive-peer:192.0.2.9\r\n', b'X-CERALIVE-PEER:\t192.0.2.9\r\n'):
+                    with self.subTest(start=start[:7], forged=forged):
+                        heads.clear()
+                        await ask(start + forged + b'\r\n')
+                        self.assertEqual(sent(heads[0]), [b'X-Ceralive-Peer: 127.0.0.1'])
+            with self.subTest('no second request after a refused upgrade'):
+                for start in (UPGRADE + b'Via: proxy\r\n', UPGRADE.replace(b'GET', b'POST') + b'Content-Length: 0\r\n'):
+                    for together in (True, False):
+                        heads.clear()
+                        second = plain + b'X-Ceralive-Peer: 127.0.0.1\r\nX-Second: 1\r\n\r\n'
+                        reader, writer, _ = await ask(start + b'\r\n' + (second if together else b''))
+                        with contextlib.suppress(ConnectionError):
+                            if not together:
+                                writer.write(second)
+                                await writer.drain()
+                            self.assertIn(await asyncio.wait_for(reader.read(), 2), (b'', b'no'))
+                        await asyncio.sleep(0.05)
+                        self.assertEqual(len(heads), 1)
+            service.close()
+
+    def test_visitor_address_has_no_zone(self):
+        self.assertEqual(m.visitor('fe80::1%wlan0'), 'fe80::1')
+        self.assertEqual(m.visitor('192.0.2.7'), '192.0.2.7')
+
+    def test_request_line_holds_one_line(self):
+        for line in (b'GET /\nX-Ceralive-Peer:127.0.0.1\nA: HTTP/1.1', b'GET /\r HTTP/1.1', b'GET\t/ / HTTP/1.1'):
+            with self.assertRaises(ValueError):
+                m.parse_head(line + b'\r\nHost: box.local\r\n\r\n')
+
 if __name__ == '__main__': unittest.main()

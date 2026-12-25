@@ -30,6 +30,8 @@ def parse_head(raw):
         raise ValueError('header size/framing')
     lines = raw[:-4].decode('ascii').split('\r\n')
     method, target, version = lines[0].split(' ')
+    if any(ord(c) < 32 or c == '\x7f' for c in lines[0]):
+        raise ValueError('request line')
     if version != 'HTTP/1.1' or method == 'CONNECT' or not target.startswith('/') or target.startswith('//'):
         raise ValueError('request target')
     headers = {}
@@ -46,15 +48,31 @@ def parse_head(raw):
     return method, target, headers
 
 
+def upgrade(head):
+    """A request that can turn its connection into a tunnel."""
+    method, _, headers = head
+    return (method == 'GET' and headers.get('upgrade', '').lower() == 'websocket'
+            and 'upgrade' in [token.strip().lower() for token in headers.get('connection', '').split(',')]
+            and 'content-length' not in headers and 'transfer-encoding' not in headers)
+
+
+def visitor(peer):
+    """The peer's address as the backend compares it: no link name."""
+    return peer.partition('%')[0]
+
+
+def replaced(raw, name, value):
+    """The request head with exactly one line of this name: ours."""
+    start, *lines = raw[:-4].split(b'\r\n')
+    lines = [line for line in lines if line.partition(b':')[0].lower() != name.lower()]
+    return b'\r\n'.join([start, *lines, name + b': ' + value]) + b'\r\n\r\n'
+
+
 def privileged(head, direct, peer, cidr):
-    method, target, headers = head
-    if not direct or method != 'GET' or not RPC_TARGET.fullmatch(target):
+    _, target, headers = head
+    if not direct or not upgrade(head) or not RPC_TARGET.fullmatch(target):
         return False
     if any(k in ('forwarded', 'via', 'x-ceralive-button-path') or k.startswith('x-forwarded-') for k in headers):
-        return False
-    if headers.get('upgrade', '').lower() != 'websocket' or 'upgrade' not in [token.strip().lower() for token in headers.get('connection', '').split(',')]:
-        return False
-    if 'content-length' in headers or 'transfer-encoding' in headers:
         return False
     try:
         address = ipaddress.ip_address(peer)
@@ -506,6 +524,7 @@ class FrontDoor:
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             head = parse_head(raw)
             rpc = head[1].partition('?')[0] == '/ws'
+            tunnel = upgrade(head)
             peer = writer.get_extra_info('peername')[0]
             local = writer.get_extra_info('sockname')[0]
             if self.drain_events():
@@ -524,11 +543,12 @@ class FrontDoor:
                 raw = raw[:-2] + b'X-Ceralive-Button-Path: ' + evidence.encode() + b'\r\n\r\n'
             else:
                 upstream, backend = await asyncio.wait_for(asyncio.open_connection(*self.backend_address, limit=HEADER_LIMIT), 3)
+                # The backend takes password checks in turn by visitor.
+                raw = replaced(raw, b'X-Ceralive-Peer', visitor(peer).encode())
                 # Ordinary HTTP is one request per connection. An ordinary WS
                 # remains ordinary for its entire lifetime, never reclassified.
-                if head[2].get('upgrade', '').lower() != 'websocket':
-                    lines = raw[:-4].split(b'\r\n')
-                    raw = b'\r\n'.join([lines[0]] + [x for x in lines[1:] if not x.lower().startswith(b'connection:')]) + b'\r\nConnection: close\r\n\r\n'
+                if not tunnel:
+                    raw = replaced(raw, b'Connection', b'close')
             basis.writers.add(backend)
             if self.drain_events():
                 self.schedule()
@@ -541,19 +561,24 @@ class FrontDoor:
                 return
             backend.write(raw)
             await asyncio.wait_for(backend.drain(), 5)
-            if not trusted:
+            if not tunnel:
                 # HTTP POST bodies must flow before the backend can respond.
                 pumps.append(asyncio.create_task(pump(reader, backend)))
             # Inspect upstream response before tunnelling: no second HTTP request
-            # may reach the private endpoint after a rejected upgrade.
+            # may reach the backend after a rejected upgrade, unseen by us.
             # A modem's own page, fetched for the browser, may take 15 s.
             response = await asyncio.wait_for(upstream.readuntil(b'\r\n\r\n'), 20)
             writer.write(response)
             await asyncio.wait_for(writer.drain(), 5)
-            if trusted and not response.startswith(b'HTTP/1.1 101 '):
+            accepted = response.startswith(b'HTTP/1.1 101 ')
+            if trusted and not accepted:
                 return
-            if trusted:
+            if tunnel and accepted:
                 pumps.append(asyncio.create_task(pump(reader, backend)))
+            elif tunnel:
+                # Refused: the answer still goes out, but the backend keeps the
+                # line open, so whatever the visitor sends next ends it here.
+                pumps.append(asyncio.create_task(reader.read(1)))
             pumps.append(asyncio.create_task(pump(upstream, writer)))
             await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
