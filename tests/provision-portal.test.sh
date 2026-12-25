@@ -282,6 +282,17 @@ for old_hex in '#0b1220' '#121a2b' '#243049' '#3b82f6' '#0d1526' '#2b3a57' '#9fb
 done
 
 # ===========================================================================
+echo "== Scenario B1: a network name cannot put markup into the pages =="
+reset_state
+printf '%s\n' 'A<B>&"C' >"$(state_file scan.txt)"
+printf 'ssid=CeraLive-Setup-f00d\ngateway=192.168.42.1\n' >"$(state_file portal-active)"
+MARKUP_GET="$(printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' | bash "${PORTAL}" serve 2>/dev/null)"
+grep -qF '<option value="A&lt;B&gt;&amp;&quot;C">' <<<"${MARKUP_GET}" && pass "scanned name is escaped in the list" || fail "scanned name is escaped in the list"
+MARKUP_BODY='ssid=A%3CB%3E%26%22C&psk=hunter2pass'
+MARKUP_POST="$(printf 'POST / HTTP/1.1\r\nContent-Length: %s\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n%s' "${#MARKUP_BODY}" "${MARKUP_BODY}" | bash "${PORTAL}" serve 2>/dev/null)"
+grep -qF 'Connecting to A&lt;B&gt;&amp;&quot;C' <<<"${MARKUP_POST}" && pass "submitted name is escaped on the connecting page" || fail "submitted name is escaped on the connecting page"
+
+# ===========================================================================
 echo "== Scenario B2: missing artwork still serves the setup form =="
 MISSING_OUT="$(printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' | CERALIVE_PORTAL_MARK_SVG=/nonexistent bash "${PORTAL}" serve 2>/dev/null)"
 grep -qF '<form method="POST"' <<<"${MISSING_OUT}" && pass "missing mark keeps the form" || fail "missing mark keeps the form"

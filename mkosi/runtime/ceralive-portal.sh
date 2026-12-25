@@ -70,10 +70,11 @@ PORTAL_MARK_MAX_BYTES=65536
 # HTML-escape untrusted text (scanned SSIDs, submitted values) before echoing it back.
 html_escape() {
   local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
+  # Quoted replacements: since Bash 5.2 a bare & there means the matched text.
+  s=${s//&/"&amp;"}
+  s=${s//</"&lt;"}
+  s=${s//>/"&gt;"}
+  s=${s//\"/"&quot;"}
   printf '%s' "${s}"
 }
 
