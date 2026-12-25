@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -785,5 +786,75 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         for line in (b'GET /\nX-Ceralive-Peer:127.0.0.1\nA: HTTP/1.1', b'GET /\r HTTP/1.1', b'GET\t/ / HTTP/1.1'):
             with self.assertRaises(ValueError):
                 m.parse_head(line + b'\r\nHost: box.local\r\n\r\n')
+
+    async def test_one_visitor_cannot_take_every_place(self):
+        async with Box([ETH7]) as box:
+            port = box.ports[('eth7', '192.168.2.1')]
+            async def connect(address, raw=b''):
+                reader, writer = await asyncio.open_connection('127.0.0.1', port, local_addr=(address, 0))
+                box.clients.append(writer)
+                writer.write(raw)
+                return reader, writer
+            async def page(address):
+                """A page's socket, or None when the front door had no place."""
+                try:
+                    reader, writer = await connect(address, UPGRADE + b'\r\n')
+                    await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    return reader, writer
+                except (OSError, asyncio.IncompleteReadError):
+                    return None
+            early = await page('127.0.0.2')
+            for _ in range(2 * m.MAX_CONNECTIONS):
+                await connect('127.0.0.9')
+            await asyncio.sleep(0.2)
+            self.assertLessEqual(len(box.front.tasks), m.MAX_CONNECTIONS)
+            # A newcomer gets in, more than once, and nobody else pays for it.
+            for address in ('127.0.0.2', '127.0.0.3', '127.0.0.3', '127.0.0.3'):
+                late = await page(address)
+                self.assertIsNotNone(late)
+                self.assertTrue(await box.alive(*late))
+                self.assertLessEqual(len(box.front.tasks), m.MAX_CONNECTIONS)
+            self.assertTrue(await box.alive(*early))
+            # The crowd's own next one finds the door full.
+            self.assertIsNone(await page('127.0.0.9'))
+
+    async def test_unfinished_tls_visitor_takes_a_place(self):
+        """An open handshake costs as much memory as a page. Uncounted, a few
+        hundred of them took the front door past its memory limit."""
+        with tempfile.TemporaryDirectory() as directory:
+            cert, key = directory + '/box.crt', directory + '/box.key'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=box.local',
+                            '-days', '2', '-keyout', key, '-out', cert], check=True, capture_output=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            trust = ssl.create_default_context(cafile=cert)
+        async with Box([ETH7]) as box:
+            box.front.event_fence()
+            box.front.contexts = [(443, context)]
+            await box.front.reconcile()
+            port = box.ports[('eth7', '192.168.2.1')]
+            for _ in range(m.MAX_CONNECTIONS + 20):
+                box.clients.append((await asyncio.open_connection('127.0.0.1', port, local_addr=('127.0.0.9', 0)))[1])
+            await asyncio.sleep(0.2)
+            self.assertEqual(len(box.front.tasks), m.MAX_CONNECTIONS)
+            reader, writer = await asyncio.open_connection('127.0.0.1', port, ssl=trust, server_hostname='box.local', local_addr=('127.0.0.2', 0))
+            box.clients.append(writer)
+            writer.write(UPGRADE + b'\r\n')
+            self.assertTrue((await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)).startswith(b'HTTP/1.1 101 '))
+            self.assertTrue(await box.alive(reader, writer))
+            # Gone visitors leave their places free at once.
+            for client in box.clients:
+                client.close()
+            for _ in range(20):
+                await asyncio.sleep(0.05)
+            self.assertFalse(box.front.places)
+
+    def test_one_source_is_an_address_or_an_ipv6_network(self):
+        self.assertEqual(m.source('192.0.2.7'), '192.0.2.7')
+        self.assertNotEqual(m.source('192.0.2.7'), m.source('192.0.2.8'))
+        self.assertEqual(m.source('2001:db8:0:1::5%eth0'), m.source('2001:db8:0:1:9::6'))
+        self.assertNotEqual(m.source('2001:db8:0:1::5'), m.source('2001:db8:0:2::5'))
+        # Every neighbour is in fe80::/64, so there the address counts.
+        self.assertNotEqual(m.source('fe80::5%eth0'), m.source('fe80::6%eth0'))
 
 if __name__ == '__main__': unittest.main()

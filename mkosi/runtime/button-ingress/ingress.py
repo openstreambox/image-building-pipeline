@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Bounded, device-bound HTTP/WebSocket front door. Linux, stdlib only."""
 import asyncio
+import collections
 import ipaddress
 import json
 import logging
@@ -59,6 +60,15 @@ def upgrade(head):
 def visitor(peer):
     """The peer's address as the backend compares it: no link name."""
     return peer.partition('%')[0]
+
+
+def source(peer):
+    """Who holds a place: one address, or one routed IPv6 network, in which a
+    single phone may take any number of addresses."""
+    address = ipaddress.ip_address(visitor(peer))
+    if address.version == 4 or address.is_link_local:
+        return str(address)
+    return str(ipaddress.ip_network((address, 64), strict=False))
 
 
 def replaced(raw, name, value):
@@ -311,6 +321,7 @@ class FrontDoor:
         self.epoch = 0
         self.contexts = contexts
         self.tasks = set()
+        self.places = {}
         self.trusted_ready = False
         self.dirty = False
         self.events = 0
@@ -447,9 +458,8 @@ class FrontDoor:
                     try:
                         sock = bound_socket(basis.family, basis.name, basis.local, port, index=basis.index)
                         server = await asyncio.start_server(
-                            lambda r, w, b=basis: self.accept(r, w, b),
-                            sock=sock, ssl=context, limit=HEADER_LIMIT,
-                            **({'ssl_handshake_timeout': 5} if context else {}))
+                            lambda r, w, b=basis, c=context: self.accept(r, w, b, c),
+                            sock=sock, limit=HEADER_LIMIT)
                         if epoch != self.epoch:
                             server.close()
                             return
@@ -488,20 +498,38 @@ class FrontDoor:
         if not self.bases or not self.trusted_ready:
             self.schedule()
 
-    async def accept(self, reader, writer, basis):
+    def place(self, task, writer, owner):
+        """Take one of the places. When all are taken, the source with the most
+        gives up its newest one, unless the newcomer would then hold as many."""
+        if len(self.places) >= MAX_CONNECTIONS:
+            held = collections.Counter(who for who, _ in self.places.values())
+            largest, count = held.most_common(1)[0]
+            if count <= held[owner] + 1:
+                return False
+            newest = next(t for t in reversed(self.places) if self.places[t][0] == largest)
+            self.places.pop(newest)[1].transport.abort()
+            newest.cancel()
+        self.places[task] = owner, writer
+        return True
+
+    async def accept(self, reader, writer, basis, context=None):
         task = asyncio.current_task()
         if basis.alive and not basis.admits():
             self.retire(basis)
             self.schedule()
-        if len(self.tasks) >= MAX_CONNECTIONS or not basis.alive:
+        address = writer.get_extra_info('peername')
+        # No address: the visitor hung up before its turn came.
+        if not basis.alive or not address or not self.place(task, writer, source(address[0])):
             writer.close()
             return
+        peer = address[0]
         self.tasks.add(task)
         basis.tasks.add(task)
         basis.writers.add(writer)
         backend = None
         pumps = []
         rpc = False
+        opened = not context
         moved = 0
         async def pump(source, sink):
             nonlocal moved
@@ -521,11 +549,16 @@ class FrontDoor:
                 sink.write(data)
                 await asyncio.wait_for(sink.drain(), 10)
         try:
+            if context:
+                # Here, not in the listener: an unfinished handshake costs as
+                # much as a page, so it needs a place too. Nothing may await
+                # before this, or the first bytes are read as plain text.
+                await writer.start_tls(context, ssl_handshake_timeout=5)
+                opened = True
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             head = parse_head(raw)
             rpc = head[1].partition('?')[0] == '/ws'
             tunnel = upgrade(head)
-            peer = writer.get_extra_info('peername')[0]
             local = writer.get_extra_info('sockname')[0]
             if self.drain_events():
                 self.schedule()
@@ -592,7 +625,17 @@ class FrontDoor:
                     basis.writers.discard(w)
             basis.tasks.discard(task)
             self.tasks.discard(task)
-            await asyncio.gather(*pumps, return_exceptions=True)
+            try:
+                await asyncio.gather(*pumps, return_exceptions=True)
+                # A visitor that never takes the end keeps its place till then.
+                # A failed handshake has no end to take, nor any word of it.
+                if opened:
+                    await asyncio.wait_for(writer.wait_closed(), 30)
+            except (OSError, asyncio.TimeoutError):
+                pass
+            finally:
+                writer.transport.abort()
+                self.places.pop(task, None)
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
