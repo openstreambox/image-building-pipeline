@@ -149,8 +149,10 @@ class Box:
     replaced, so the same harness exercises the real admission, Unix/TCP
     tunnels and session lifetime code for whichever ingress is loaded.
     """
-    def __init__(self, links):
+    def __init__(self, links, points=()):
         self._links = links
+        self.points = set(points)
+        self.refused = set()
         self.directory = None
         self.datagrams = collections.deque()
         self.ports = {}
@@ -161,6 +163,8 @@ class Box:
         self.stack = contextlib.ExitStack()
         real_socket = socket.socket
         def bound(family, name, address, port, factory=None, index=0):
+            if (name, address) in self.refused:
+                raise OSError(errno.EADDRINUSE, 'in use')
             sock = real_socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.bind(('127.0.0.1', 0))
             sock.listen(64)
@@ -168,7 +172,8 @@ class Box:
             self.ports[(name, address)] = sock.getsockname()[1]
             return sock
         eligible, privileged = m.eligible, m.privileged
-        for target, value in [('bound_socket', bound), ('eligible', lambda link, physical: eligible(link, True)),
+        for target, value in [('bound_socket', bound), ('access_points', lambda indexes: self.points & set(indexes)),
+                              ('eligible', lambda link, physical: eligible(link, True)),
                               # Loopback stands in for the LAN peer 192.168.2.4.
                               ('privileged', lambda head, direct, peer, cidr: privileged(head, direct, '192.168.2.4', cidr))]:
             self.stack.enter_context(patch.object(m, target, value))
@@ -447,6 +452,117 @@ class Scope(unittest.IsolatedAsyncioTestCase):
             # Admission while withheld stays ordinary for its whole lifetime.
             await box.session()
             self.assertEqual(len(box.unix_heads), 1)
+
+
+class Hotspot(unittest.IsolatedAsyncioTestCase):
+    """People on the box's hotspot reach the page at its other addresses too."""
+    GUEST = ('clap-wlan0', '192.168.2.1')
+
+    @staticmethod
+    def listening(box):
+        return {(b.name, b.local) for b in box.front.bases.values() if b.listeners}
+
+    async def test_only_on_the_hotspot_link(self):
+        own = {('eth7', '192.168.2.1'), ('eth7', 'fe80::1'), ('wlan1', '10.0.0.1'), ('clap-wlan0', '10.42.0.1')}
+        lo = dict(link('lo', 1, '127.0.0.1/8'), link_type='loopback')
+        vpn = dict(link('tun0', 5, '100.64.0.9/32'), link_type='none')
+        async with Box([lo, ETH7, vpn, WLAN1, CLAP], points=[9]) as box:
+            own |= {('lo', '127.0.0.1'), ('tun0', '100.64.0.9')}
+            self.assertEqual(self.listening(box), own | {self.GUEST, ('clap-wlan0', '10.0.0.1'), ('clap-wlan0', '100.64.0.9')})
+        # The same links and addresses while the radio is somebody's client.
+        async with Box([lo, ETH7, vpn, WLAN1, CLAP]) as box:
+            self.assertEqual(self.listening(box), own)
+        # An access point in a bridge is not the box's own hotspot link.
+        async with Box([ETH7, dict(CLAP, master='br0')], points=[9]) as box:
+            self.assertNotIn(self.GUEST, self.listening(box))
+
+    async def test_never_button_evidence(self):
+        async with Box([ETH7, CLAP], points=[9]) as box:
+            guest = await box.session(address=self.GUEST)
+            self.assertTrue(box.front.trusted_ready)
+            self.assertEqual(box.unix_heads, [])
+            await box.session(address=('clap-wlan0', '10.42.0.1'))
+            self.assertEqual(len(box.unix_heads), 0)  # The stand-in peer is in the cable's network.
+            await box.session()
+            self.assertEqual(len(box.unix_heads), 1)
+            self.assertTrue(await box.alive(*guest))
+
+    async def test_ends_with_either_address(self):
+        cases = {
+            'hotspot address removed': (addr_msg(m.RTM_DELADDR, 9, '10.42.0.1', 24), [ETH7, dict(CLAP, addr_info=[])]),
+            'hotspot down': (link_msg(m.RTM_NEWLINK, 9, 'clap-wlan0', up=False), [ETH7, dict(CLAP, flags=[])]),
+            'hotspot removed': (link_msg(m.RTM_DELLINK, 9, 'clap-wlan0'), [ETH7]),
+            'cable address removed': (addr_msg(m.RTM_DELADDR, 7, '192.168.2.1', 24), [dict(ETH7, addr_info=[]), CLAP]),
+            'cable link down': (link_msg(m.RTM_NEWLINK, 7, 'eth7', up=False), [dict(ETH7, addr_info=[], flags=[]), CLAP]),
+        }
+        for name, (event, after) in cases.items():
+            with self.subTest(name):
+                async with Box([ETH7, CLAP], points=[9]) as box:
+                    guest = await box.session(address=self.GUEST)
+                    box.events(link_msg(m.RTM_NEWLINK, 8, 'wlan1'))
+                    self.assertTrue(await box.alive(*guest))
+                    box.events(event)
+                    # In the callback that saw the event, before any dump.
+                    self.assertNotIn(self.GUEST, self.listening(box))
+                    self.assertFalse(await box.alive(*guest))
+                    box.links = after
+                    await box.front.reconcile()
+                    self.assertNotIn(self.GUEST, self.listening(box))
+
+    async def test_new_cable_address_is_followed(self):
+        async with Box([ETH7, CLAP], points=[9]) as box:
+            box.events(addr_msg(m.RTM_DELADDR, 7, '192.168.2.1', 24), addr_msg(m.RTM_NEWADDR, 7, '172.16.0.7', 16))
+            box.links = [link('eth7', 7, '172.16.0.7/16'), CLAP]
+            await box.front.reconcile()
+            self.assertEqual(self.listening(box), {('eth7', '172.16.0.7'), ('clap-wlan0', '10.42.0.1'), ('clap-wlan0', '172.16.0.7')})
+
+    async def test_radio_turned_client_admits_nobody(self):
+        # Before any event, and with the same name and address.
+        async with Box([ETH7, CLAP], points=[9]) as box:
+            box.points.clear()
+            reader, writer = await asyncio.open_connection('127.0.0.1', box.ports[self.GUEST])
+            box.clients.append(writer)
+            self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+            self.assertNotIn(self.GUEST, self.listening(box))
+            self.assertIn(('clap-wlan0', '10.42.0.1'), self.listening(box))
+            box.front.schedule.assert_called_once_with()
+
+    async def test_two_modems_with_one_address(self):
+        modems = [link('usb0', 21, '192.168.8.100/24'), link('usb1', 22, '192.168.8.100/24')]
+        async with Box([*modems, CLAP], points=[9]) as box:
+            self.assertTrue(box.front.trusted_ready)
+            self.assertIn(('clap-wlan0', '192.168.8.100'), self.listening(box))
+            for index, left in [(21, modems[1:]), (22, [])]:
+                box.links = [*left, CLAP]
+                box.events(link_msg(m.RTM_DELLINK, index, f'usb{index - 21}'))
+                await box.front.reconcile()
+                self.assertEqual(('clap-wlan0', '192.168.8.100') in self.listening(box), bool(left))
+
+    async def test_failed_bind_costs_nothing_else(self):
+        box = Box([ETH7, CLAP], points=[9])
+        box.refused = {self.GUEST}
+        with self.assertLogs(level='ERROR'):
+            async with box:
+                self.assertTrue(box.front.trusted_ready)
+                await box.session()
+                self.assertEqual(len(box.unix_heads), 1)
+
+    def test_access_point_query(self):
+        def generic(family, *found):
+            return message(family, b'\0' * 4 + b''.join(found))
+        name = generic(m.GENL_ID_CTRL, rta(2, b'nl80211\0'), rta(1, struct.pack('=H', 31)))
+        error = message(2, struct.pack('=i', -19) + b'\0' * 16)
+        def mode(kind):
+            return generic(31, rta(3, struct.pack('=I', 9)), rta(5, struct.pack('=I', kind)))
+        for replies, points in [([name, mode(3), mode(2), error], {7}), ([error], set()), ([name, generic(31), mode(4), mode(1)], set()),
+                                ([name, mode(3), OSError('lost')], set()), ([name, generic(31, rta(5, b'\3'))], set()), ([b''], set())]:
+            sock = Mock()
+            sock.__enter__, sock.__exit__ = lambda self: sock, lambda *a: False
+            sock.recv.side_effect = replies
+            with patch.object(m.socket, 'socket', return_value=sock), patch.object(m.logging, 'exception'):
+                self.assertEqual(m.access_points([7, 8, 9]), points)
+        with patch.object(m.socket, 'socket', side_effect=OSError('denied')), patch.object(m.logging, 'exception'):
+            self.assertEqual(m.access_points([7]), set())
 
 
 class Transport(unittest.IsolatedAsyncioTestCase):

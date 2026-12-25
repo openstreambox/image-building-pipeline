@@ -82,6 +82,9 @@ IFLA_IFNAME, IFLA_MASTER, IFLA_LINKINFO, IFLA_INFO_KIND = 3, 10, 18, 1
 IFA_ADDRESS, IFA_LOCAL, IFA_FLAGS = 1, 2, 8
 IFF_UP, ARPHRD_ETHER = 0x1, 1
 IFA_F_DADFAILED, IFA_F_TENTATIVE = 0x08, 0x40
+# Generic netlink: which links are access points.
+NETLINK_GENERIC, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_ID, CTRL_ATTR_FAMILY_NAME = 16, 16, 3, 1, 2
+NL80211_CMD_GET_INTERFACE, NL80211_ATTR_IFINDEX, NL80211_ATTR_IFTYPE, NL80211_IFTYPE_AP = 5, 3, 5, 3
 
 
 def attributes(data, offset):
@@ -158,6 +161,43 @@ def parse_event(kind, body):
     raise ValueError('unexpected netlink message')
 
 
+def access_points(indexes):
+    """The links among these that the kernel runs as an access point right now.
+
+    Asked of nl80211, because neither a name nor an address tells: a radio
+    changes between client and hotspot under one name, and a venue's DHCP
+    server can hand out any address, also the hotspot's. No answer means no
+    access point; it must never cost the box its other listeners.
+    """
+    found = set()
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC) as sock:
+            sock.settimeout(1)
+
+            def ask(family, command, kind, value):
+                body = struct.pack('=BBHHH', command, 1, 0, 4 + len(value), kind) + value
+                body += bytes(-len(body) % 4)
+                sock.send(struct.pack('=IHHII', 16 + len(body), family, 1, 0, 0) + body)
+                reply = sock.recv(65536)
+                length, answered = struct.unpack_from('=IH', reply)
+                # An error reply: no such family, or not a Wi-Fi link.
+                return attributes(reply[:length], 20) if answered == family else {}
+
+            family = single(ask(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME, b'nl80211\0'),
+                            CTRL_ATTR_FAMILY_ID, 2)
+            if family is None:
+                return found
+            for index in indexes:
+                mode = single(ask(struct.unpack_from('=H', family)[0], NL80211_CMD_GET_INTERFACE,
+                                  NL80211_ATTR_IFINDEX, struct.pack('=I', index)), NL80211_ATTR_IFTYPE, 4)
+                if mode is not None and struct.unpack_from('=I', mode)[0] == NL80211_IFTYPE_AP:
+                    found.add(index)
+    except (OSError, ValueError, struct.error):
+        logging.exception('access point query unavailable')
+        return set()
+    return found
+
+
 def dump_addresses():
     """A complete address dump, or an exception.
 
@@ -200,6 +240,9 @@ class Basis:
             return False
         return deleted or unusable or prefixlen != self.prefixlen
 
+    def admits(self):
+        return True
+
     def retire(self):
         self.alive = False
         for listener in self.listeners.values():
@@ -211,6 +254,34 @@ class Basis:
         self.listeners.clear()
         self.writers.clear()
         self.tasks.clear()
+
+
+class GuestBasis(Basis):
+    """Another address of the box, answered only for the people on its hotspot.
+
+    They already have the page at the hotspot's own address. The socket is
+    bound to the hotspot's link, so nobody on the other address's link gets in
+    here, and it never carries button evidence. It ends with either address.
+    """
+    def __init__(self, hotspot, target):
+        self.hotspot, self.target = hotspot, target
+        self.name, self.index = hotspot.name, hotspot.index
+        self.family, self.local, self.cidr = target.family, target.local, target.cidr
+        self.direct = False
+        # Without the target's link: two modems can hand out the same address,
+        # and the hotspot's link can listen on it only once.
+        self.key = (hotspot.key, target.address)
+        self.alive = True
+        self.listeners = {}
+        self.writers = set()
+        self.tasks = set()
+
+    def affected(self, event):
+        return self.hotspot.affected(event) or self.target.affected(event)
+
+    def admits(self):
+        # The radio may have become a client an instant ago.
+        return self.index in access_points([self.index])
 
 
 class FrontDoor:
@@ -312,6 +383,17 @@ class FrontDoor:
                     continue
                 basis = Basis(link, addr, physical)
                 wanted.setdefault(basis.key, basis)
+        addresses = [basis for basis in wanted.values()
+                     if basis.family == socket.AF_INET and not basis.address.is_loopback]
+        hotspots = [basis for basis in addresses if basis.direct]
+        points = access_points({basis.index for basis in hotspots}) if hotspots else ()
+        for hotspot in hotspots:
+            if hotspot.index in points:
+                own = {basis.address for basis in addresses if basis.index == hotspot.index}
+                for target in addresses:
+                    if target.address not in own:
+                        guest = GuestBasis(hotspot, target)
+                        wanted.setdefault(guest.key, guest)
         return wanted
 
     async def reconcile(self):
@@ -355,7 +437,8 @@ class FrontDoor:
                             continue
                         basis.listeners[port] = server
                     except OSError:
-                        failed = True
+                        # A guest listener says nothing about the direct ones.
+                        failed = failed or not isinstance(basis, GuestBasis)
                         logging.exception('listener unavailable for %s %s:%s', basis.name, basis.local, port)
             if not self.drain_events() and not self.dirty:
                 self.trusted_ready = not failed
@@ -386,6 +469,9 @@ class FrontDoor:
 
     async def accept(self, reader, writer, basis):
         task = asyncio.current_task()
+        if basis.alive and not basis.admits():
+            self.retire(basis)
+            self.schedule()
         if len(self.tasks) >= MAX_CONNECTIONS or not basis.alive:
             writer.close()
             return

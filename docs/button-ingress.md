@@ -20,6 +20,37 @@ and unknown links stay password-only. Incoming VPN packets addressed to a LAN
 address cannot reach the device-bound LAN listener. Routed physical networks
 outside the listener's subnet also remain password-only.
 
+### The box's other addresses, on its hotspot
+
+People on the box's own hotspot also reach the page at the box's other IPv4
+addresses, for example a bookmark at the cable address. They already have the
+same page at the hotspot's address, so nobody new gets in. For every eligible
+link that is an access point, one more listener per such address is bound to
+**the hotspot's link**. Loopback addresses are left out. Nobody on the other
+address's link can use it: a stranger on the cable, on a venue's Wi-Fi or
+behind a modem still reaches only the address of the link they arrive on.
+
+- Password-only, always. These listeners never carry button evidence.
+- The kernel says what an access point is (nl80211 interface type), not the
+  name or address: a radio changes between client and hotspot under one name,
+  and a venue's DHCP server can hand out the hotspot's address. It is asked
+  with each snapshot, and again for each connection to such a listener. If the
+  link is no access point any more, the connection is closed unanswered and the
+  listener goes. No answer from the kernel counts as no access point.
+- A listener ends with the hotspot's address or link and with the other
+  address or its link, in the callback that reads the event, like every basis.
+- A failed bind here is logged and neither withholds trusted admission nor
+  causes retries.
+
+Dropping the device binding instead would open every address to every link. A
+redirect in the packet filter would need network administration rights and make
+the connection look like a direct one. A redirect answer would lose the
+sign-in and the certificate decision, which browsers keep per address.
+An address leaves the box with its cable; then only the hotspot's own address
+and the box's name work.
+
+### Events
+
 The netlink subscription precedes the initial snapshot. Each listener address
 is a trust basis: interface index, name, admin-up state, Ethernet or not,
 enslaved or not, link kind, address family, address and prefix length. Link
@@ -118,7 +149,10 @@ packets arriving on a second veth. This verifies the real SO_BINDTODEVICE
 operation; a veth is deliberately not production-eligible. It then runs the
 front door on real kernel rtnetlink events: a session survives a new interface,
 another address, removal of another interface and its own MTU change, and
-closes on removal of its own address and on its link going down. The Bats wrapper
+closes on removal of its own address and on its link going down. A phone on a
+stand-in hotspot link then opens the page and a WebSocket at the cable address
+on 80 and 443, while the cable and modem sides reach only their own address,
+also after the address changes and after the radio became a client. The Bats wrapper
 requires passwordless isolated namespaces when CERALIVE_RUN_BUTTON_NETNS=required.
 It skips with a reason otherwise. No physical board is required.
 
@@ -131,6 +165,9 @@ Before release, on **both ROCK 5B+ and Orange Pi 5 Plus**:
 - Confirm direct Ethernet and Wi-Fi station/AP button admission, physical tap
   confirmation, cancellation and deadline handling. Repeat while live without
   permitting short shutdown. Verify the separate power-board/LED prerequisites.
+- With the hotspot on and a cable in, open the page from a phone on the hotspot
+  at the cable address on 80 and 443. From the cable side the hotspot's address
+  must not answer. Turn the hotspot off: only the link's own listeners remain.
 - Try an overlapping-subnet VPN, bridge, IPv6-only client, relay, public reserved
   metadata and LAN proxy with empty/nonempty forwarding headers: no button
   admission. Keep headerless-LAN-proxy limitations explicit.
