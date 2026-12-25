@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry an unconfirmed system update only while idle
+After=ceralive-healthcheck.service ceralive-mark-good.service
+ConditionPathIsMountPoint=/boot
+ConditionPathExists=/boot/boot_state.txt
+ConditionPathExists=/etc/ceralive/os-release-version
+ConditionPathExists=!/etc/ceralive/boot-confirmed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/ceralive/ceralive-trial-retry

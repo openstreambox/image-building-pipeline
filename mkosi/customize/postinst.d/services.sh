@@ -589,6 +589,9 @@ setup_boot_healthcheck() {
   install -m 0755 "${src}/ceralive-healthcheck.sh" /usr/local/bin/ceralive-healthcheck.sh
   install -m 0644 "${src}/ceralive-healthcheck.service" /etc/systemd/system/ceralive-healthcheck.service
   install -m 0644 "${src}/ceralive-mark-good.service" /etc/systemd/system/ceralive-mark-good.service
+  install -D -m 0755 "${src}/ceralive-trial-retry.py" /usr/libexec/ceralive/ceralive-trial-retry
+  install -m 0644 "${src}"/ceralive-trial-retry.{service,timer} /etc/systemd/system/
+  enable_service ceralive-trial-retry.timer
   enable_service ceralive-mark-good.service
   enable_service ceralive-healthcheck.service
   [[ -f "${src}/ceralive-partlabel-guard.service" ]] \

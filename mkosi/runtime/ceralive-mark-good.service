@@ -7,6 +7,8 @@ After=boot-complete.target
 Type=oneshot
 # Keep boot-scoped markers and kernel confirmation together with RAUC success.
 ExecStart=/usr/local/bin/ceralive-healthcheck.sh --mark-good
+# This root survives ordinary restarts and is replaced by the next bundle.
+ExecStartPost=/usr/bin/touch /etc/ceralive/boot-confirmed
 # The fallback hold counts this boot later, once it has stayed up:
 # ceralive-slot-sync-observe.timer, or a mirror or kernel stage after that.
 RemainAfterExit=yes

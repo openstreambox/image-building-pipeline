@@ -540,9 +540,12 @@ assess_boot() {
   units="$root/etc/systemd/system"
   mkdir -p "$units" "$root/usr/local/bin" "$root/usr/bin" "$root/usr/libexec/ceralive"
   cp "$ROOT/mkosi/runtime/ceralive-"{healthcheck,mark-good}.service "$units/"
+  cp "$ROOT/mkosi/runtime/ceralive-trial-retry."{service,timer} "$units/"
   cp /usr/lib/systemd/system/boot-complete.target "$units/"
+  touch "$root/usr/bin/touch" "$root/usr/libexec/ceralive/ceralive-trial-retry"
+  chmod +x "$root/usr/bin/touch" "$root/usr/libexec/ceralive/ceralive-trial-retry"
   local name
-  for name in basic.target sysinit.target shutdown.target multi-user.target; do
+  for name in basic.target sysinit.target shutdown.target multi-user.target timers.target; do
     printf '[Unit]\nDescription=Fixture target\n' > "$units/$name"
   done
   for name in ceralive NetworkManager; do
@@ -551,9 +554,11 @@ assess_boot() {
   touch "$root/usr/local/bin/ceralive-healthcheck.sh" "$root/usr/bin/true"     "$root/usr/libexec/ceralive/ceralive-slot-sync"
   chmod +x "$root/usr/local/bin/ceralive-healthcheck.sh" "$root/usr/bin/true"     "$root/usr/libexec/ceralive/ceralive-slot-sync"
   systemctl --root="$root" enable ceralive-healthcheck.service ceralive-mark-good.service
+  systemctl --root="$root" enable ceralive-trial-retry.timer
+  [ -L "$units/timers.target.wants/ceralive-trial-retry.timer" ]
   [ -L "$units/boot-complete.target.requires/ceralive-healthcheck.service" ]
   [ -L "$units/multi-user.target.wants/ceralive-mark-good.service" ]
-  run systemd-analyze --man=no --root="$root" verify multi-user.target ceralive-mark-good.service
+  run systemd-analyze --man=no --root="$root" verify multi-user.target ceralive-mark-good.service ceralive-trial-retry.timer
   [ "$status" -eq 0 ]
   # An inverse edge must close a cycle: proves the edges are in the loaded graph.
   local edge
@@ -1245,4 +1250,16 @@ older_backend_slow_guards() {
   [[ "$output" == *'not stable for confirmation in time'* ]]
   (( $(uptime_now) >= 250 && $(uptime_now) <= 251 ))
   run ! grep -q mark-good "$TEST_CALLS"
+}
+
+@test "an unwritable health record never replenishes trial attempts" {
+  export CERALIVE_HEALTHY_STATE_FILE="$BATS_TEST_TMPDIR/status/healthy.json"
+  run assess_boot
+  [ "$status" -ne 0 ]
+  ! grep -q mark-good "$TEST_CALLS"
+  [ "$(cat "$CERALIVE_HEALTHCHECK_MARKER")" = 'marked-good 2026-07-19T17:06:10Z' ]
+}
+
+@test "trial timer refuses uncertain, busy and confirmed boots and persists the restart limit without data" {
+  python3 "$ROOT/tests/trial-retry-contract.py"
 }

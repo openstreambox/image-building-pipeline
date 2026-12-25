@@ -3,7 +3,7 @@ Description=CeraLive boot healthcheck — assess streaming health before boot co
 Documentation=file:///usr/share/doc/ceralive/partition-contract.md
 # Real streaming-stack health gate for A/B rollback (task 29): only a slot that
 # PROVES it can stream gets `rauc mark-good`. A boots-but-can't-encode slot is left
-# unconfirmed and the bootcount adapter rolls it back on the next reboot.
+# unconfirmed until the boot attempts run out.
 #
 # Run after the app and NetworkManager daemon are up. The SRT reach check only
 # warns: receiver and uplink state say nothing about the slot. Wants, not Requires:

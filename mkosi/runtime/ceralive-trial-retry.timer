@@ -1,0 +1,11 @@
+[Unit]
+Description=Recheck an unconfirmed system update after startup
+ConditionPathExists=!/etc/ceralive/boot-confirmed
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

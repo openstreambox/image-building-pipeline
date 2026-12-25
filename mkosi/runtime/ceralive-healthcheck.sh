@@ -9,8 +9,8 @@
 # received that update (recovery = physical reflash). So this script proves the
 # streaming stack actually works before boot-complete.target permits the separate
 # confirmation unit to call `rauc mark-good`; if it does not,
-# the slot is left UNCONFIRMED and the bootcount adapter rolls it back on the next
-# reboot (see platform/boot/ceralive-rauc-boot-adapter.sh + ceralive-boot-state).
+# the slot is left UNCONFIRMED until the bootcount adapter exhausts its
+# attempts (see platform/boot/ceralive-rauc-boot-adapter.sh + ceralive-boot-state).
 #
 # HEALTH CHECKS, IN ORDER (ALL must pass within HEALTHCHECK_TIMEOUT):
 #   1. ceralive.service is active/running, has run for HEALTHCHECK_MIN_ACTIVE_SEC
@@ -346,14 +346,14 @@ boot_slot() {
   printf '%s' "${slot}"
 }
 
-record_healthy_state() {
+stage_healthy_state() {
   local slot="$1" build_id="$2" status_sha="$3" recorded_at temporary
   recorded_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
   temporary="${HEALTHY_STATE_FILE}.tmp.$$"
   mkdir -p "$(dirname "${HEALTHY_STATE_FILE}")" || return 1
   if ! printf '{"boot_id":"%s","slot":"%s","build_id":"%s","dpkg_status_sha256":"%s","recorded_at":"%s"}\n' \
     "${BOOT_ID}" "${slot}" "${build_id}" "${status_sha}" "${recorded_at}" >"${temporary}" ||
-    ! mv -f "${temporary}" "${HEALTHY_STATE_FILE}"; then
+    ! sync "${temporary}"; then
     rm -f "${temporary}"
     return 1
   fi
@@ -839,42 +839,38 @@ mark_good() {
     return 1
   fi
   resolve_pinned_invocation || return 1
-  final_sample "${confirmed}" || return 1
-  log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
-  if "${RAUC_BIN}" status mark-good; then
-    # The marker names the pinned invocation; slot-sync and kernel staging count
-    # or overwrite only while that same invocation still runs. The pin is
-    # written first, so a marker for this boot always has one.
-    local temporary
-    if [[ -z "${PINNED}" ]]; then
-      temporary="${PIN}.tmp.$$"
-      if ! { mkdir -p "$(dirname "${PIN}")" &&
-        printf 'boot-id %s\ninvocation %s\n' "${BOOT_ID}" "${confirmed}" >"${temporary}" &&
-        mv -f "${temporary}" "${PIN}"; }; then
-        rm -f "${temporary}"
-        fail "slot marked good but its confirmed invocation could not be kept"
-        return 1
-      fi
-      PINNED="${confirmed}"
-    fi
-    temporary="${MARKER}.tmp.$$"
-    if ! { mkdir -p "$(dirname "${MARKER}")" &&
-      printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${PINNED}" >"${temporary}" &&
-      mv -f "${temporary}" "${MARKER}"; }; then
-      rm -f "${temporary}"
-      fail "slot marked good but boot marker could not be written"
-      return 1
-    fi
-    if ! record_healthy_state "${slot}" "${build_id}" "${status_sha}"; then
-      fail "slot marked good but healthy-state record could not be written"
-      return 1
-    fi
-    kernel_confirm_boot || { fail 'kernel confirmation persistence failed'; return 1; }
-    log "slot marked good; wrote idempotency marker ${MARKER} and ${HEALTHY_STATE_FILE}"
-    return 0
+  # Stage and flush all records before resetting the attempt budget. Only
+  # publish them after RAUC succeeds: a reader must never see a false pass.
+  local marker="${MARKER}.tmp.$$" healthy="${HEALTHY_STATE_FILE}.tmp.$$" pin="${PIN}.tmp.$$"
+  local invocation="${PINNED:-${confirmed}}"
+  if ! { [[ ! -d "${MARKER}" && ! -d "${HEALTHY_STATE_FILE}" && ! -d "${PIN}" ]] &&
+    mkdir -p "$(dirname "${MARKER}")" "$(dirname "${PIN}")" &&
+    printf 'boot-id %s\ninvocation %s\n' "${BOOT_ID}" "${invocation}" >"${pin}" &&
+    printf 'marked-good %s\nboot-id %s\ninvocation %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BOOT_ID}" "${invocation}" >"${marker}" &&
+    sync "${pin}" "${marker}" && stage_healthy_state "${slot}" "${build_id}" "${status_sha}"; }; then
+    rm -f "${pin}" "${marker}" "${healthy}"
+    fail 'cannot record boot health — slot left unconfirmed'
+    return 1
   fi
-  fail "'${RAUC_BIN} status mark-good' failed — slot left unconfirmed (will roll back)"
-  return 1
+  if ! final_sample "${confirmed}"; then
+    rm -f "${pin}" "${marker}" "${healthy}"
+    return 1
+  fi
+  log "all health checks passed — calling '${RAUC_BIN} status mark-good'"
+  if ! "${RAUC_BIN}" status mark-good; then
+    rm -f "${pin}" "${marker}" "${healthy}"
+    fail "'${RAUC_BIN} status mark-good' failed — slot left unconfirmed"
+    return 1
+  fi
+  if ! { mv -fT "${pin}" "${PIN}" && mv -fT "${marker}" "${MARKER}" &&
+    mv -fT "${healthy}" "${HEALTHY_STATE_FILE}"; }; then
+    rm -f "${pin}" "${marker}" "${healthy}"
+    fail 'slot marked good but confirmation records could not be published'
+    return 1
+  fi
+  kernel_confirm_boot || { fail 'kernel confirmation persistence failed'; return 1; }
+  log "slot marked good; wrote idempotency marker ${MARKER} and ${HEALTHY_STATE_FILE}"
+  return 0
 }
 
 record_assessment() {
@@ -956,13 +952,13 @@ main() {
       exit 0
     fi
     if (( SERVICE_FLAPPED )); then
-      fail "${CERALIVE_SERVICE} restarted during this boot — NOT calling mark-good; this slot rolls back on the next reboot"
+      fail "${CERALIVE_SERVICE} restarted during this boot — NOT calling mark-good; the boot attempt remains spent"
       exit 1
     fi
     read_uptime || { fail 'boot uptime unreadable — slot left unconfirmed'; exit 1; }
     if (( UPTIME_NOW >= window_deadline )) ||
       { (( UPTIME_NOW >= deadline )) && (( SERVICE_YOUNG == 0 )); }; then
-      fail "streaming health NOT reached within ${HEALTHCHECK_TIMEOUT}s — NOT calling mark-good; this slot rolls back on the next reboot"
+      fail "streaming health NOT reached within ${HEALTHCHECK_TIMEOUT}s — NOT calling mark-good; the boot attempt remains spent"
       exit 1
     fi
     log "retrying in ${HEALTHCHECK_RETRY_INTERVAL}s..."

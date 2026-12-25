@@ -1386,7 +1386,18 @@ same-slot reboots. The persistent `.slot-marked-good` marker suppresses only
 repeat invocations within the boot whose ID it records. Old markers cannot
 satisfy another slot's healthcheck or let its attempt budget decay. Existing
 service, binary-load and configured reachability checks still gate RAUC mark-good;
-a failed check never refreshes the marker.
+a failed check never refreshes the marker. The health script writes and flushes
+the records before restoring attempts, then publishes them after RAUC succeeds.
+
+On a two-slot system with the FAT boot adapter, a failed trial can restart
+automatically. The timer checks after ten minutes and once a minute while busy.
+It requires the bundle filesystem UUID, a release version, the running slot first
+in boot order and a good spare. A failed data mount can qualify even when the
+health units never started. A confirmed root keeps its own boot-confirmed file.
+Streaming, phone traffic, system writes and uncertain checks defer the request.
+The timer records each request on the boot partition before asking logind,
+once per boot and at most three times per release version. A refused request can
+spend a try. Only the boot selector decides when to return to the previous slot.
 
 The image-owned healthcheck unit wants and follows `ceralive.service` at boot,
 but is not hard-bound to its lifecycle. A CeraUI `.deb` postinst restarts the
