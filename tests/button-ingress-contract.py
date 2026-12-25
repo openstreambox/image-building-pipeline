@@ -3,6 +3,7 @@ import asyncio
 import collections
 import contextlib
 import errno
+import gc
 import importlib.util
 import ipaddress
 import json
@@ -842,12 +843,18 @@ class Transport(unittest.IsolatedAsyncioTestCase):
             writer.write(UPGRADE + b'\r\n')
             self.assertTrue((await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)).startswith(b'HTTP/1.1 101 '))
             self.assertTrue(await box.alive(reader, writer))
-            # Gone visitors leave their places free at once.
+            # Gone visitors leave their places free at once, and their memory.
+            def handshakes():
+                return sum(isinstance(o, asyncio.sslproto.SSLProtocol) and o._server_side for o in gc.get_objects())
+            self.assertGreater(handshakes(), 100)
+            gc.disable()
+            self.addCleanup(gc.enable)
             for client in box.clients:
                 client.close()
             for _ in range(20):
                 await asyncio.sleep(0.05)
             self.assertFalse(box.front.places)
+            self.assertLess(handshakes(), 5)
 
     def test_one_source_is_an_address_or_an_ipv6_network(self):
         self.assertEqual(m.source('192.0.2.7'), '192.0.2.7')

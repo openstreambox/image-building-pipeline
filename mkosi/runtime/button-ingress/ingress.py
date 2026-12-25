@@ -553,7 +553,16 @@ class FrontDoor:
                 # Here, not in the listener: an unfinished handshake costs as
                 # much as a page, so it needs a place too. Nothing may await
                 # before this, or the first bytes are read as plain text.
-                await writer.start_tls(context, ssl_handshake_timeout=5)
+                try:
+                    await writer.start_tls(context, ssl_handshake_timeout=5)
+                except BaseException as error:
+                    # The error holds its frames and they hold the error. That
+                    # ring keeps 300 kB per failed handshake until a collection.
+                    held = error
+                    while held:
+                        held.__traceback__ = None
+                        held = held.__context__
+                    raise
                 opened = True
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             head = parse_head(raw)
