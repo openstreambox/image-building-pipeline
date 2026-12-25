@@ -41,7 +41,10 @@ class Contract(unittest.TestCase):
         for peer in ['10.0.0.2', '::1', '127.0.0.1']:
             self.assertFalse(m.privileged(head, True, peer, '192.168.2.1/24'))
         self.assertFalse(m.privileged(head, False, '192.168.2.4', '192.168.2.1/24'))
-        for raw in [good.replace(b'/ws ', b'/preview '), good.replace(b'/ws ', b'/ws?senderId=relay ')]:
+        # The page names its build on the socket address; nothing else may follow.
+        self.assertTrue(m.privileged(m.parse_head(good.replace(b'/ws ', b'/ws?ui_build=2026.12.1-rc%2B5 ')), True, '192.168.2.4', '192.168.2.1/24'))
+        for target in [b'/preview', b'/ws?senderId=relay', b'/ws?ui_build=1&senderId=relay', b'/ws/?ui_build=1', b'/ws?ui_build=1#x', b'/preview?ui_build=1']:
+            raw = good.replace(b'/ws ', target + b' ')
             self.assertFalse(m.privileged(m.parse_head(raw), True, '192.168.2.4', '192.168.2.1/24'))
         for raw in [good.replace(b'GET ', b'CONNECT '), good.replace(b'Host:', b' Host:'), good.replace(b'Host: box.local', b'Host: x\r\nHost: y')]:
             with self.assertRaises(ValueError): m.parse_head(raw)

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 from pathlib import Path
+import re
 import socket
 import ssl
 import struct
@@ -14,6 +15,8 @@ UNIX = '/run/ceralive-button-ingress/rpc.sock'
 IP = '/usr/sbin/ip'
 MAX_CONNECTIONS = 128
 HEADER_LIMIT = 16384
+# The page's RPC socket, with or without the build the page names there.
+RPC_TARGET = re.compile(r'/ws(\?ui_build=[^&#]*)?')
 
 
 def eligible(link, physical):
@@ -45,7 +48,7 @@ def parse_head(raw):
 
 def privileged(head, direct, peer, cidr):
     method, target, headers = head
-    if not direct or method != 'GET' or target != '/ws':
+    if not direct or method != 'GET' or not RPC_TARGET.fullmatch(target):
         return False
     if any(k in ('forwarded', 'via', 'x-ceralive-button-path') or k.startswith('x-forwarded-') for k in headers):
         return False

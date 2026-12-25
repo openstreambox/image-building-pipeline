@@ -90,9 +90,12 @@ upstream connection establishment: any event between the trusted decision and
 the forwarded upgrade voids that grant, even if a refresh has restored
 readiness meanwhile. Restart closes every session.
 
-Each accepted request is inspected. Only an exact GET /ws WebSocket upgrade
-without a body or forwarding/reserved metadata can reach a fresh private Unix
-connection. Forwarded, all X-Forwarded-* (including empty values), Via and
+Each accepted request is inspected. Only a GET /ws WebSocket upgrade without a
+body or forwarding/reserved metadata can reach a fresh private Unix connection.
+Its address is exactly `/ws` or `/ws?ui_build=<build>`, the form the page uses;
+any other parameter goes to the ordinary backend, and if the page's address ever
+changes, `RPC_TARGET` has to follow or no page has evidence any more.
+Forwarded, all X-Forwarded-* (including empty values), Via and
 X-Ceralive-Button-Path route to the ordinary backend unchanged. Host and Origin
 are preserved. CONNECT, absolute targets, folded/duplicate headers and ambiguous
 framing are refused. Ordinary paths never acquire trusted metadata later.
