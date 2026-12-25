@@ -581,6 +581,31 @@ row in `manifests/first-party-local-sha256.txt`.
 |---|---|
 | `ceralive-device_2026.12.1-20261220T150447.24ea9d5a_arm64.deb` | `c58f3721df576930fd5475c252fccd113d328fcf1c4368cacbba9f03c935fd25` |
 
+## Image 15 CeraUI (2026-12-25)
+
+The arm64 device package uses commit `0fa163d543ca569b9720d7f758979ba59b905b16`.
+It keeps the selected camera through reconnects, reports failed startup checks,
+recovers package checks after a failed installation and rechecks mobile data
+permission before transfers. The sender and kernel pins stay unchanged.
+The build uses the same container recipe as image 14.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `ceralive-device_2026.12.1-20261225T044911.0fa163d54_arm64.deb` | `ea3f2723f88a3a7576403691be7733afe4e217c43f14feb837b00adf253d12ea` |
+
+## Downstream engine rebuild 2026.12.0+osb8 (2026-12-25)
+
+The arm64 engine uses commit `e132347b6ef76491a780b24bd4044a052a2e6066`.
+Live changes on a backup camera preserve the intended layout, including
+after rollback while both cameras are waiting to rejoin. The build uses
+the same recipe as `+osb7` with the commit time as `SOURCE_DATE_EPOCH`.
+The package order is `2026.12.0+osb7 < 2026.12.0+osb8 < 2026.12.1`.
+The amd64 package remains at `2026.12.0`.
+
+| Package (arm64) | sha256 |
+|---|---|
+| `cerastream_2026.12.0+osb8_arm64.deb` | `a04598c6abe5837937d0d35be38a7948b8374a00e7346c53bb131021c6856ce2` |
+
 ## Image 14 CeraUI (2026-12-25)
 
 The version pin stays; the build is held by its row in
