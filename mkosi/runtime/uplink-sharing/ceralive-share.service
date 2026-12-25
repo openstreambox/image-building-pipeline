@@ -35,7 +35,7 @@ Documentation=https://www.netfilter.org/projects/nftables/
 #
 # REQ-USB-025. nftables.service owns the system ruleset file; ordering after it
 # means a boot-time system ruleset can never land on top of ours. Not Requires=:
-# on this image nftables.service is not enabled, and After= on a unit outside the
+# on this image nftables.service is masked, and After= on a unit outside the
 # transaction is a harmless no-op — the same ordering-only posture
 # ceralive-ingest-firewall.service takes. The matching After=nftables.service
 # drop-in for ceralive.service (the CeraUI backend, which is what issues the

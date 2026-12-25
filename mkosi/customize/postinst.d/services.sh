@@ -557,8 +557,15 @@ setup_pipewire_system_mode() {
 # time-sync.target. Without the waiter that target is reached with the clock
 # still at the build date, so persistent timers ran on every boot;
 # setup_clock_gated_timers holds them back without a boot gate.
+#
+# 8. nftables.service loads Debian's empty ruleset with `flush ruleset` and flushes
+# again when it stops. First-boot preset-all enables it, and a package upgrade
+# restarts it on a running box. That removes every table loaded since boot: the
+# ingress firewall, the backend fence, Tailscale's loopback limits, uplink sharing
+# and NetworkManager's hotspot NAT. Each of those has its own loader, so nothing
+# here needs this unit.
 suppress_unusable_boot_units() {
-  log "masking structural wait-online gates and stock units this image cannot use (networkd stack, machine-id commit, standalone dnsmasq, chrony-wait)"
+  log "masking structural wait-online gates and stock units this image cannot use (networkd stack, machine-id commit, standalone dnsmasq, chrony-wait, nftables flush)"
   local svc
   for svc in \
     systemd-networkd.service \
@@ -567,7 +574,8 @@ suppress_unusable_boot_units() {
     NetworkManager-wait-online.service \
     systemd-machine-id-commit.service \
     dnsmasq.service \
-    chrony-wait.service
+    chrony-wait.service \
+    nftables.service
   do
     mask_service "${svc}"
   done

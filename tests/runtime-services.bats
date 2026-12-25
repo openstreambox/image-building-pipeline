@@ -4440,7 +4440,7 @@ SH
 #      image boot, no hardware, UNIT scope.
 # ===========================================================================
 
-@test "boot unit masks: all seven unusable/blocking units are masked to /dev/null" {
+@test "boot unit masks: all eight unusable/blocking units are masked to /dev/null" {
   local bin="$BATS_TEST_TMPDIR/mask-bin"
   local calls="$BATS_TEST_TMPDIR/mask-calls"
   local dir="$BATS_TEST_TMPDIR/mask-units"
@@ -4456,7 +4456,7 @@ SH
               systemd-networkd-wait-online.service \
               NetworkManager-wait-online.service \
               systemd-machine-id-commit.service dnsmasq.service \
-              chrony-wait.service; do
+              chrony-wait.service nftables.service; do
     [ -L "$dir/$unit" ]
     [ "$(readlink "$dir/$unit")" = "/dev/null" ]
   done
@@ -4646,7 +4646,7 @@ SH
   [ "$status" -eq 0 ]
 
   run grep -cE '^systemctl mask ' "$calls"
-  [ "$output" -eq 7 ]
+  [ "$output" -eq 8 ]
 
   run grep -E '^systemctl mask (NetworkManager|systemd-resolved|systemd-udevd|systemd-networkd-generator|chrony)\.(service|socket)$' "$calls"
   [ "$status" -ne 0 ]

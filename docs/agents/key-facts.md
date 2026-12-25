@@ -4868,10 +4868,12 @@ time-sensitive, but it is an on-demand OTA operation, not a boot one.
 
 **The fix.** `postinst-lib.sh::suppress_unusable_boot_units` (called from
 `configure_services`, via a new `mask_service` helper beside
-`enable_service`/`disable_service`) masks all seven:
+`enable_service`/`disable_service`) masks all eight:
 `systemd-networkd.service`, `systemd-networkd.socket`,
 `systemd-networkd-wait-online.service`, `NetworkManager-wait-online.service`,
-`systemd-machine-id-commit.service`, `dnsmasq.service`, `chrony-wait.service`.
+`systemd-machine-id-commit.service`, `dnsmasq.service`, `chrony-wait.service`,
+`nftables.service` (its start and stop run `flush ruleset`, which removes every table
+the image and NetworkManager loaded).
 `mask_service` then **verifies** the
 resulting `/etc/systemd/system/<unit> -> /dev/null` symlink and `die`s if it is
 absent — a mask that silently did not land would put the defect straight back into
@@ -4891,7 +4893,7 @@ artifacts. Its receipt does not exercise a no-uplink cold boot, late-link
 reconciliation or the matched boot-budget matrix; those specific scenarios
 remain separate coverage, not an unrun RGA kernel-pin gate.
 
-Guards: `runtime-services.bats` §18e (all seven masks, both `Also=` resurrection
+Guards: `runtime-services.bats` §18e (all eight masks, both `Also=` resurrection
 paths, mask-not-disable, fail-closed landing, exact scope, configure wiring, and an
 emitted-unit scan rejecting direct `Requires=`/`Requisite=`/`BindsTo=` on the
 NetworkManager waiter). The scan also rejects any first-party unit edge to

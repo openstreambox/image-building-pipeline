@@ -351,8 +351,8 @@ executable_lines() {
   [ "$status" -eq 0 ]
 
   # ORDERING-ONLY, exactly as ceralive-ingest-firewall.service does it. A hard
-  # dependency would be wrong on this image, where nftables.service is not
-  # enabled at all.
+  # dependency would be wrong on this image, where nftables.service is
+  # masked.
   run ! grep -Eq '^(Requires|Requisite|BindsTo)=.*nftables' "$UNIT"
 }
 
