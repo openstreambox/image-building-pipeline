@@ -46,6 +46,8 @@ just building the real upstream release.
   `nocheck` build profile, which is set alongside `DEB_BUILD_OPTIONS=nocheck`.
   Reusing unstable's unmodified packaging directory is more faithful than
   hand-patching trixie's onto the newer source would have been.
+  With `CERALIVE_DEBIAN_SNAPSHOT` set, the packaging is read from that snapshot,
+  because unstable drops a version as soon as the next one is in.
 - **Zero CeraLive patches** to either source. The only edit
   `lib/rauc-build/source.sh::rauc_assemble_source_tree` makes to the fetched
   `debian/` tree is a single `debian/changelog` entry recording the CeraLive

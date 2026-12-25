@@ -40,6 +40,7 @@ while (( $# )); do
   esac
 done
 name="${url##*/}"
+printf '%s\n' "${url}" >>"${CURL_ATTEMPTS}.urls"
 attempt() {
   printf '%s %s\n' "${name}" "$1" >>"${CURL_ATTEMPTS}"
   if [[ "${name}" == "${FAIL_TARGET}" ]] && (( $1 <= FAIL_COUNT )); then
@@ -109,6 +110,26 @@ for target in InRelease Sources.xz rauc_1.15.2-2.debian.tar.xz; do
     ok "Debian packaging recovers from exit 56 at ${target}"
   else
     bad "Debian packaging fails at ${target}"
+  fi
+done
+
+# Given a build with a Debian snapshot, when the packaging is fetched, then all
+# three files come from that snapshot; without one, from the mirror.
+export FAIL_TARGET=none FAIL_COUNT=0
+for snapshot in 20261218T024810Z ''; do
+  : >"${CURL_ATTEMPTS}.urls"
+  base="https://deb.debian.org/debian"
+  [[ -z "${snapshot}" ]] || base="https://snapshot.debian.org/archive/debian/${snapshot}"
+  (set -e; export CERALIVE_DEBIAN_SNAPSHOT="${snapshot}"
+    rauc_fetch_debian_packaging unstable main 1.15.2-2 \
+      rauc_1.15.2-2.debian.tar.xz "${work}/keyring" "${work}/snapshot.result" fixture-key)
+  rc=$?
+  if (( rc == 0 )) && [[ "$(cat "${CURL_ATTEMPTS}.urls")" == "${base}/dists/unstable/InRelease
+${base}/dists/unstable/main/source/Sources.xz
+${base}/pool/main/r/rauc/rauc_1.15.2-2.debian.tar.xz" ]]; then
+    ok "Debian packaging comes from ${base}"
+  else
+    bad "Debian packaging does not come from ${base}"
   fi
 done
 

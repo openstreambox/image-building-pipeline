@@ -461,7 +461,7 @@ class PinCurrencyTest(unittest.TestCase):
     def test_sender_downstream_rebuild_passes_and_newer_release_reads_stale(self) -> None:
         result = self.run_guard()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CURRENT srtla srtla[arm64]: pinned=4.3.0+git20261218.e4fa335.osb5", result.stdout)
+        self.assertIn("CURRENT srtla srtla[arm64]: pinned=4.3.0+git20261224.25908c6.osb7", result.stdout)
         release = next(row for row in self.data["releases"] if row["component"] == "srtla")
         release["tag"] = "v4.3.1"
         release["packages"] = {key: "4.3.1" for key in release["packages"]}
@@ -490,7 +490,7 @@ class PinCurrencyTest(unittest.TestCase):
     def test_decorated_rebuild_pins_are_refused(self) -> None:
         pins = self.root / "manifests/first-party-deb-versions.txt"
         original = pins.read_text()
-        old = "srtla[arm64]=4.3.0+git20261218.e4fa335.osb5"
+        old = "srtla[arm64]=4.3.0+git20261224.25908c6.osb7"
         self.assertIn(old, original)
         for version in ("4.3.0+git20261218.e4fa335.osb5+abcdef0", "4.3.0+osb5+abcdef0"):
             with self.subTest(version):
@@ -517,7 +517,7 @@ class PinCurrencyTest(unittest.TestCase):
 
     def test_sender_rebuild_must_name_the_registry_release(self) -> None:
         pins = self.root / "manifests/first-party-deb-versions.txt"
-        pins.write_text(pins.read_text().replace("srtla[arm64]=4.3.0+git20261218.e4fa335.osb5", "srtla[arm64]=4.2.0+osb2"))
+        pins.write_text(pins.read_text().replace("srtla[arm64]=4.3.0+git20261224.25908c6.osb7", "srtla[arm64]=4.2.0+osb2"))
         result = self.run_guard()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("registry/package mismatch: srtla srtla[arm64]", result.stdout + result.stderr)
