@@ -591,13 +591,9 @@ plain words. Restarting a modem asks first unless the sender reports another
 working link. The sender and kernel pins stay unchanged.
 The build uses the same container recipe as image 14.
 
-The row below and the matching line in
-`manifests/first-party-local-sha256.txt` still name the package of the earlier
-commit `0fa163d54`. Building the package replaces both.
-
 | Package (arm64) | sha256 |
 |---|---|
-| `ceralive-device_2026.12.1-20261225T044911.0fa163d54_arm64.deb` | `ea3f2723f88a3a7576403691be7733afe4e217c43f14feb837b00adf253d12ea` |
+| `ceralive-device_2026.12.1-20261225T084102.0351875b4_arm64.deb` | `f897c5eab5e9aa7308313e369196281cf46b4194d13854e4aee559ff0108894b` |
 
 ## Downstream engine rebuild 2026.12.0+osb8 (2026-12-25)
 
