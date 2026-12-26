@@ -319,6 +319,48 @@ def dump_addresses():
     return json.loads(result.stdout)
 
 
+def close_quiet(handle):
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
+def cancel_quiet(task):
+    try:
+        task.cancel()
+    except Exception:
+        pass
+
+
+def close_writer(writer):
+    if writer is None or writer.transport is None:
+        return
+    try:
+        if not writer.is_closing():
+            writer.close()
+    except Exception:
+        pass
+
+
+def abort_writer(writer):
+    """Drop a writer's transport if it is still attached.
+
+    CPython's _SelectorSocketTransport._write_sendmsg can finish closing a
+    buffered transport (_loop = None) without incrementing _conn_lost, making
+    a trailing abort() raise AttributeError.
+    """
+    if writer is None:
+        return
+    transport = writer.transport
+    if transport is None:
+        return
+    try:
+        transport.abort()
+    except Exception:
+        pass
+
+
 class Basis:
     """One exact listener address and everything accepted through it."""
     def __init__(self, link, addr, physical):
@@ -353,15 +395,18 @@ class Basis:
 
     def retire(self):
         self.alive = False
-        for listener in self.listeners.values():
-            listener.close()
-        for writer in self.writers:
-            writer.close()
-        for task in self.tasks:
-            task.cancel()
+        listeners = list(self.listeners.values())
+        writers = list(self.writers)
+        tasks = list(self.tasks)
         self.listeners.clear()
         self.writers.clear()
         self.tasks.clear()
+        for listener in listeners:
+            close_quiet(listener)
+        for writer in writers:
+            close_writer(writer)
+        for task in tasks:
+            cancel_quiet(task)
 
 
 class GuestBasis(Basis):
@@ -418,12 +463,16 @@ class FrontDoor:
             monitor.bind((0, 1 | 0x10 | 0x100))
             monitor.setblocking(False)
         except BaseException:
-            monitor.close()
+            close_quiet(monitor)
             raise
+        old = self.monitor
         if self.loop is not None:
-            self.loop.remove_reader(self.monitor)
-        self.monitor.close()
+            try:
+                self.loop.remove_reader(old)
+            except Exception:
+                pass
         self.monitor = monitor
+        close_quiet(old)
         if self.loop is not None:
             self.loop.add_reader(self.monitor, self.event)
         self.needs_subscription = False
@@ -538,10 +587,10 @@ class FrontDoor:
                             lambda r, w, b=basis, c=context: self.accept(r, w, b, c),
                             sock=sock, limit=HEADER_LIMIT)
                         if epoch != self.epoch:
-                            server.close()
+                            close_quiet(server)
                             return
                         if not basis.alive:
-                            server.close()
+                            close_quiet(server)
                             continue
                         basis.listeners[port] = server
                     except OSError:
@@ -568,7 +617,7 @@ class FrontDoor:
         for basis in tuple(self.bases.values()):
             self.retire(basis)
         for task in tuple(self.tasks):
-            task.cancel()
+            cancel_quiet(task)
 
     def retry(self):
         # Retry partial bind/dump failures; unchanged snapshots need no churn.
@@ -584,8 +633,11 @@ class FrontDoor:
             if count <= held[owner] + 1:
                 return False
             newest = next(t for t in reversed(self.places) if self.places[t][0] == largest)
-            self.places.pop(newest)[1].transport.abort()
-            newest.cancel()
+            _, victim = self.places.pop(newest)
+            try:
+                abort_writer(victim)
+            finally:
+                cancel_quiet(newest)
         self.places[task] = owner, writer
         return True
 
@@ -597,12 +649,17 @@ class FrontDoor:
         address = writer.get_extra_info('peername')
         # No address: the visitor hung up before its turn came.
         if not basis.alive or not address or not self.place(task, writer, source(address[0])):
-            writer.close()
+            close_writer(writer)
             return
-        peer = address[0]
-        self.tasks.add(task)
-        basis.tasks.add(task)
-        basis.writers.add(writer)
+        try:
+            await self._serve(reader, writer, basis, context, task, address[0])
+        finally:
+            try:
+                abort_writer(writer)
+            finally:
+                self.places.pop(task, None)
+
+    async def _serve(self, reader, writer, basis, context, task, peer):
         backend = None
         pumps = []
         rpc = False
@@ -673,6 +730,9 @@ class FrontDoor:
                     return
 
         try:
+            self.tasks.add(task)
+            basis.tasks.add(task)
+            basis.writers.add(writer)
             if context:
                 # Here, not in the listener: an unfinished handshake costs as
                 # much as a page, so it needs a place too. Nothing may await
@@ -687,6 +747,8 @@ class FrontDoor:
                         held.__traceback__ = None
                         held = held.__context__
                     raise
+                if writer.transport is None:
+                    return
                 opened = True
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             head = parse_head(raw)
@@ -789,25 +851,31 @@ class FrontDoor:
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:
-            for p in pumps:
-                p.cancel()
-            for w in (writer, backend):
-                if w:
-                    w.close()
-                    basis.writers.discard(w)
-            basis.tasks.discard(task)
-            self.tasks.discard(task)
             try:
-                await asyncio.gather(*pumps, return_exceptions=True)
-                # A visitor that never takes the end keeps its place till then.
-                # A failed handshake has no end to take, nor any word of it.
-                if opened:
-                    await asyncio.wait_for(writer.wait_closed(), 30)
-            except (OSError, asyncio.TimeoutError):
-                pass
+                for p in pumps:
+                    cancel_quiet(p)
+                for w in (writer, backend):
+                    if w:
+                        close_writer(w)
+                        basis.writers.discard(w)
+                basis.tasks.discard(task)
+                self.tasks.discard(task)
+                try:
+                    await asyncio.gather(*pumps, return_exceptions=True)
+                    # A visitor that never takes the end keeps its place till then.
+                    # A failed handshake has no end to take, nor any word of it.
+                    if opened and writer.transport is not None:
+                        await asyncio.wait_for(writer.wait_closed(), 30)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+                finally:
+                    abort_writer(writer)
             finally:
-                writer.transport.abort()
-                self.places.pop(task, None)
+                basis.writers.discard(writer)
+                if backend:
+                    basis.writers.discard(backend)
+                basis.tasks.discard(task)
+                self.tasks.discard(task)
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
@@ -816,9 +884,14 @@ class FrontDoor:
         try:
             await asyncio.Future()
         finally:
-            self.event_fence()
-            self.loop.remove_reader(self.monitor)
-            self.monitor.close()
+            try:
+                self.event_fence()
+            finally:
+                try:
+                    self.loop.remove_reader(self.monitor)
+                except Exception:
+                    pass
+                close_quiet(self.monitor)
 
 
 def main():

@@ -7,6 +7,7 @@ import gc
 import importlib.util
 import ipaddress
 import json
+import logging
 import os
 import pathlib
 import socket
@@ -1311,5 +1312,497 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(unix_requests), 1)
             finally:
                 service.close()
+
+    async def test_buffered_close_frees_places_across_http_and_https(self):
+        """Buffered HTTP and HTTPS answers that drain after writer.close()
+        must never retain admission places or lock out clients."""
+        body = b'B' * (64 * 1024)
+        async def backend(reader, writer):
+            try:
+                raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                payload = body if b'/buf' in raw else b'ok'
+                writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n'.encode() + payload)
+                await writer.drain()
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                writer.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            cert, key = directory + '/box.crt', directory + '/box.key'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=box.local',
+                            '-days', '2', '-keyout', key, '-out', cert], check=True, capture_output=True)
+            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            server_ctx.load_cert_chain(cert, key)
+            trust_ctx = ssl.create_default_context(cafile=cert)
+
+        loop = asyncio.get_running_loop()
+        loop_errors = []
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda lp, ctx: loop_errors.append(ctx))
+        self.addCleanup(loop.set_exception_handler, prev_handler)
+
+        real_socket = socket.socket
+        ports = {}
+        def bound_small(family, name, address, port, factory=None, index=0):
+            sock = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            sock.bind(('127.0.0.1', 0))
+            sock.listen(256)
+            sock.setblocking(False)
+            ports[port] = sock.getsockname()[1]
+            return sock
+
+        scenarios = [
+            ('one-address-300', ['127.0.0.2'] * 300),
+            ('two-addresses-300', ['127.0.0.2', '127.0.0.3'] * 150),
+            ('128-addresses', [f'127.0.1.{i}' for i in range(1, 129)]),
+        ]
+        async with await asyncio.start_server(backend, '127.0.0.1', 0) as service:
+            backend_addr = service.sockets[0].getsockname()[:2]
+            for scheme in ('http', 'https'):
+                for name, addrs in scenarios:
+                    with self.subTest(scheme=scheme, scenario=name):
+                        ports.clear()
+                        loop_errors.clear()
+                        async with Box([ETH7]) as box:
+                            box.front.event_fence()
+                            box.front.backend_address = backend_addr
+                            box.front.contexts = [(80, None), (443, server_ctx)]
+                            with patch.object(m, 'bound_socket', bound_small):
+                                await box.front.reconcile()
+
+                            async def buffered_http(local_ip):
+                                s = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+                                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                                s.bind((local_ip, 0))
+                                s.setblocking(False)
+                                try:
+                                    await loop.sock_connect(s, ('127.0.0.1', ports[80]))
+                                    await loop.sock_sendall(s, b'GET /buf HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                                    await asyncio.sleep(0.015)
+                                    got = 0
+                                    while chunk := await asyncio.wait_for(loop.sock_recv(s, 65536), 5):
+                                        got += len(chunk)
+                                    self.assertGreaterEqual(got, len(body))
+                                finally:
+                                    s.close()
+
+                            async def buffered_https(local_ip):
+                                s = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+                                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                                s.bind((local_ip, 0))
+                                s.setblocking(False)
+                                await loop.sock_connect(s, ('127.0.0.1', ports[443]))
+                                reader, writer = await asyncio.open_connection(sock=s, ssl=trust_ctx, server_hostname='box.local')
+                                try:
+                                    writer.write(b'GET /buf HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                                    await writer.drain()
+                                    await asyncio.sleep(0.015)
+                                    data = await asyncio.wait_for(reader.read(), 5)
+                                    self.assertTrue(data.endswith(body))
+                                finally:
+                                    writer.close()
+
+                            async def check_normal(local_ip):
+                                for port, ctx in [(ports[80], None), (ports[443], trust_ctx)]:
+                                    r, w = await asyncio.open_connection(
+                                        '127.0.0.1', port, ssl=ctx,
+                                        server_hostname='box.local' if ctx else None,
+                                        local_addr=(local_ip, 0),
+                                    )
+                                    try:
+                                        w.write(b'GET /ok HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                                        await w.drain()
+                                        self.assertTrue((await asyncio.wait_for(r.read(), 3)).endswith(b'ok'))
+                                    finally:
+                                        w.close()
+
+                            async def wait_empty():
+                                for _ in range(50):
+                                    if not box.front.places and not box.front.tasks:
+                                        return
+                                    await asyncio.sleep(0.02)
+
+                            runner = buffered_http if scheme == 'http' else buffered_https
+                            for off in range(0, len(addrs), 20):
+                                await asyncio.gather(*(runner(ip) for ip in addrs[off:off + 20]))
+                            await wait_empty()
+                            self.assertEqual(len(box.front.places), 0)
+                            self.assertEqual(len(box.front.tasks), 0)
+                            self.assertEqual(loop_errors, [])
+                            await check_normal(addrs[0])
+                            await check_normal('127.0.2.1')
+                            await wait_empty()
+                            self.assertEqual(len(box.front.places), 0)
+
+    async def test_aborted_tls_handshakes_free_places(self):
+        """Aborted TLS handshakes across FIN, RST, certificate alert, silent
+        timeout and retire must leave no retained places or errors."""
+        with tempfile.TemporaryDirectory() as directory:
+            cert, key = directory + '/box.crt', directory + '/box.key'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=box.local',
+                            '-days', '2', '-keyout', key, '-out', cert], check=True, capture_output=True)
+            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            server_ctx.load_cert_chain(cert, key)
+            trust_ctx = ssl.create_default_context(cafile=cert)
+            untrust_ctx = ssl.create_default_context()
+
+        hello_ctx = ssl.create_default_context()
+        hello_ctx.check_hostname = False
+        hello_ctx.verify_mode = ssl.CERT_NONE
+        in_bio, out_bio = ssl.MemoryBIO(), ssl.MemoryBIO()
+        with contextlib.suppress(ssl.SSLWantReadError):
+            hello_ctx.wrap_bio(in_bio, out_bio, server_hostname='box.local').do_handshake()
+        client_hello = out_bio.read()
+
+        loop = asyncio.get_running_loop()
+        loop_errors = []
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda lp, ctx: loop_errors.append(ctx))
+        self.addCleanup(loop.set_exception_handler, prev_handler)
+
+        async with Box([ETH7]) as box:
+            box.front.event_fence()
+            box.front.contexts = [(443, server_ctx)]
+            await box.front.reconcile()
+            port = box.ports[(ETH7['ifname'], ETH7['addr_info'][0]['local'])]
+
+            def rst(sock):
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                sock.close()
+
+            async def wait_empty():
+                for _ in range(50):
+                    if not box.front.places and not box.front.tasks:
+                        return
+                    await asyncio.sleep(0.02)
+
+            for _ in range(5):
+                # Cut after ClientHello (FIN and RST)
+                for use_rst in (False, True):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setblocking(False)
+                    await loop.sock_connect(s, ('127.0.0.1', port))
+                    await loop.sock_sendall(s, client_hello)
+                    await asyncio.sleep(0.01)
+                    rst(s) if use_rst else s.close()
+                # Immediate RST before any bytes
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setblocking(False)
+                await loop.sock_connect(s, ('127.0.0.1', port))
+                rst(s)
+                # Untrusted certificate alert
+                with contextlib.suppress(OSError, ssl.SSLError):
+                    _, w = await asyncio.open_connection('127.0.0.1', port, ssl=untrust_ctx, server_hostname='box.local')
+                    w.close()
+
+            await wait_empty()
+            self.assertEqual(len(box.front.places), 0)
+            self.assertEqual(loop_errors, [])
+
+            # Silent client timeout (scaled)
+            real_start_tls = asyncio.StreamWriter.start_tls
+            def fast_start_tls(writer, ctx, *, ssl_handshake_timeout=None, **kw):
+                return real_start_tls(writer, ctx, ssl_handshake_timeout=0.05, **kw)
+            with patch.object(asyncio.StreamWriter, 'start_tls', fast_start_tls):
+                _, w = await asyncio.open_connection('127.0.0.1', port)
+                box.clients.append(w)
+                await asyncio.sleep(0.15)
+                w.close()
+            await wait_empty()
+            self.assertEqual(len(box.front.places), 0)
+
+            # Normal TLS client still works
+            r, w = await asyncio.open_connection('127.0.0.1', port, ssl=trust_ctx, server_hostname='box.local')
+            box.clients.append(w)
+            w.write(UPGRADE + b'\r\n')
+            await w.drain()
+            self.assertTrue((await asyncio.wait_for(r.readuntil(b'\r\n\r\n'), 2)).startswith(b'HTTP/1.1 101 '))
+            self.assertTrue(await box.alive(r, w))
+
+            # Retire during an open handshake
+            _, w2 = await asyncio.open_connection('127.0.0.1', port)
+            box.clients.append(w2)
+            await asyncio.sleep(0.02)
+            box.front.event_fence()
+            await wait_empty()
+            self.assertEqual(len(box.front.places), 0)
+            self.assertEqual(loop_errors, [])
+
+    async def test_place_freed_when_close_abort_logging_or_cancel_fails(self):
+        """Every exit path must free the place once even when close, abort,
+        logging, registration or cancellation fails; eviction, basis retirement
+        and monitor resubscription must remain recoverable."""
+        class FaultyWriter:
+            def __init__(self, *, close_exc=None, abort_exc=None, wait_exc=None,
+                         none_transport=False, start_tls_none=False, log_on_abort=False):
+                self._close_exc = close_exc
+                self._abort_exc = abort_exc
+                self._wait_exc = wait_exc
+                self._start_tls_none = start_tls_none
+                self._log_on_abort = log_on_abort
+                self.aborted = 0
+                self.closed = 0
+                self._closing = False
+                if none_transport:
+                    self.transport = None
+                else:
+                    outer = self
+                    class T:
+                        def abort(self_t):
+                            outer.aborted += 1
+                            if outer._log_on_abort:
+                                logging.getLogger('button-ingress.test').warning('abort diagnostic')
+                            if outer._abort_exc:
+                                raise outer._abort_exc
+                    self.transport = T()
+            def get_extra_info(self, name, default=None):
+                return ('192.0.2.5', 12345) if name == 'peername' else ('192.0.2.1', 80)
+            def is_closing(self):
+                return self._closing
+            def close(self):
+                self.closed += 1
+                self._closing = True
+                if self._close_exc:
+                    raise self._close_exc
+            async def wait_closed(self):
+                if self._wait_exc:
+                    raise self._wait_exc
+            async def start_tls(self, ctx, **kw):
+                if self._start_tls_none:
+                    self.transport = None
+
+        class BrokenReader:
+            async def readuntil(self, sep):
+                raise asyncio.IncompleteReadError(b'', None)
+
+        class FailingLogHandler(logging.Handler):
+            def handle(self, record):
+                raise OSError('logging sink failed')
+
+        cases = [
+            ('abort-attribute-error', dict(abort_exc=AttributeError("'NoneType' object has no attribute 'call_soon'")), None, None),
+            ('abort-runtime-error', dict(abort_exc=RuntimeError('ssl state')), None, None),
+            ('abort-logging-fails', dict(log_on_abort=True), None, None),
+            ('close-runtime-error', dict(close_exc=RuntimeError('close failed')), None, None),
+            ('wait-closed-cancelled', dict(wait_exc=asyncio.CancelledError()), None, asyncio.CancelledError),
+            ('start-tls-returns-none-transport', dict(start_tls_none=True), object(), None),
+        ]
+        log = logging.getLogger('button-ingress.test')
+        log.propagate = False
+        failing_handler = FailingLogHandler()
+        log.addHandler(failing_handler)
+        self.addCleanup(log.removeHandler, failing_handler)
+
+        for name, kw, ctx, expected_exc in cases:
+            with self.subTest(name):
+                async with Box([ETH7]) as box:
+                    basis = next(iter(box.front.bases.values()))
+                    writer = FaultyWriter(**kw)
+                    task = asyncio.create_task(box.front.accept(BrokenReader(), writer, basis, context=ctx))
+                    if expected_exc is None:
+                        await task
+                    else:
+                        with self.assertRaises(expected_exc):
+                            await task
+                    self.assertEqual(len(box.front.places), 0)
+                    self.assertEqual(len(box.front.tasks), 0)
+                    self.assertNotIn(task, basis.tasks)
+                    self.assertNotIn(writer, basis.writers)
+
+        # MemoryError right after place() succeeds (during basis.writers.add) must still free the place.
+        with self.subTest('registration-memory-error-after-admission'):
+            async with Box([ETH7]) as box:
+                basis = next(iter(box.front.bases.values()))
+                class FailingWriters(set):
+                    def add(self, item):
+                        raise MemoryError('oom')
+                basis.writers = FailingWriters()
+                writer = FaultyWriter()
+                task = asyncio.create_task(box.front.accept(BrokenReader(), writer, basis))
+                with self.assertRaises(MemoryError):
+                    await task
+                self.assertEqual(len(box.front.places), 0)
+                self.assertEqual(len(box.front.tasks), 0)
+                self.assertEqual(len(basis.tasks), 0)
+                self.assertEqual(len(basis.writers), 0)
+                self.assertGreaterEqual(writer.aborted, 1)
+
+        # Second transport.abort() in FrontDoor.place() eviction: a broken
+        # victim transport must still pop and cancel the victim and admit
+        # the newcomer, and the victim's own cleanup must not disturb others.
+        with self.subTest('place-eviction-broken-victim'):
+            async with Box([ETH7]) as box:
+                evicted_task = asyncio.create_task(asyncio.sleep(10))
+                broken_victim = FaultyWriter(abort_exc=AttributeError("'NoneType' object has no attribute 'call_soon'"))
+                other_tasks = []
+                try:
+                    for _ in range(m.MAX_CONNECTIONS - 1):
+                        t = asyncio.create_task(asyncio.sleep(10))
+                        other_tasks.append(t)
+                        box.front.places[t] = ('192.0.2.9', FaultyWriter())
+                    box.front.places[evicted_task] = ('192.0.2.9', broken_victim)
+                    newcomer = asyncio.current_task()
+                    self.assertTrue(box.front.place(newcomer, FaultyWriter(), '192.0.2.2'))
+                    self.assertNotIn(evicted_task, box.front.places)
+                    self.assertIn(newcomer, box.front.places)
+                    self.assertTrue(evicted_task.cancelling() or evicted_task.cancelled())
+                    self.assertEqual(broken_victim.aborted, 1)
+                    self.assertIsNone(box.front.places.pop(evicted_task, None))
+                    self.assertIn(newcomer, box.front.places)
+                finally:
+                    box.front.places.clear()
+                    evicted_task.cancel()
+                    for t in other_tasks:
+                        t.cancel()
+                    await asyncio.gather(evicted_task, *other_tasks, return_exceptions=True)
+
+        # Basis.retire() and FrontDoor.event_fence(): one failing listener/writer
+        # close or task.cancel() must not skip remaining cleanup.
+        with self.subTest('retire-and-event-fence-fault-isolation'):
+            b = m.Basis(ETH7, ETH7['addr_info'][0], True)
+            bad_listener, good_listener = Mock(), Mock()
+            bad_listener.close.side_effect = RuntimeError('listener close failed')
+            bad_writer = FaultyWriter(close_exc=RuntimeError('writer close failed'))
+            good_writer = FaultyWriter()
+            t_bad, t_good = Mock(), Mock()
+            t_bad.cancel.side_effect = RuntimeError('cancel failed')
+            b.listeners = {80: bad_listener, 443: good_listener}
+            b.writers = {bad_writer, good_writer}
+            b.tasks = {t_bad, t_good}
+            b.retire()
+            self.assertFalse(b.alive)
+            good_listener.close.assert_called_once()
+            self.assertEqual(good_writer.closed, 1)
+            t_good.cancel.assert_called_once()
+            self.assertFalse(b.listeners)
+            self.assertFalse(b.writers)
+            self.assertFalse(b.tasks)
+
+            async with Box([ETH7]) as box:
+                ft_bad, ft_good = Mock(), Mock()
+                ft_bad.cancel.side_effect = RuntimeError('cancel failed')
+                box.front.tasks = {ft_bad, ft_good}
+                box.front.event_fence()
+                ft_good.cancel.assert_called_once()
+                box.front.tasks.clear()
+
+        # FrontDoor.resubscribe(): old monitor close failure must still replace
+        # self.monitor and register the fresh monitor.
+        with self.subTest('resubscribe-recovers-when-old-monitor-close-fails'):
+            async with Box([ETH7]) as box:
+                old_monitor, fresh_monitor = Mock(), Mock()
+                old_monitor.close.side_effect = OSError('bad fd')
+                box.front.monitor = old_monitor
+                box.front.loop = Mock()
+                box.front.needs_subscription = True
+                with patch.object(m.socket, 'socket', return_value=fresh_monitor):
+                    box.front.resubscribe()
+                self.assertIs(box.front.monitor, fresh_monitor)
+                self.assertFalse(box.front.needs_subscription)
+                box.front.loop.remove_reader.assert_called_once_with(old_monitor)
+                box.front.loop.add_reader.assert_called_once_with(fresh_monitor, box.front.event)
+
+    async def test_slow_closing_visitor_holds_place_until_drain_or_30s(self):
+        """A visitor that stops reading still keeps its place while
+        writer.wait_closed() runs, up to the 30 s limit, then releases it."""
+        body = b'S' * (48 * 1024)
+        async def backend(reader, writer):
+            await reader.readuntil(b'\r\n\r\n')
+            writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
+            await writer.drain()
+            writer.close()
+
+        loop = asyncio.get_running_loop()
+        loop_errors = []
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda lp, ctx: loop_errors.append(ctx))
+        self.addCleanup(loop.set_exception_handler, prev_handler)
+
+        real_socket = socket.socket
+        ports = {}
+        def bound_small(family, name, address, port, factory=None, index=0):
+            sock = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            sock.bind(('127.0.0.1', 0))
+            sock.listen(64)
+            sock.setblocking(False)
+            ports[port] = sock.getsockname()[1]
+            return sock
+
+        async with Box([ETH7]) as box, await asyncio.start_server(backend, '127.0.0.1', 0) as service:
+            box.front.event_fence()
+            box.front.backend_address = service.sockets[0].getsockname()[:2]
+            box.front.contexts = [(80, None)]
+            with patch.object(m, 'bound_socket', bound_small):
+                await box.front.reconcile()
+
+            real_wait_closed = asyncio.StreamWriter.wait_closed
+
+            # 1. Holds place while stalled in wait_closed(), then frees it once the client drains.
+            entered = asyncio.Event()
+            async def tracked_wait_closed(writer):
+                if writer.get_extra_info('sockname')[1] == ports[80]:
+                    entered.set()
+                return await real_wait_closed(writer)
+
+            s = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.setblocking(False)
+            try:
+                with patch.object(asyncio.StreamWriter, 'wait_closed', tracked_wait_closed):
+                    await loop.sock_connect(s, ('127.0.0.1', ports[80]))
+                    await loop.sock_sendall(s, b'GET /slow HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertEqual(len(box.front.tasks), 0)
+                    self.assertEqual(len(box.front.places), 1)
+                    while await asyncio.wait_for(loop.sock_recv(s, 65536), 3):
+                        pass
+            finally:
+                s.close()
+            for _ in range(40):
+                if not box.front.places:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(box.front.places), 0)
+            self.assertEqual(loop_errors, [])
+
+            # 2. Never drains: holds place until the 30 s wait_closed limit (scaled),
+            # then aborts and frees the place.
+            entered2 = asyncio.Event()
+            async def tracked_wait_closed2(writer):
+                if writer.get_extra_info('sockname')[1] == ports[80]:
+                    entered2.set()
+                return await real_wait_closed(writer)
+
+            real_wait = asyncio.wait_for
+            close_limits = []
+            def scaled(coro, limit):
+                if limit == 30:
+                    close_limits.append(limit)
+                    return real_wait(coro, 0.15)
+                return real_wait(coro, limit)
+
+            s2 = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+            s2.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s2.setblocking(False)
+            try:
+                with patch.object(asyncio.StreamWriter, 'wait_closed', tracked_wait_closed2), \
+                     patch.object(m.asyncio, 'wait_for', scaled):
+                    await loop.sock_connect(s2, ('127.0.0.1', ports[80]))
+                    await loop.sock_sendall(s2, b'GET /stall HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                    await asyncio.wait_for(entered2.wait(), 2)
+                    self.assertEqual(len(box.front.tasks), 0)
+                    self.assertEqual(len(box.front.places), 1)
+                    await asyncio.sleep(0.25)
+                    self.assertEqual(len(box.front.places), 0)
+            finally:
+                s2.close()
+            self.assertEqual(close_limits, [30])
+            self.assertEqual(loop_errors, [])
 
 if __name__ == '__main__': unittest.main()
