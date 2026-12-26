@@ -78,6 +78,83 @@ def replaced(raw, name, value):
     return b'\r\n'.join([start, *lines, name + b': ' + value]) + b'\r\n\r\n'
 
 
+def response_status(raw):
+    """Three-digit HTTP/1.x status code from a response head, or None."""
+    line = raw.partition(b'\r\n')[0].split(b' ', 2)
+    if len(line) >= 2 and line[0] in (b'HTTP/1.1', b'HTTP/1.0') and len(line[1]) == 3 and line[1].isdigit():
+        return int(line[1])
+    return None
+
+
+def interim(raw):
+    """A 1xx HTTP/1.1 response other than 101 Switching Protocols."""
+    status = response_status(raw)
+    return raw.startswith(b'HTTP/1.1 ') and status is not None and 100 <= status < 200 and status != 101
+
+
+def close_head(raw, empty=False):
+    """An HTTP head marked to end after this message, with Keep-Alive removed.
+
+    Replaces any obs-fold in retained headers with a single SP (RFC 9112 §5.2).
+    When empty is True, removes upstream body framing and sets Content-Length: 0
+    for status codes that allow a body.
+    """
+    start, *lines = raw[:-4].split(b'\r\n')
+    status = response_status(raw)
+    drop_names = {b'connection', b'keep-alive'}
+    if empty:
+        drop_names |= {b'content-length', b'transfer-encoding'}
+    kept = []
+    drop = False
+    for line in lines:
+        if line[:1] in (b' ', b'\t'):
+            if not drop and kept:
+                kept[-1] = kept[-1] + b' ' + line.lstrip(b' \t')
+            continue
+        drop = line.partition(b':')[0].strip().lower() in drop_names
+        if not drop:
+            kept.append(line)
+    if empty and status not in (204, 304):
+        kept.append(b'Content-Length: 0')
+    kept.append(b'Connection: close')
+    return b'\r\n'.join([start, *kept]) + b'\r\n\r\n'
+
+
+def response_framing(raw):
+    """Framing of a single refused GET response body: ('empty', 0),
+    ('chunked', 0), ('length', n), or ('eof', 0)."""
+    status = response_status(raw)
+    if status in (204, 304):
+        return 'empty', 0
+    lines = []
+    for line in raw[:-4].split(b'\r\n')[1:]:
+        if line[:1] in (b' ', b'\t'):
+            if lines:
+                lines[-1] = lines[-1] + b' ' + line.lstrip(b' \t')
+            continue
+        lines.append(line)
+    te_values = []
+    cl_values = []
+    for line in lines:
+        name, sep, value = line.partition(b':')
+        if not sep:
+            continue
+        key = name.strip().lower()
+        if key == b'transfer-encoding':
+            te_values.extend(tok.strip().lower() for tok in value.split(b',') if tok.strip())
+        elif key == b'content-length':
+            cl_values.extend(tok.strip() for tok in value.split(b','))
+    if te_values and cl_values:
+        raise ValueError('ambiguous response framing')
+    if te_values:
+        return ('chunked', 0) if te_values[-1] == b'chunked' else ('eof', 0)
+    if cl_values:
+        if not all(v and v.isdigit() for v in cl_values) or len(set(cl_values)) != 1:
+            raise ValueError('response content-length')
+        return 'length', int(cl_values[0])
+    return 'eof', 0
+
+
 def privileged(head, direct, peer, cidr):
     _, target, headers = head
     if not direct or not upgrade(head) or not RPC_TARGET.fullmatch(target):
@@ -531,7 +608,7 @@ class FrontDoor:
         rpc = False
         opened = not context
         moved = 0
-        async def pump(source, sink):
+        async def pump(source, sink, half_close=False):
             nonlocal moved
             while True:
                 before = moved
@@ -544,10 +621,54 @@ class FrontDoor:
                         raise
                     continue
                 if not data:
+                    if half_close and sink.can_write_eof() and not sink.is_closing():
+                        try:
+                            sink.write_eof()
+                        except OSError:
+                            pass
                     return
                 moved += 1
                 sink.write(data)
                 await asyncio.wait_for(sink.drain(), 10)
+
+        async def pump_exact(source, sink, remaining):
+            nonlocal moved
+            while remaining > 0:
+                data = await asyncio.wait_for(source.read(min(65536, remaining)), 120)
+                if not data:
+                    raise asyncio.IncompleteReadError(b'', remaining)
+                remaining -= len(data)
+                moved += 1
+                sink.write(data)
+                await asyncio.wait_for(sink.drain(), 10)
+
+        async def pump_chunked(source, sink):
+            nonlocal moved
+            while True:
+                line = await asyncio.wait_for(source.readuntil(b'\r\n'), 120)
+                size_token = line[:-2].split(b';', 1)[0].strip()
+                if not size_token or any(c not in b'0123456789abcdefABCDEF' for c in size_token):
+                    raise ValueError('chunk size')
+                size = int(size_token, 16)
+                moved += 1
+                sink.write(line)
+                await asyncio.wait_for(sink.drain(), 10)
+                if size == 0:
+                    break
+                await pump_exact(source, sink, size)
+                crlf = await asyncio.wait_for(source.readexactly(2), 120)
+                if crlf != b'\r\n':
+                    raise ValueError('chunk framing')
+                sink.write(crlf)
+                await asyncio.wait_for(sink.drain(), 10)
+            while True:
+                line = await asyncio.wait_for(source.readuntil(b'\r\n'), 120)
+                moved += 1
+                sink.write(line)
+                await asyncio.wait_for(sink.drain(), 10)
+                if line == b'\r\n':
+                    return
+
         try:
             if context:
                 # Here, not in the listener: an unfinished handshake costs as
@@ -590,7 +711,7 @@ class FrontDoor:
                 # Ordinary HTTP is one request per connection. An ordinary WS
                 # remains ordinary for its entire lifetime, never reclassified.
                 if not tunnel:
-                    raw = replaced(raw, b'Connection', b'close')
+                    raw = close_head(raw)
             basis.writers.add(backend)
             if self.drain_events():
                 self.schedule()
@@ -603,26 +724,59 @@ class FrontDoor:
                 return
             backend.write(raw)
             await asyncio.wait_for(backend.drain(), 5)
+            request_pump = None
             if not tunnel:
                 # HTTP POST bodies must flow before the backend can respond.
-                pumps.append(asyncio.create_task(pump(reader, backend)))
+                request_pump = asyncio.create_task(pump(reader, backend, half_close=True))
+                pumps.append(request_pump)
             # Inspect upstream response before tunnelling: no second HTTP request
             # may reach the backend after a rejected upgrade, unseen by us.
             # A modem's own page, fetched for the browser, may take 15 s.
-            response = await asyncio.wait_for(upstream.readuntil(b'\r\n\r\n'), 20)
+            deadline = asyncio.get_running_loop().time() + 20
+            for _ in range(16):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                response = await asyncio.wait_for(upstream.readuntil(b'\r\n\r\n'), remaining)
+                if interim(response):
+                    if trusted:
+                        return
+                    writer.write(response)
+                    await asyncio.wait_for(writer.drain(), 5)
+                    continue
+                break
+            else:
+                raise ValueError('too many interim responses')
+            accepted = tunnel and response.startswith(b'HTTP/1.1 101 ')
+            refusal_framing = None
+            if not accepted:
+                if tunnel and not trusted:
+                    refusal_framing = response_framing(response)
+                # Tell the browser too, or it sends its next request into a closing line.
+                # On the trusted Unix path a refusal ends immediately with no upstream body.
+                response = close_head(response, empty=trusted)
             writer.write(response)
             await asyncio.wait_for(writer.drain(), 5)
-            accepted = response.startswith(b'HTTP/1.1 101 ')
             if trusted and not accepted:
+                return
+            if tunnel and not accepted:
+                # Refused on TCP: deliver the single framed refusal body without
+                # forwarding any client bytes, then close both sides at once.
+                kind, length = refusal_framing
+                if kind == 'length':
+                    await pump_exact(upstream, writer, length)
+                elif kind == 'chunked':
+                    await pump_chunked(upstream, writer)
+                elif kind == 'eof':
+                    await pump(upstream, writer)
                 return
             if tunnel and accepted:
                 pumps.append(asyncio.create_task(pump(reader, backend)))
-            elif tunnel:
-                # Refused: the answer still goes out, but the backend keeps the
-                # line open, so whatever the visitor sends next ends it here.
-                pumps.append(asyncio.create_task(reader.read(1)))
-            pumps.append(asyncio.create_task(pump(upstream, writer)))
-            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            down = asyncio.create_task(pump(upstream, writer))
+            pumps.append(down)
+            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            if request_pump is not None and down not in done and not request_pump.cancelled() and request_pump.exception() is None:
+                await down
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:

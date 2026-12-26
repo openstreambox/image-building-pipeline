@@ -864,4 +864,414 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         # Every neighbour is in fe80::/64, so there the address counts.
         self.assertNotEqual(m.source('fe80::5%eth0'), m.source('fe80::6%eth0'))
 
+    async def test_keepalive_client_loses_no_request_across_parallel_files(self):
+        """A browser keeps HTTP/1.1 sockets open unless told Connection: close.
+        With a backend that closes on Connection: close without echoing it (as
+        Bun.serve does), parallel keep-alive workers must lose no request."""
+        files = {f'/assets/chunk-{i}.js': (f'file-{i}:'.encode() * (200 + i * 37)) for i in range(36)}
+
+        async def bun_like(reader, writer):
+            try:
+                head = await reader.readuntil(b'\r\n\r\n')
+            except asyncio.IncompleteReadError:
+                writer.close()
+                return
+            target = head.split(b' ', 2)[1].decode('ascii')
+            body = files[target]
+            # Bun closes when the request asked for Connection: close, but does
+            # not emit Connection: close in the HTTP/1.1 response headers.
+            writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+            await writer.drain()
+            writer.close()
+
+        async def fetch_pool(port, targets):
+            reader = writer = None
+            seen = {}
+            try:
+                for target in targets:
+                    if writer is None:
+                        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    writer.write(f'GET {target} HTTP/1.1\r\nHost: box.local\r\n\r\n'.encode())
+                    await writer.drain()
+                    head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    headers = {}
+                    for line in head[:-4].split(b'\r\n')[1:]:
+                        k, v = line.split(b':', 1)
+                        headers.setdefault(k.strip().lower(), []).append(v.strip().lower())
+                    length = int(headers[b'content-length'][0])
+                    seen[target] = await asyncio.wait_for(reader.readexactly(length), 2)
+                    tokens = [t.strip() for v in headers.get(b'connection', []) for t in v.split(b',')]
+                    if b'close' in tokens:
+                        writer.close()
+                        reader = writer = None
+                return seen
+            finally:
+                if writer is not None:
+                    writer.close()
+
+        async with Box([ETH7]) as box:
+            service = await asyncio.start_server(bun_like, '127.0.0.1', 0)
+            box.front.backend_address = service.sockets[0].getsockname()[:2]
+            port = box.ports[('eth7', '192.168.2.1')]
+            names = list(files)
+            try:
+                # Six parallel keep-alive workers, matching a browser's per-origin pool.
+                results = await asyncio.gather(*[fetch_pool(port, names[i::6]) for i in range(6)])
+            finally:
+                service.close()
+        merged = {}
+        for part in results:
+            merged.update(part)
+        self.assertEqual(merged, files)
+
+    async def test_response_close_edge_cases(self):
+        """Non-101 answers mark Connection: close and drop Keep-Alive across
+        framing modes, status codes, 1xx interims, large files and refused
+        upgrades on both private paths; 101 upgrades stay untouched."""
+        large_body = (b'0123456789abcdef' * 4096) * 16  # 1 MiB across 16 x 64 KiB blocks
+        seen_requests = []
+
+        async def backend(reader, writer):
+            try:
+                head = await reader.readuntil(b'\r\n\r\n')
+            except asyncio.IncompleteReadError:
+                writer.close()
+                return
+            seen_requests.append(head)
+            first = head.split(b'\r\n', 1)[0]
+            method, target, _ = first.split(b' ', 2)
+            if target == b'/chunked':
+                writer.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n')
+            elif target == b'/eof':
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuntil-close')
+            elif target == b'/204':
+                writer.write(b'HTTP/1.1 204 No Content\r\n\r\n')
+            elif target == b'/304':
+                writer.write(b'HTTP/1.1 304 Not Modified\r\nETag: "v1"\r\n\r\n')
+            elif method == b'HEAD' and target == b'/head':
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 127091\r\nKeep-Alive: timeout=5\r\nConnection: keep-alive\r\n\r\n')
+            elif target == b'/existing-headers':
+                writer.write(b'HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nCONNECTION: close\r\nKeep-Alive: timeout=5,\r\n max=100\r\nkeep-alive: max=5\r\nX-Note: one\r\n two\r\nContent-Length: 2\r\n\r\nok')
+            elif target == b'/spurious-101':
+                writer.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+            elif target == b'/100-continue':
+                writer.write(b'HTTP/1.1 100 Continue\r\n\r\n')
+                await writer.drain()
+                body = await reader.readexactly(7)
+                writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+            elif target == b'/103-hints':
+                writer.write(b'HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n')
+                await writer.drain()
+                writer.write(b'HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\ndone')
+            elif target == b'/too-many-1xx':
+                for _ in range(20):
+                    writer.write(b'HTTP/1.1 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n')
+                    await writer.drain()
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+            elif target == b'/large':
+                writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(large_body)}\r\n\r\n'.encode())
+                for off in range(0, len(large_body), 65536):
+                    writer.write(large_body[off:off + 65536])
+                    await writer.drain()
+            elif target == b'/ws-refused':
+                # Backend delays the body and keeps TCP open on a refused upgrade, like Bun.
+                writer.write(b'HTTP/1.1 403 Forbidden\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 7\r\n\r\n')
+                await writer.drain()
+                await asyncio.sleep(0.05)
+                writer.write(b'refused')
+                await writer.drain()
+                with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+                    await reader.read(1)
+            elif target == b'/ws-refused-chunked':
+                writer.write(b'HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n')
+                await writer.drain()
+                await asyncio.sleep(0.05)
+                writer.write(b'4\r\nnope\r\n0\r\n\r\n')
+                await writer.drain()
+                with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+                    await reader.read(1)
+            elif target == b'/ws-refused-204':
+                writer.write(b'HTTP/1.1 204 No Content\r\n\r\n')
+                await writer.drain()
+                with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+                    await reader.read(1)
+            elif target == b'/ws-103-accept':
+                writer.write(b'HTTP/1.1 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n')
+                await writer.drain()
+                writer.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                await writer.drain()
+                while data := await reader.read(65536):
+                    writer.write(data)
+                    await writer.drain()
+            elif target == b'/ws-103-refused':
+                writer.write(b'HTTP/1.1 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n')
+                await writer.drain()
+                writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno')
+                await writer.drain()
+                with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+                    await reader.read(1)
+            else:
+                writer.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                await writer.drain()
+                while data := await reader.read(65536):
+                    writer.write(data)
+                    await writer.drain()
+            await writer.drain()
+            writer.close()
+
+        unix_mode = ['accept']
+        unix_requests = []
+
+        async def unix_backend(reader, writer):
+            try:
+                head = await reader.readuntil(b'\r\n\r\n')
+            except asyncio.IncompleteReadError:
+                writer.close()
+                return
+            unix_requests.append(head)
+            mode = unix_mode[0]
+            if mode == 'refuse':
+                writer.write(b'HTTP/1.1 403 Forbidden\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 20\r\n\r\nDirect path required')
+                await writer.drain()
+            elif mode == 'refuse-204':
+                writer.write(b'HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n')
+                await writer.drain()
+            elif mode == '100':
+                writer.write(b'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                await writer.drain()
+            else:
+                writer.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                await writer.drain()
+                while data := await reader.read(65536):
+                    writer.write(data)
+                    await writer.drain()
+            writer.close()
+
+        def header_lines(head):
+            return [(line.split(b':', 1)[0].strip().lower(), line.split(b':', 1)[1].strip().lower())
+                    for line in head[:-4].split(b'\r\n')[1:]]
+
+        def assert_closed_head(head):
+            pairs = header_lines(head)
+            conns = [v for k, v in pairs if k == b'connection']
+            self.assertEqual(conns, [b'close'], head)
+            self.assertFalse(any(k == b'keep-alive' for k, _ in pairs), head)
+
+        async with Box([ETH7]) as box:
+            service = await asyncio.start_server(backend, '127.0.0.1', 0)
+            box.unix.close()
+            await box.unix.wait_closed()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(box.front.unix_path)
+            box.unix = await asyncio.start_unix_server(unix_backend, box.front.unix_path)
+            box.front.backend_address = service.sockets[0].getsockname()[:2]
+            port = box.ports[('eth7', '192.168.2.1')]
+
+            async def exchange(raw, half_close=False):
+                reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                box.clients.append(writer)
+                writer.write(raw)
+                await writer.drain()
+                if half_close:
+                    writer.write_eof()
+                head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                body = await asyncio.wait_for(reader.read(), 5)
+                return head, body
+
+            try:
+                # Chunked, EOF-delimited, 204, 304, HEAD, existing Connection/Keep-Alive.
+                for name, raw, start, expected_body in [
+                    ('chunked', b'GET /chunked HTTP/1.1\r\nHost: box.local\r\n\r\n', b'HTTP/1.1 200 OK', b'5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n'),
+                    ('eof', b'GET /eof HTTP/1.1\r\nHost: box.local\r\n\r\n', b'HTTP/1.1 200 OK', b'until-close'),
+                    ('204', b'GET /204 HTTP/1.1\r\nHost: box.local\r\n\r\n', b'HTTP/1.1 204 No Content', b''),
+                    ('304', b'GET /304 HTTP/1.1\r\nHost: box.local\r\n\r\n', b'HTTP/1.1 304 Not Modified', b''),
+                    ('head', b'HEAD /head HTTP/1.1\r\nHost: box.local\r\n\r\n', b'HTTP/1.1 200 OK', b''),
+                    ('existing', b'GET /existing-headers HTTP/1.1\r\nHost: box.local\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n', b'HTTP/1.1 200 OK', b'ok'),
+                ]:
+                    with self.subTest(name):
+                        seen_requests.clear()
+                        head, body = await exchange(raw)
+                        self.assertTrue(head.startswith(start), head)
+                        assert_closed_head(head)
+                        self.assertEqual(body, expected_body)
+                        if name == 'head':
+                            self.assertIn(b'Content-Length: 127091', head)
+                        if name == 'existing':
+                            assert_closed_head(seen_requests[0])
+                            self.assertIn(b'X-Note: one two\r\n', head)
+                            self.assertNotIn(b'\r\n two', head)
+                            self.assertNotIn(b'max=100', head)
+
+                # A non-upgrade request must never be turned into a tunnel even if upstream sends 101.
+                with self.subTest('non-upgrade-spurious-101'):
+                    head, body = await exchange(b'GET /spurious-101 HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                    assert_closed_head(head)
+                    self.assertEqual(body, b'')
+
+                # 100 Continue before 200 OK (POST body sent only after 100 Continue).
+                with self.subTest('100-continue'):
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(b'POST /100-continue HTTP/1.1\r\nHost: box.local\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n')
+                    await writer.drain()
+                    interim_head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertEqual(interim_head, b'HTTP/1.1 100 Continue\r\n\r\n')
+                    writer.write(b'payload')
+                    await writer.drain()
+                    final_head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertTrue(final_head.startswith(b'HTTP/1.1 200 OK'))
+                    assert_closed_head(final_head)
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'payload')
+
+                # 103 Early Hints before 200 OK.
+                with self.subTest('103-hints'):
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(b'GET /103-hints HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                    await writer.drain()
+                    hints = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertEqual(hints, b'HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n')
+                    final_head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    assert_closed_head(final_head)
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'done')
+
+                # Excessive 1xx responses are bounded and closed.
+                with self.subTest('too-many-1xx'):
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(b'GET /too-many-1xx HTTP/1.1\r\nHost: box.local\r\n\r\n')
+                    await writer.drain()
+                    raw = await asyncio.wait_for(reader.read(), 2)
+                    self.assertNotIn(b'HTTP/1.1 200 OK', raw)
+
+                # Large file: normal and with client half-close right after GET.
+                for half_close in (False, True):
+                    with self.subTest(large_half_close=half_close):
+                        head, body = await exchange(b'GET /large HTTP/1.1\r\nHost: box.local\r\n\r\n', half_close=half_close)
+                        self.assertTrue(head.startswith(b'HTTP/1.1 200 OK'))
+                        assert_closed_head(head)
+                        self.assertEqual(len(body), len(large_body))
+                        self.assertEqual(body, large_body)
+
+                # Rejected WebSocket upgrade on ordinary TCP path: delayed body
+                # arrives intact under client half-close and with client open, and
+                # the front door initiates server EOF without waiting for backend.
+                for half_close in (False, True):
+                    with self.subTest(tcp_ws_refused_half_close=half_close):
+                        head, body = await exchange(
+                            b'GET /ws-refused HTTP/1.1\r\nHost: box.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+                            half_close=half_close,
+                        )
+                        self.assertTrue(head.startswith(b'HTTP/1.1 403 Forbidden'))
+                        assert_closed_head(head)
+                        self.assertEqual(body, b'refused')
+
+                with self.subTest('tcp-ws-refused-chunked'):
+                    head, body = await exchange(
+                        b'GET /ws-refused-chunked HTTP/1.1\r\nHost: box.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+                    )
+                    self.assertTrue(head.startswith(b'HTTP/1.1 403 Forbidden'))
+                    assert_closed_head(head)
+                    self.assertEqual(body, b'4\r\nnope\r\n0\r\n\r\n')
+
+                with self.subTest('tcp-ws-refused-204'):
+                    head, body = await exchange(
+                        b'GET /ws-refused-204 HTTP/1.1\r\nHost: box.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+                    )
+                    self.assertTrue(head.startswith(b'HTTP/1.1 204 No Content'))
+                    assert_closed_head(head)
+                    self.assertEqual(body, b'')
+
+                # 103 Early Hints before ordinary WS 101 or refusal.
+                with self.subTest('tcp-ws-103-accept'):
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(b'GET /ws-103-accept HTTP/1.1\r\nHost: box.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                    await writer.drain()
+                    hints = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertTrue(hints.startswith(b'HTTP/1.1 103 '))
+                    ws_head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertEqual(ws_head, b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                    self.assertTrue(await box.alive(reader, writer))
+
+                with self.subTest('tcp-ws-103-refused'):
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(b'GET /ws-103-refused HTTP/1.1\r\nHost: box.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                    await writer.drain()
+                    hints = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertTrue(hints.startswith(b'HTTP/1.1 103 '))
+                    head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertTrue(head.startswith(b'HTTP/1.1 403 Forbidden'))
+                    assert_closed_head(head)
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'no')
+
+                # Ordinary TCP 101 WebSocket stays untouched.
+                with self.subTest('tcp-ws-101-untouched'):
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(UPGRADE + b'Via: proxy\r\n\r\n')
+                    await writer.drain()
+                    ws_head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertEqual(ws_head, b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                    self.assertTrue(await box.alive(reader, writer))
+
+                # Trusted Unix socket path: 101 untouched, refusal gets Connection: close and closes immediately,
+                # interim 1xx is refused (trusted path stays strictly direct 101 only).
+                with self.subTest('unix-ws-101-untouched'):
+                    unix_mode[0] = 'accept'
+                    unix_requests.clear()
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(UPGRADE + b'\r\n')
+                    await writer.drain()
+                    ws_head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertEqual(ws_head, b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+                    self.assertEqual(len(unix_requests), 1)
+                    self.assertIn(b'X-Ceralive-Button-Path:', unix_requests[0])
+                    self.assertTrue(await box.alive(reader, writer))
+
+                with self.subTest('unix-ws-refused'):
+                    unix_mode[0] = 'refuse'
+                    unix_requests.clear()
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(UPGRADE + b'\r\n')
+                    await writer.drain()
+                    head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertTrue(head.startswith(b'HTTP/1.1 403 Forbidden'))
+                    assert_closed_head(head)
+                    pairs = header_lines(head)
+                    self.assertEqual([v for k, v in pairs if k == b'content-length'], [b'0'], head)
+                    self.assertFalse(any(k == b'transfer-encoding' for k, _ in pairs), head)
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+                    self.assertEqual(len(unix_requests), 1)
+
+                with self.subTest('unix-ws-refused-204'):
+                    unix_mode[0] = 'refuse-204'
+                    unix_requests.clear()
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(UPGRADE + b'\r\n')
+                    await writer.drain()
+                    head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                    self.assertTrue(head.startswith(b'HTTP/1.1 204 No Content'))
+                    assert_closed_head(head)
+                    pairs = header_lines(head)
+                    self.assertFalse(any(k in (b'content-length', b'transfer-encoding') for k, _ in pairs), head)
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+                    self.assertEqual(len(unix_requests), 1)
+
+                with self.subTest('unix-ws-100-refused'):
+                    unix_mode[0] = '100'
+                    unix_requests.clear()
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    writer.write(UPGRADE + b'\r\n')
+                    await writer.drain()
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+                    self.assertEqual(len(unix_requests), 1)
+            finally:
+                service.close()
+
 if __name__ == '__main__': unittest.main()

@@ -118,8 +118,13 @@ modem's own page may take 15 s), 64 KiB copy blocks, 10 s write drain, service
 128 MiB and 1024 descriptors. The idle limit is 120 s: on `/ws` for each
 direction, because the page sends keepalives there; elsewhere for both together,
 because a preview or a download only moves one way. Ordinary HTTP asks the
-backend to close after one response. WebSocket pumps terminate both sides
-together. These limits need realistic preview/load qualification.
+backend to close after one response, and every non-101 final response marks
+`Connection: close` for the browser (removing `Keep-Alive` and unfolding any
+`obs-fold` continuation lines; a rejected trusted Unix upgrade returns a
+framed empty refusal, and a rejected TCP upgrade closes right after its one
+framed refusal body) while `1xx` interim responses and accepted `101` WebSocket
+upgrades stay untouched. WebSocket pumps terminate both sides together. These
+limits need realistic preview/load qualification.
 
 ## Service ownership
 
