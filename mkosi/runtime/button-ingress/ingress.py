@@ -608,7 +608,7 @@ class FrontDoor:
         rpc = False
         opened = not context
         moved = 0
-        async def pump(source, sink, half_close=False):
+        async def pump(source, sink, half_close=False, confirm_until=None):
             nonlocal moved
             while True:
                 before = moved
@@ -629,7 +629,10 @@ class FrontDoor:
                     return
                 moved += 1
                 sink.write(data)
-                await asyncio.wait_for(sink.drain(), 10)
+                drain_limit = 10
+                if confirm_until is not None:
+                    drain_limit = max(drain_limit, confirm_until - asyncio.get_running_loop().time())
+                await asyncio.wait_for(sink.drain(), drain_limit)
 
         async def pump_exact(source, sink, remaining):
             nonlocal moved
@@ -772,7 +775,13 @@ class FrontDoor:
                 return
             if tunnel and accepted:
                 pumps.append(asyncio.create_task(pump(reader, backend)))
-            down = asyncio.create_task(pump(upstream, writer))
+            # Safari can pause reads while the user confirms a download. Give
+            # that prompt one window, without extending every stalled write.
+            confirm_until = None
+            if (not tunnel and head[0] == 'GET' and response_status(response) == 200
+                    and head[1].partition('?')[0] in ('/api/logs/bundle', '/api/logs/export')):
+                confirm_until = asyncio.get_running_loop().time() + 60
+            down = asyncio.create_task(pump(upstream, writer, confirm_until=confirm_until))
             pumps.append(down)
             done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
             if request_pump is not None and down not in done and not request_pump.cancelled() and request_pump.exception() is None:

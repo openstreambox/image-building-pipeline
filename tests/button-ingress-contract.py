@@ -695,6 +695,44 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     service.close()
                     await service.wait_closed()
 
+    async def test_log_download_waits_for_browser_confirmation(self):
+        """Pause the first body drain for longer than an ordinary write allows."""
+        body = b'x' * (2 * 65536)
+        async def backend(reader, writer):
+            request = await reader.readuntil(b'\r\n\r\n')
+            status = b'403 Forbidden' if b'?refused' in request else b'200 OK'
+            writer.write(b'HTTP/1.1 ' + status + b'\r\nConnection: close\r\n\r\n' + body)
+            writer.close()
+
+        async with Box([ETH7]) as box, await asyncio.start_server(backend, '127.0.0.1', 0) as service:
+            box.front.backend_address = service.sockets[0].getsockname()[:2]
+            port = box.ports[(ETH7['ifname'], ETH7['addr_info'][0]['local'])]
+            real_wait, real_drain = asyncio.wait_for, asyncio.StreamWriter.drain
+            for path, should_finish in [('/api/logs/bundle?sample', True),
+                                        ('/api/logs/export?sample', True),
+                                        ('/api/logs/bundle?refused', False),
+                                        ('/api/logs/bundle-extra', False)]:
+                with self.subTest(path=path):
+                    drains = 0
+                    async def paused(writer):
+                        nonlocal drains
+                        if writer.get_extra_info('sockname')[1] == port:
+                            drains += 1
+                            if drains == 2:  # Response headers have already gone out.
+                                await asyncio.sleep(0.25)
+                        await real_drain(writer)
+
+                    def scaled(operation, limit):
+                        return real_wait(operation, limit / 100 if limit >= 10 else limit)
+
+                    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                    box.clients.append(writer)
+                    with patch.object(asyncio.StreamWriter, 'drain', paused), patch.object(asyncio, 'wait_for', scaled):
+                        writer.write(f'GET {path} HTTP/1.1\r\nHost: box.local\r\n\r\n'.encode())
+                        response = await real_wait(reader.read(), 2)
+                    self.assertGreaterEqual(drains, 2)
+                    self.assertEqual(response.partition(b'\r\n\r\n')[2] == body, should_finish)
+
     async def test_one_way_traffic_and_slow_answers(self):
         """The preview only sends video down, and a modem's own page may take
         up to 15 s to answer. A silent /ws still ends after the idle limit."""

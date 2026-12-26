@@ -115,7 +115,12 @@ ordinary password-only RPC; it cannot authorize button operations.
 Limits: 128 admitted connections, 16 KiB handshake, 5 s public/header and TLS
 handshakes, 3 s upstream connection, 20 s for the upstream response headers (a
 modem's own page may take 15 s), 64 KiB copy blocks, 10 s write drain, service
-128 MiB and 1024 descriptors. The idle limit is 120 s: on `/ws` for each
+128 MiB and 1024 descriptors. A browser can pause reads while it asks the
+user to save a file. For a successful (200) GET of `/api/logs/bundle` or
+`/api/logs/export`, downstream body writes may wait until 60 s after the
+response headers or their normal 10 s deadline, whichever comes later.
+The confirmation window never restarts and the ticket remains single-use.
+The idle limit is 120 s: on `/ws` for each
 direction, because the page sends keepalives there; elsewhere for both together,
 because a preview or a download only moves one way. Ordinary HTTP asks the
 backend to close after one response, and every non-101 final response marks
