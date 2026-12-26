@@ -2550,3 +2550,38 @@ ROWS
   grep -Fxq 'kernel.panic = 10' "$dir/90-ceralive-panic.conf"
   ! grep -q 'panic_on_oops' "$dir/90-ceralive-panic.conf"
 }
+
+@test "dirty writeback cap: streaming sysctl sets 64 MiB / 16 MiB byte caps and no ratio overrides them" {
+  # Linux zeroes vm.dirty_bytes if any sysctl writes a non-zero vm.dirty_ratio
+  # (and vice versa). Both streaming-tuning tracks must emit unique fixed byte
+  # caps and nothing under mkosi/ may set vm.dirty_ratio / vm.dirty_background_ratio
+  # (in sysctl.d files or shell `sysctl -w` form) or override the byte caps.
+  local tuning="$PIPELINE_DIR/mkosi/customize/sysctl-tuning.sh"
+  local postinst="$PIPELINE_DIR/mkosi/mkosi.images/runtime/mkosi.postinst.chroot"
+  local f block
+  for f in "$tuning" "$postinst"; do
+    block="$(sed -n "/cat >\/etc\/sysctl\.d\/99-ceralive-streaming\.conf <<'EOF'/,/^EOF$/p" "$f")"
+    [ -n "$block" ]
+    [ "$(grep -cE '^[[:space:]]*vm\.dirty_bytes[[:space:]]*=' <<<"$block")" -eq 1 ]
+    [ "$(grep -cE '^[[:space:]]*vm\.dirty_background_bytes[[:space:]]*=' <<<"$block")" -eq 1 ]
+    grep -Fxq 'vm.dirty_bytes = 67108864' <<<"$block"
+    grep -Fxq 'vm.dirty_background_bytes = 16777216' <<<"$block"
+    ! grep -Eq '^[[:space:]]*vm\.dirty(_background)?_ratio[[:space:]]*=' <<<"$block"
+  done
+
+  # No non-comment line anywhere under mkosi/ may set vm.dirty*_ratio (file or shell sysctl -w form).
+  run bash -c '
+    grep -rnE "vm\.dirty(_background)?_ratio[[:space:]]*=" "$1/mkosi/customize" "$1/mkosi/mkosi.images" "$1/mkosi/runtime" \
+      | grep -vE "^[^:]+:[0-9]+:[[:space:]]*#"
+  ' _ "$PIPELINE_DIR"
+  [ "$status" -eq 1 ]
+
+  # No other file under mkosi/ may write a conflicting vm.dirty*_bytes assignment.
+  run bash -c '
+    grep -rnE "vm\.dirty(_background)?_bytes[[:space:]]*=" "$1/mkosi/customize" "$1/mkosi/mkosi.images" "$1/mkosi/runtime" \
+      | grep -vE "^[^:]+:[0-9]+:[[:space:]]*#" \
+      | grep -vF "$1/mkosi/customize/sysctl-tuning.sh:" \
+      | grep -vF "$1/mkosi/mkosi.images/runtime/mkosi.postinst.chroot:"
+  ' _ "$PIPELINE_DIR"
+  [ "$status" -eq 1 ]
+}

@@ -4664,6 +4664,28 @@ SH
   [ "$status" -eq 0 ]
 }
 
+@test "boot unit masks: systemd-gpt-auto-generator is masked to /dev/null" {
+  # Explicit /etc/fstab + root=PARTLABEL leave gpt-auto emitting zero units, yet
+  # it still probes /dev/mmcblk1 synchronously during daemon-reload and stalls
+  # PID 1 past the 44 s watchdog under continuous SD writes even with 64 MiB cap.
+  local bin="$BATS_TEST_TMPDIR/mask-gen-bin"
+  local calls="$BATS_TEST_TMPDIR/mask-gen-calls"
+  local dir="$BATS_TEST_TMPDIR/mask-gen-units"
+  local gendir="$BATS_TEST_TMPDIR/mask-gen-dir"
+  rm -rf "$bin" "$calls" "$dir" "$gendir"
+  mask_stub_bin "$bin"
+
+  run env PATH="$bin:$PATH" MASK_CALLS="$calls" \
+    CERALIVE_MASK_UNIT_DIR="$dir" CERALIVE_GENERATOR_DIR="$gendir" \
+    bash -c "source '$POSTINST_ENTRY'; suppress_unusable_boot_units"
+  [ "$status" -eq 0 ]
+  [ -L "$gendir/systemd-gpt-auto-generator" ]
+  [ "$(readlink "$gendir/systemd-gpt-auto-generator")" = "/dev/null" ]
+
+  # Default path without CERALIVE_GENERATOR_DIR or CERALIVE_MASK_UNIT_DIR is /etc/systemd/system-generators.
+  grep -Fq 'gen_dir="/etc/systemd/system-generators"' "$POSTINST_LIB"
+}
+
 # REPLACED, NOT DELETED (todo 28) — the case that used to live here was
 #
 #   "BT policy: BlueALSA capture packages and the bluetooth enable state survive an

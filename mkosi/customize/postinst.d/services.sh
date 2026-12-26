@@ -565,7 +565,7 @@ setup_pipewire_system_mode() {
 # and NetworkManager's hotspot NAT. Each of those has its own loader, so nothing
 # here needs this unit.
 suppress_unusable_boot_units() {
-  log "masking structural wait-online gates and stock units this image cannot use (networkd stack, machine-id commit, standalone dnsmasq, chrony-wait, nftables flush)"
+  log "masking structural wait-online gates and stock units this image cannot use (networkd stack, machine-id commit, standalone dnsmasq, chrony-wait, nftables flush, gpt-auto generator)"
   local svc
   for svc in \
     systemd-networkd.service \
@@ -579,6 +579,25 @@ suppress_unusable_boot_units() {
   do
     mask_service "${svc}"
   done
+
+  # Mask systemd-gpt-auto-generator: every mount (/boot, /data, root=PARTLABEL)
+  # is explicit in /etc/fstab or the kernel cmdline and rootfs/data use
+  # linux-generic GPT types, so this generator emits zero units. Left unmasked,
+  # it still probes /dev/mmcblk1 synchronously on every `systemctl daemon-reload`,
+  # stalling PID 1 in do_wait behind continuous SD writeback past the 44 s
+  # hardware watchdog even with vm.dirty_bytes = 64 MiB.
+  local gen_dir="${CERALIVE_GENERATOR_DIR:-}"
+  if [[ -z "${gen_dir}" ]]; then
+    if [[ -n "${CERALIVE_MASK_UNIT_DIR:-}" ]]; then
+      gen_dir="${CERALIVE_MASK_UNIT_DIR}-generators"
+    else
+      gen_dir="/etc/systemd/system-generators"
+    fi
+  fi
+  mkdir -p "${gen_dir}"
+  ln -sfn /dev/null "${gen_dir}/systemd-gpt-auto-generator"
+  [[ -L "${gen_dir}/systemd-gpt-auto-generator" && "$(readlink "${gen_dir}/systemd-gpt-auto-generator")" == "/dev/null" ]] \
+    || die "generator mask did not land: ${gen_dir}/systemd-gpt-auto-generator is not a symlink to /dev/null"
 }
 
 # ---------------------------------------------------------------------------

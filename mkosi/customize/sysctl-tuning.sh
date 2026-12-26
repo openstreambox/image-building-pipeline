@@ -5,7 +5,7 @@
 # DECOMPOSED FROM: userpatches/customize-image.sh:apply_streaming_optimizations()
 # (L433-469). Three coupled streaming-tuning concerns kept together because v1
 # treated them as one unit:
-#   * sysctl  : network buffer sizes, TCP rmem/wmem, BBR, swappiness, dirty ratios
+#   * sysctl  : network buffer sizes, TCP rmem/wmem, BBR, swappiness, dirty byte caps
 #               → /etc/sysctl.d/99-ceralive-streaming.conf
 #   * cpufreq : performance governor → /etc/default/cpufrequtils
 #   * tmpfs   : /tmp on tmpfs (noatime, 1G) → /etc/fstab
@@ -50,9 +50,10 @@ net.ipv4.tcp_congestion_control = bbr
 # Reduce swappiness for better performance
 vm.swappiness = 10
 
-# File system optimizations
-vm.dirty_ratio = 15
-vm.dirty_background_ratio = 5
+# Cap dirty page cache by fixed bytes (not RAM percentage) so buffered SD writes
+# cannot queue ~1 GiB behind a slow UHS-I card and starve flushes or the watchdog
+vm.dirty_bytes = 67108864
+vm.dirty_background_bytes = 16777216
 EOF
 
   # CPU governor: deliberately NOT written here. This module is the canonical
